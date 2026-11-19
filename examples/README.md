@@ -17,6 +17,17 @@ standard library from `lib/`.
   target/release/mll examples/primes_check.mll -r
   ```
 
+- `sum_of_three_cubes.mll` — **arbitrary-precision `Integer` in Lua.** The
+  2019 solution of x³ + y³ + z³ = 42 (Booker and Sutherland): three
+  seventeen-digit numbers whose cubes have about fifty digits each and sum
+  to 42.
+  Lua's numbers are 64-bit integers or doubles; `Integer` is exact at any
+  size, on every supported Lua.
+
+  ```bash
+  target/release/mll examples/sum_of_three_cubes.mll -r
+  ```
+
 - `itermll.mll` + `iterdemo.lua` — **Lua FFI and lazy iterator lists.** A Lua
   host hands coroutine-backed iterators to mata-ll through `LuaIterator`
   bindings; mata-ll consumes them as lazy lists, so the host's `print` calls
