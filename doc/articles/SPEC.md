@@ -149,6 +149,58 @@ column (the same continuation rule application arguments use):
 Chained updates may also break the line between braces, matching
 GHC's postfix grammar.
 
+Several fields may share one signature (Haskell 2010 §4.2.1 `fielddecl
+→ vars :: (type | ! atype)`): each gets the type and, with `!`, the
+strictness flag, and the fields keep the order they are written in —
+the order of the constructor's components, of a derived `Show`, `Eq`
+and `Ord`, and of the keys a derived JSON codec writes:
+
+    data P = P { px, py :: Int }
+    data Shape = Circle { name :: String, radius :: Int }
+               | Rect { name :: String, w, h :: !Int }
+               | Dot
+
+A record pattern (§3.17.1 `apat → qcon { fpat1 , … , fpatk }`) names
+the fields it looks at, in any order; the constructor's other
+components are not examined. It is an atomic pattern — it binds tighter
+than application, so it needs no parentheses as an argument — and
+stands wherever a pattern stands: function heads, `case`, lambdas,
+`let`/`where` pattern bindings, do-binds, generators, nested, under
+`!`, `~` and `@`, as an operand of an infix pattern. `C {}` matches any
+value built with `C`, whether or not `C` was declared with field names
+and whatever its arity. A field written without a pattern is a pun: `C
+{ f }` binds the variable `f` to the field `f` (in construction and
+update, `C { f }` gives the field the value of the variable `f`):
+
+    area :: Shape -> Int
+    area Circle { radius = r } = 3 * r * r
+    area Rect { h = b, w = a } = a * b
+    area Dot {} = 0
+
+    isJust :: Maybe a -> Bool
+    isJust Just {} = True
+    isJust Nothing {} = False
+
+    norm1 :: P -> Int
+    norm1 P { px, py } = abs px + abs py
+
+    origin (Just P { px = 0, py = 0 }) = True
+
+A field belongs to a constructor: `name` is a field of `Circle` and of
+`Rect`, at whatever position each declares it, and `Dot` has none. The
+record pattern `Rect { name = n }` is the positional pattern `Rect n _
+_`. The selector `name` returns the field of whichever constructor the
+value has, and fails with "No match in record selector name" on `Dot`.
+An update `s { name = n }` rebuilds the value with its own constructor
+— it applies to the constructors that have every updated field and
+fails with "Non-exhaustive patterns in record update" on the others —
+and is typed as that match, so it may change the type in the variables
+that only updated fields mention (`(Pair 1 True) { pfst = "x" }`).
+A label naming no field of the pattern's constructor is a compile-time
+error, as is a field named twice. A label may be qualified (`M.P {
+M.px = a }`). `C { .. }` (GHC's RecordWildCards) is not part of the
+language.
+
 A constructor may be an operator (Haskell 2010 §4.2.1 `constr → btype
 conop btype`): a symbolic name that begins with a colon, or an
 alphanumeric name written in backticks, declared between its two fields

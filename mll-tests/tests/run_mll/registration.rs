@@ -592,6 +592,18 @@ mll_test!(constructor_operators_qualified, "constructor_operators_qualified.mll"
 mll_lib_test!(constructor_operators_derives, "constructor_operators_derives.mll");
 mll_test!(infix_type_heads, "infix_type_heads.mll");
 mll_test!(operator_pattern_variables, "operator_pattern_variables.mll");
+// Records by constructor: record patterns `C { f = p }` / `C {}` in every
+// pattern position and across modules, a field at a different position in
+// each constructor (selector, pattern, construction, update), fields
+// declared under one signature `C { a, b :: T }`, and those through the
+// JSON/Generic derives (F12d, F12e, Q2, Q86, Q14, Q69).
+mll_test!(record_patterns, "record_patterns.mll");
+mll_test!(record_patterns_declarations, "record_patterns_declarations.mll");
+mll_test!(record_patterns_import, "record_patterns_import.mll");
+mll_test!(record_patterns_qualified, "record_patterns_qualified.mll");
+mll_test!(record_field_positions, "record_field_positions.mll");
+mll_test!(record_shared_field_types, "record_shared_field_types.mll");
+mll_lib_test!(record_shared_fields_derives, "record_shared_fields_derives.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");
@@ -1200,6 +1212,7 @@ fn mll_case_registry_is_complete() {
         "FixityPow.mll",
         "FixityTypeOps.mll",
         "ConOpDefs.mll",
+        "RecDefs.mll",
     ];
 
     let source = std::fs::read_to_string("tests/run_mll/registration.rs")

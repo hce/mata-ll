@@ -665,6 +665,20 @@ pub enum Pattern {
         name: String,
         args: Vec<Pattern>,
     },
+    /// Record pattern: `C { f = p, g = q }`, `C {}` (Haskell 2010 §3.17.1
+    /// `apat → qcon { fpat1 , … , fpatk }`, `k ≥ 0`) — the constructor and
+    /// the field patterns as written: label and pattern, in source order (a
+    /// pun `C { f }` is `f = f`). §3.17.2 defines it by the positional
+    /// pattern it stands for: each named field's pattern at the field's
+    /// position in `C`, a wildcard at every other. Which position that is
+    /// depends on the declaration of `C`, so the node lives until the type
+    /// checker has registered the program's types and then becomes that
+    /// `Constructor` pattern (`Checker::lower_record_patterns`): nothing
+    /// that matches, analyses or compiles a pattern sees a record form.
+    Record {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+    },
     /// Literal pattern: `0`, `"hello"`
     LitPat(Literal),
     /// Parenthesized pattern
@@ -713,6 +727,62 @@ pub struct PatChain {
     pub rest: Vec<(ChainOp, Pattern)>,
 }
 
+impl Clause {
+    /// Call `f` on every pattern of this equation: its parameters and the
+    /// patterns inside its guards, body and `where` group.
+    pub fn for_each_pattern_mut(&mut self, f: &mut impl FnMut(&mut Pattern)) {
+        let expr = |e: &mut Expr, f: &mut dyn FnMut(&mut Pattern)| {
+            let owned = std::mem::replace(e, Expr::Lit(Literal::Unit));
+            *e = owned.map_patterns(&mut |p| f(p));
+        };
+        self.patterns.iter_mut().for_each(&mut *f);
+        for g in &mut self.guards {
+            expr(&mut g.condition, f);
+            expr(&mut g.body, f);
+        }
+        if let Some(body) = &mut self.body {
+            expr(body, f);
+        }
+        for ld in &mut self.where_binds {
+            ld.patterns.iter_mut().for_each(&mut *f);
+            expr(&mut ld.body, f);
+        }
+    }
+}
+
+impl Module {
+    /// Call `f` on every pattern of the program: THE enumeration of where
+    /// a pattern can stand after parsing — the equations of functions,
+    /// instance methods and class default methods, and everything
+    /// `Clause::for_each_pattern_mut` finds inside them.
+    pub fn for_each_pattern_mut(&mut self, f: &mut impl FnMut(&mut Pattern)) {
+        for decl in &mut self.decls {
+            match decl {
+                Decl::FunDef { clauses, .. } => {
+                    for c in clauses {
+                        c.for_each_pattern_mut(f);
+                    }
+                }
+                Decl::InstanceDecl { methods, .. } => {
+                    for m in methods {
+                        for c in &mut m.clauses {
+                            c.for_each_pattern_mut(f);
+                        }
+                    }
+                }
+                Decl::ClassDecl { methods, .. } => {
+                    for m in methods {
+                        for c in m.default_clauses.iter_mut().flatten() {
+                            c.for_each_pattern_mut(f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Pattern {
     /// Call `f` on every variable this pattern binds, in source order — THE
     /// enumeration of a surface pattern's binders (the parser's pattern-binding
@@ -725,6 +795,11 @@ impl Pattern {
             Pattern::Constructor { args, .. } => {
                 for a in args {
                     a.for_each_var(f);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields {
+                    p.for_each_var(f);
                 }
             }
             Pattern::Paren(inner) | Pattern::Bang(inner) | Pattern::Lazy { inner, .. } => {
@@ -993,6 +1068,38 @@ impl Expr {
             Expr::Tuple(xs) => Expr::Tuple(xs.into_iter().map(|x| f(x)).collect()),
             Expr::Spanned(sp, inner) => Expr::Spanned(sp, Box::new(f(*inner))),
         }
+    }
+
+    /// Call `f` on every pattern of this expression tree, the nested
+    /// expressions' included: case alternatives, the parameters of local
+    /// equations, pattern binds of a `do` block. (A lambda's parameters are
+    /// variables; the parser writes a lambda over patterns as a `case`.)
+    /// `f` receives each pattern once, whole.
+    pub fn map_patterns(mut self, f: &mut impl FnMut(&mut Pattern)) -> Expr {
+        let local_defs = |binds: &mut Vec<LocalDef>, f: &mut dyn FnMut(&mut Pattern)| {
+            for ld in binds {
+                ld.patterns.iter_mut().for_each(&mut *f);
+            }
+        };
+        match &mut self {
+            Expr::Case { branches, .. } => {
+                for br in branches {
+                    f(&mut br.pattern);
+                }
+            }
+            Expr::Let { binds, .. } => local_defs(binds, f),
+            Expr::Do(stmts) => {
+                for s in stmts {
+                    match s {
+                        DoStmt::PatternBind { pattern, .. } => f(pattern),
+                        DoStmt::DoLet { binds } => local_defs(binds, f),
+                        DoStmt::Bind { .. } | DoStmt::Expr(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.map_subexprs(&mut |e| e.map_patterns(f))
     }
 
     /// Call `f` on each DIRECT sub-expression, by reference. The read-only

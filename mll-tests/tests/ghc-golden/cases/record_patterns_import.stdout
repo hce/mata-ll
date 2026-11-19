@@ -1,0 +1,11 @@
+(P {px = 2, py = 1},P {px = 0, py = 0},7)
+[12,12,0]
+[Circle {name = "z", radius = 2},Rect {name = "z", w = 3, h = 4},Dot]
+["c r=2","r 3x4","dot"]
+([1,2,3],[1,2,3])
+[A {v = 9},B {tagB = "b", v = 9},C {tagC = "c", n = 0, v = 9}]
+(304,506,7)
+(9,Own {label = "l", at = P {px = 0, py = 0}})
+(W {unW = 1},2,W {unW = 4})
+(3,(:+) {re = 8, im = 2},(:+) {re = 0, im = 1})
+(Own {label = "local", at = P {px = 1, py = 1}},Own {label = "local!", at = P {px = 1, py = 1}})

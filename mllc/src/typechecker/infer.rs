@@ -430,6 +430,11 @@ impl Checker {
                 }
                 Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
                 Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
+                // A record pattern still here has no positional form (see
+                // `lower_record_patterns`): inference reports why. As for
+                // an unregistered constructor below, it counts as a
+                // catch-all so no second error follows.
+                Pattern::Record { .. } => return Head::Wild,
                 Pattern::Var(_) | Pattern::Wildcard => return Head::Wild,
                 Pattern::Constructor { name, args } => {
                     // An unregistered name is an error reported
@@ -640,6 +645,7 @@ fn has_open_literal(p: &Pattern) -> bool {
         Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
         Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
         Pattern::Constructor { args, .. } => args.iter().any(has_open_literal),
+        Pattern::Record { fields, .. } => fields.iter().any(|(_, p)| has_open_literal(p)),
         Pattern::Tuple(ps) => ps.iter().any(has_open_literal),
         Pattern::Var(_) | Pattern::Wildcard => false,
     }
@@ -2217,6 +2223,13 @@ impl Checker {
 
                 Ok((TPattern::Constructor { name: con_key, args: targs, skolems }, subst, givens))
             }
+            // Only a record pattern without a positional form arrives
+            // here (`lower_record_patterns` has replaced every other one):
+            // this is where the reason is reported.
+            Pattern::Record { name, fields } => {
+                let positional = self.record_pattern(name, fields)?;
+                self.check_pattern(&positional, expected, env)
+            }
             Pattern::Paren(inner) => self.check_pattern(inner, expected, env),
             // A bang changes when the value is evaluated, not its type.
             Pattern::Bang(inner) => {
@@ -2671,12 +2684,9 @@ impl Checker {
                     return Err(self.unbound_constructor(constructor));
                 }
 
-                // The CONSTRUCTOR's own fields in declaration order. (The
-                // type-wide `record_fields` table once served here: for a
-                // multi-constructor record `data T = A { x } | B { y }` it
-                // demanded A's field of a `B { y = 1 }` construction —
-                // "Missing field 'x' in constructor 'B'" — a valid program
-                // rejected.)
+                // The CONSTRUCTOR's own fields in declaration order (see
+                // `records.rs`: a field's position belongs to a
+                // constructor, not to the field's name).
                 let con_key = constructor.to_string();
                 let field_order: Vec<(String, usize)> = self
                     .con_record_fields
@@ -2692,7 +2702,8 @@ impl Checker {
                     match pos {
                         Some(i) => ordered_args[i] = Some(val),
                         None => return Err(DiagnosticKind::Other(format!(
-                            "Unknown field '{}' for constructor '{}'", name, constructor
+                            "Unknown field '{}' for constructor '{}'",
+                            self.source_name(name), constructor
                         ))),
                     }
                 }
@@ -2714,76 +2725,7 @@ impl Checker {
                 );
                 self.infer_expr(&desugared, env)
             }
-            Expr::RecordUpdate { expr, updates } => {
-                // Infer the record expression type
-                let (rec_te, rec_ty, mut subst) = self.infer_expr(expr, env)?;
-
-                // Determine the type name from the first update field
-                let first_field = &updates[0].0;
-                let (type_name, _) = self.record_fields.get(first_field)
-                    .ok_or_else(|| DiagnosticKind::Other(format!(
-                        "Unknown record field '{}'", first_field
-                    )))?.clone();
-
-                // Collect all fields for this type with their indices
-                let mut all_fields: Vec<(String, usize)> = Vec::new();
-                for (field_name, (tn, idx)) in &self.record_fields {
-                    if *tn == type_name {
-                        all_fields.push((field_name.clone(), *idx));
-                    }
-                }
-                let num_fields = all_fields.len();
-
-                // Process update expressions and verify fields
-                let mut typed_updates = Vec::new();
-                for (field_name, field_expr) in updates {
-                    let (field_tn, field_idx) = self.record_fields.get(field_name)
-                        .ok_or_else(|| DiagnosticKind::Other(format!(
-                            "Unknown record field '{}'", field_name
-                        )))?.clone();
-                    if field_tn != type_name {
-                        return Err(DiagnosticKind::Other(format!(
-                            "Field '{}' belongs to type '{}', not '{}'",
-                            field_name, field_tn, type_name
-                        )));
-                    }
-                    if let Some(con) = self.existential_fields.get(field_name) {
-                        // The new value's type would have to match a type
-                        // that was erased when the record was packed —
-                        // unknowable. Rebuild the record with its
-                        // constructor instead.
-                        return Err(DiagnosticKind::Other(format!(
-                            "Field '{}' of constructor '{}' has an existential type and cannot be record-updated: the type the new value must have was erased when the record was packed, so there is nothing to check the new value against. Rebuild the value with '{}' instead",
-                            field_name, con, con)));
-                    }
-                    let env2 = env.applied(&subst);
-                    let (te, val_ty, s) = self.infer_expr(field_expr, &env2)?;
-                    subst = subst.compose(&s);
-                    // Unify the new value against the field's DECLARED type (read
-                    // off the field selector `field :: Rec -> FieldTy`). Without
-                    // this the value is typed in isolation, so a numeric literal
-                    // update defaults on its own (now to Integer) instead of
-                    // taking the field type — record *construction* already gets
-                    // this by desugaring to a constructor application.
-                    if let Some(sel) = env.lookup(field_name) {
-                        let sel = sel.clone();
-                        if let Ty::Arrow(rec_arg, field_ty, _) = self.instantiate(&sel) {
-                            let s1 = self.unify(&rec_arg.apply_subst(&subst), &rec_ty.apply_subst(&subst))?;
-                            subst = subst.compose(&s1);
-                            let s2 = self.unify(&field_ty.apply_subst(&subst), &val_ty.apply_subst(&subst))?;
-                            subst = subst.compose(&s2);
-                        }
-                    }
-                    typed_updates.push((field_name.clone(), field_idx, te));
-                }
-
-                let result_ty = rec_ty.apply_subst(&subst);
-                Ok((TExpr::new(TExprKind::RecordUpdate {
-                    record: Box::new(rec_te),
-                    updates: typed_updates,
-                    num_fields,
-                }, result_ty.clone()), result_ty, subst))
-            }
+            Expr::RecordUpdate { expr, updates } => self.record_update(expr, updates, env),
             Expr::Tuple(elems) => {
                 let mut telems = Vec::new();
                 let mut elem_types = Vec::new();

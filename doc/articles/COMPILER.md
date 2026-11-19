@@ -217,6 +217,57 @@ Two ordering facts that are easy to get wrong and matter:
   non-variable pattern adds a strict binding that performs the match
   (`local_pattern_binding`).
 
+  *A record construct is the positional form of its constructor*
+  (`typechecker/records.rs`). A field is a component of a CONSTRUCTOR:
+  `data S = A { v :: Int } | B { w :: Int, v :: Int }` has `v` at
+  position 0 of `A` and position 1 of `B`. The checker keeps one table,
+  `con_record_fields` (constructor → its field names in declaration
+  order; a newtype's record constructor included), read through
+  `field_position(con, field)`, and the four record constructs are the
+  Report's translations over it (§3.15, §3.17.2):
+  - *Construction* `C { f = e }` → `C e1 … ek` (`Expr::RecordCon` in
+    `infer.rs`).
+  - *Pattern* `C { f = p }` → `C p1 … pk`, `_` for every field not
+    named, so `C {}` is `C _ … _` for any constructor
+    (`record_pattern`). The parser reads the form as one alternative of
+    the atomic pattern (`parse_record_pattern`; `Pattern::Record` keeps
+    labels as written, a pun `C { f }` is `f = f`), resolution binds the
+    labels, and `lower_record_patterns` rewrites the whole program's
+    patterns in place right after pass 1 (`ast::Module::
+    for_each_pattern_mut` is the enumeration of where a pattern stands)
+    — BEFORE anything reads a pattern, so exhaustiveness, inference, the
+    match compiler, demand and codegen see constructor patterns only. A
+    record pattern that has no positional form (unknown constructor, a
+    label that is no field of it) is left in place and reported by
+    `check_pattern`, which calls the same function and so gets the
+    clause's context and span; the exhaustiveness matrix counts it as a
+    catch-all. The one earlier reader, `desugar.rs`'s irrefutability
+    test for do-binds (it runs before the checker), asks the constructor
+    and the field patterns, which needs no positions.
+  - *Selector*: `define_selectors` classifies every field. A field at
+    one position in EVERY constructor of its type is read by index
+    (`TModule::record_accessors`, codegen's inline fast path — the only
+    record knowledge left after the checker). Any other field — a
+    different position per constructor, or missing from one — gets an
+    ordinary function `f (C1 _ … y … _) = y; …; f _ = error "No match in
+    record selector f"`, synthesized as AST clauses and checked by
+    `check_function` at the selector's registered type.
+  - *Update* `e { f = v }` (`record_update`): for a `data` type with one
+    constructor, `TExprKind::RecordUpdate` (codegen copies the table and
+    overwrites slots; a `LuaDict` record by key), typed as the match it
+    stands for — two instantiations of the constructor, kept fields
+    equal in both — so the type may change where only updated fields
+    mention a variable. For every other type (several constructors, or a
+    newtype, which has no table) the translation itself: `let v = … in
+    case e of { C1 x1 … xk -> C1 x1 … v … xk; …; _ -> error
+    "Non-exhaustive patterns in record update" }` over the constructors
+    that have every updated field, inferred as that expression.
+  Before 2026-11 there was a second table, one slot index per field
+  NAME (last constructor wins), behind the selectors and the update:
+  `v (A 1)` read slot 3 of a two-slot table, and an update copied
+  `1..number of field names of the type` slots, dropping a component of
+  a tagged value.
+
   *A strict field is written into the TIR as the report defines it.*
   `strict_fields.rs` runs as the last step of type checking, over user
   code and every derived instance, and rewrites each expression
@@ -347,7 +398,11 @@ applied so every `TExpr.ty` is fully resolved.
 
 ### Module checking is multi-pass (`check_module`, `typechecker/mod.rs:3008`)
 Order matters because later passes depend on earlier registrations:
-1. **Pass 1** — type aliases, data types, newtypes.
+1. **Pass 1** — type aliases, data types, newtypes. Directly after it
+   `lower_record_patterns` rewrites every record pattern of the program
+   to its positional constructor pattern (see "A record construct is
+   the positional form of its constructor" above), which is why
+   `check_module` takes the module mutably.
 2. **Pass 2** — typeclass declarations + type families.
 3. **Pass 3** — type signatures + FFI info (`LuaPure`/`LuaIO`/`LuaTry` etc.).
 4. **Pass 4a** — `deriving` clauses (must run before 4b so derived instances
@@ -1527,8 +1582,10 @@ apart is done entirely in `modules.rs`, before the merge
   reference are not looked up in the module's scope: the methods an
   instance declaration defines are the methods of its class
   (`ModuleLoader::class_methods`, `Rename::method_of`), and the field
-  labels of a record construction `C { f = e }` are the fields of `C`
-  (`ModuleLoader::con_fields`, `Rename::field_of`); a record update's
+  labels of a record construction `C { f = e }` and of a record pattern
+  `C { f = p }` are the fields of `C` (`ModuleLoader::con_fields`,
+  `Rename::field_of` — one function for both; a qualified label `M.f`
+  names the field the module's scope binds `M.f` to); a record update's
   labels are fields in scope. The label of a field selection `r.f` /
   `(.f)` is written by the parser as a reserved spelling
   (`ast::field_selection`) and bound to a field in scope — unqualified,

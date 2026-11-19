@@ -466,6 +466,46 @@ is shown as `(:+) 1 2` and `(:+) {re = 1, im = 2}`. What differs:
   level) is reported as a signature without a definition, where GHC
   says "Invalid data constructor in type signature".
 
+## Records: as in GHC, with five gaps
+
+A field is a component of a constructor, and every record construct is
+the positional form of the constructor it is used with (Haskell 2010
+§3.15, §3.17.2), as in GHC: fields are declared one by one or several
+under one signature (`P { px, py :: Int }`, `Rect { name :: String, w,
+h :: !Int }` — each field gets the type and the strictness flag); a
+record pattern `C { f = p, g = q }` names fields in any order, matches
+the others with `_`, binds tighter than application (`f P { px = a } n`
+takes two arguments) and stands wherever a pattern stands; `C {}`
+matches any value built with `C`, whatever `C`'s arity and whether or
+not it was declared with field names (`Just {}`, `(:+) {}`); a field
+pun `C { f }` is `C { f = f }` in patterns, construction and update
+(GHC's NamedFieldPuns, part of its default language GHC2021); a
+selector applied to a value whose constructor lacks the field fails
+with GHC's "No match in record selector f"; an update applies to the
+constructors that have every updated field, fails with
+"Non-exhaustive patterns in record update" on the others, and may
+change the type in the variables only updated fields mention; a label
+may be qualified (`M.P { M.px = a }`). `C { .. }` is rejected, as GHC's
+default language rejects it (RecordWildCards). What differs:
+
+- A label next to a constructor — in a record pattern or a record
+  construction — is read as a field OF THAT CONSTRUCTOR, whether or not
+  the field's name is in scope unqualified: `import M (P(P))` followed
+  by `P { px = a }` is accepted, where GHC says `px` is not in scope.
+  (A record update's labels are looked up in scope, as in GHC.)
+- A record construction that leaves a field out is an error ("Missing
+  field"), where GHC warns and leaves the field undefined; so `C {}` as
+  an EXPRESSION is accepted only for a constructor without fields.
+- The field list of a record declaration, construction or update may
+  end in a comma (`P { px = 1, py = 2, }`), which GHC rejects. A record
+  pattern's may not.
+- The constructors of built-in syntax take no record braces: `[] {}`,
+  `() {}` and `(,) {}` are parse errors (`(:) {}` and `Just {}` are
+  fine).
+- A failed record selector, update or lazy record pattern raises GHC's
+  message without GHC's `file:line:col:` prefix, like every other
+  pattern-match failure.
+
 ## HashMap, Data.Map, and Data.Set
 
 `HashMap k v` is the primitive, backed by Lua tables — and since the

@@ -2088,11 +2088,27 @@ impl Rename<'_> {
 
     /// The canonical name of the field labelled `label` of constructor
     /// `con` (canonical), when `con` is a record constructor with such a
-    /// field; the label as written otherwise (the type checker reports it).
+    /// field. A label is the field's own name, or a qualified name the
+    /// module's scope binds to that field (`M.P { M.px = 1 }`). THE
+    /// reading of a label next to a constructor: record construction and
+    /// record patterns both come here.
+    ///
+    /// A label that names no field of `con` is an error the type checker
+    /// reports, and GHC's two readings of it are told apart here, where
+    /// the scope is known: a label the scope binds to a field (of another
+    /// constructor) becomes that field's canonical name — "Constructor
+    /// 'Circle' does not have field 'w'" — and any other stays as written
+    /// — "Not in scope".
     fn field_of(&self, con: &str, label: &str) -> String {
+        let names = |src: &str, canon: &str| {
+            src == label
+                || (Self::is_qualified_spelling(label)
+                    && self.vals.get(label).is_some_and(|target| target == canon))
+        };
         self.con_fields.get(con)
-            .and_then(|fs| fs.iter().find(|(src, _)| src == label))
+            .and_then(|fs| fs.iter().find(|(src, canon)| names(src, canon)))
             .map(|(_, canon)| canon.clone())
+            .or_else(|| self.vals.get(label).filter(|target| self.fields.contains(*target)).cloned())
             .unwrap_or_else(|| label.to_string())
     }
 
@@ -2120,6 +2136,24 @@ impl Rename<'_> {
                 Pattern::Constructor {
                     name,
                     args: args.iter().map(|a| self.pattern(a)).collect(),
+                }
+            }
+            // The labels of a record pattern are fields of its
+            // constructor, named through it exactly as a record
+            // construction's are (`field_of`). `True {}` and `False {}`
+            // are the literals.
+            Pattern::Record { name, fields } => {
+                let name = self.c(name);
+                if fields.is_empty()
+                    && let Some(b) = Self::boolean(&name)
+                {
+                    return Pattern::LitPat(Literal::Bool(b));
+                }
+                Pattern::Record {
+                    fields: fields.iter()
+                        .map(|(f, p)| (self.field_of(&name, f), self.pattern(p)))
+                        .collect(),
+                    name,
                 }
             }
             Pattern::Paren(inner) => Pattern::Paren(Box::new(self.pattern(inner))),

@@ -195,6 +195,21 @@ or the associativities disagree (the GHC precedence-parsing rule), so
 (\texttt{:+:}, a constructor in backticks) is grouped like any operator and
 written into the tree as the ordinary constructor application.
 
+A record pattern \texttt{C \{ f = p \}} is one alternative of the atomic
+pattern (\texttt{parse\_record\_pattern}), so every pattern position reads
+it, and it is returned as written (\texttt{Pattern::Record}): which
+component a label names depends on the declaration of \texttt{C}.  Module
+resolution binds the constructor and its labels
+(\texttt{Rename::field\_of}, shared with record construction), and the type
+checker, once it has registered every type, replaces each record pattern by
+the positional constructor pattern it stands for
+(\texttt{Checker::lower\_record\_patterns} in
+\texttt{typechecker/records.rs}).  That file holds the one table of where a
+field is --- a constructor's field names in declaration order --- and the
+four constructs that read it: record construction, record patterns, the
+selectors and record update.  Nothing after the checker knows a record
+pattern.
+
 Layout handling is Haskell 2010 \S10.3 as one property of the token stream.
 The parser keeps the innermost layout context (\texttt{Layout}): the column of
 the implicit block whose items it is reading --- the module's declarations, a

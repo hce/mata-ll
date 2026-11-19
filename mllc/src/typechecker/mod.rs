@@ -7,6 +7,7 @@ mod ffi;
 mod solve;
 mod derive;
 mod infer;
+mod records;
 mod kind;
 mod prelude;
 mod usage;
@@ -603,13 +604,23 @@ pub struct Checker {
     /// and `Pretty [Bool]`, both `List`) — would silently mis-dispatch. Caught
     /// at declaration instead, like GHC's duplicate/overlapping-instance error.
     checked_instance_heads: HashSet<(String, InstHead)>,
-    /// Record field accessors: field_name -> (type_name, lua_index)
-    pub record_fields: HashMap<String, (String, usize)>,
+    /// Record fields: field name -> the type that declares it (a field is
+    /// one selector, so it belongs to one type, and may be a component of
+    /// several of that type's constructors).
+    pub record_fields: HashMap<String, String>,
     /// Each record constructor's OWN field names in declaration order:
-    /// `data T = A { x :: Int } | B { y :: Int }` gives A -> [x], B -> [y].
-    /// Record construction (`B { y = 1 }`) is checked against this, not
-    /// the type-wide `record_fields` (which would demand A's fields too).
-    con_record_fields: HashMap<String, Vec<String>>,
+    /// `data T = A { x :: Int } | B { y :: Int, x :: Int }` gives A -> [x],
+    /// B -> [y, x]; a newtype's record constructor has its one field. THE
+    /// table of where a field is: a field's position is a fact about a
+    /// (constructor, field) pair — `x` is component 0 of `A` and component
+    /// 1 of `B` — and record construction, record patterns, record update
+    /// and the selectors all read it here (`records.rs`). A table of one
+    /// position per field NAME, which this replaced, was right only for
+    /// the constructor it happened to be written for last.
+    pub(super) con_record_fields: HashMap<String, Vec<String>>,
+    /// The constructors of each data type and newtype this module set
+    /// declares, in declaration order.
+    pub(super) type_cons: HashMap<String, Vec<String>>,
     /// Type names that derive `LuaDict` (validated in `derive_luadict`): their
     /// constructor emits a name-keyed Lua table rather than a positional one.
     luadict_types: HashSet<String>,
@@ -844,6 +855,7 @@ impl Checker {
             checked_instance_heads: HashSet::new(),
             record_fields: HashMap::new(),
             con_record_fields: HashMap::new(),
+            type_cons: HashMap::new(),
             luadict_types: HashSet::new(),
             newtype_types: HashSet::new(),
             newtype_shapes: HashMap::new(),
@@ -930,10 +942,6 @@ impl Checker {
         let id = self.next_mult;
         self.next_mult += 1;
         Mult::Var(id)
-    }
-
-    fn instantiate(&mut self, scheme: &Scheme) -> Ty {
-        self.instantiate_with_map(scheme).0
     }
 
     /// Instantiate a scheme, also returning the var→fresh-type map so callers
@@ -2100,11 +2108,13 @@ impl Checker {
             }
         }
 
+        self.type_cons.insert(name.to_string(), Vec::new());
         for (i, con) in constructors.iter().enumerate() {
             // Claim the constructor's canonical name. A duplicate within
             // one module was reported by the claim; skip it so it cannot
             // clobber the existing registration with conflicting tags.
             let Some(con_key) = self.claim_constructor_name(&con.name, name, i + 1, constructors.len()) else { continue };
+            self.type_cons.entry(name.to_string()).or_default().push(con_key.clone());
 
             // Collect existential type variables for this constructor
             let mut ex_tvars: Vec<TyVar> = con.existential_vars.iter()
@@ -2197,7 +2207,7 @@ impl Checker {
                     con.name.clone(),
                     fields.iter().map(|f| f.name.clone()).collect(),
                 );
-                for (fi, field) in fields.iter().enumerate() {
+                for field in fields.iter() {
                     // A field name already registered by ANOTHER type (of
                     // the same module: every module's fields have canonical
                     // names of their own) would silently overwrite that
@@ -2208,7 +2218,7 @@ impl Checker {
                     // component. GHC rejects the redeclaration; so do we.
                     // A repeated field WITHIN one type (shared by two of
                     // its constructors) stays legal, as in Haskell.
-                    if let Some((other_ty, _)) = self.record_fields.get(&field.name)
+                    if let Some(other_ty) = self.record_fields.get(&field.name)
                         && other_ty != name {
                             let other_ty = other_ty.clone();
                             self.push_error_ctx_note(
@@ -2268,8 +2278,7 @@ impl Checker {
                     if field_ty.free_vars().iter()
                         .any(|v| con.existential_vars.contains(&v.name)) {
                         self.existential_fields.insert(field.name.clone(), con.name.clone());
-                        let index = if constructors.len() == 1 { fi + 1 } else { fi + 2 };
-                        self.record_fields.insert(field.name.clone(), (name.to_string(), index));
+                        self.record_fields.insert(field.name.clone(), name.to_string());
                         continue;
                     }
                     // accessor :: DataType -> FieldType
@@ -2281,9 +2290,7 @@ impl Checker {
                         mult_vars: vec![],
                         ty: accessor_ty,
                     });
-                    // Store field index for codegen
-                    let index = if constructors.len() == 1 { fi + 1 } else { fi + 2 };
-                    self.record_fields.insert(field.name.clone(), (name.to_string(), index));
+                    self.record_fields.insert(field.name.clone(), name.to_string());
                 }
             }
         }
@@ -2375,6 +2382,7 @@ impl Checker {
         name: &str,
         type_vars: &[String],
         con_name: Option<&str>,
+        field: Option<&str>,
         inner: &Type,
     ) {
         self.register_kind(name, type_vars.len());
@@ -2402,6 +2410,14 @@ impl Checker {
             name.to_string(),
             (con_key.clone(), inner.clone()),
         );
+        // The record form's field is a field like a data type's: the one
+        // component of the one constructor, for record construction,
+        // patterns and update alike.
+        self.type_cons.insert(name.to_string(), vec![con_key.clone()]);
+        if let Some(field) = field {
+            self.con_record_fields.insert(con_key.clone(), vec![field.to_string()]);
+            self.record_fields.insert(field.to_string(), name.to_string());
+        }
         self.constructors.insert(con_key.clone(), ConInfo {
             type_name: name.to_string(),
             variant_index: 1,
@@ -2546,7 +2562,7 @@ impl Checker {
     /// Check a module, with orphan instance detection.
     /// `local_start` is the index into `module.decls` where locally-defined
     /// declarations begin (everything before is prelude or imported).
-    pub fn check_module_with_local_start(&mut self, module: &Module, local_start: usize) -> TModule {
+    pub fn check_module_with_local_start(&mut self, module: &mut Module, local_start: usize) -> TModule {
         // Collect names defined locally (classes and types)
         let mut local_classes: HashSet<String> = HashSet::new();
         let mut local_types: HashSet<String> = HashSet::new();
@@ -2569,7 +2585,7 @@ impl Checker {
     /// FIXED order; each is a named method whose doc comment states what it
     /// needs from the passes before it and what it provides to the ones
     /// after. Do not reorder the calls without re-reading those contracts.
-    pub fn check_module(&mut self, module: &Module) -> TModule {
+    pub fn check_module(&mut self, module: &mut Module) -> TModule {
         self.resolution = module.resolution.clone();
 
         self.preregister_families_and_aliases(module);
@@ -2584,6 +2600,14 @@ impl Checker {
         self.infer_declared_kinds(&module.decls);
 
         self.register_type_declarations(module);
+
+        // Every constructor's fields are known from here on, and nothing
+        // has looked at a pattern yet: record patterns become the
+        // positional patterns they stand for (see `records.rs`), so every
+        // pass below — exhaustiveness, inference, and all that follows the
+        // checker — works on constructor patterns only.
+        self.lower_record_patterns(module);
+        let module = &*module;
 
         // Pass 1b: infer the type-variable kind of every class the module
         // declares, order-independently (a superclass declared later still
@@ -2621,12 +2645,7 @@ impl Checker {
         let (has_main, exports, constrained_exports) =
             self.check_functions_and_exports(module, &sigs, &mut data_defs, &mut functions);
 
-        // Sorted so codegen emits accessors (and assigns their __mll_fn slots)
-        // in a deterministic order; record_fields is a HashMap.
-        let mut record_accessors: Vec<(String, usize)> = self.record_fields.iter()
-            .map(|(name, (_, idx))| (name.clone(), *idx))
-            .collect();
-        record_accessors.sort();
+        let record_accessors = self.define_selectors(&mut functions);
 
         // Reject exports whose signature uses a type that cannot cross the FFI
         // boundary (a polymorphic value, a constrained/dictionary type, a
@@ -2754,8 +2773,8 @@ impl Checker {
                 Decl::DataDef { name, type_vars, constructors, .. } => {
                     self.register_data_type(name, type_vars, constructors);
                 }
-                Decl::NewtypeDef { name, type_vars, con_name, inner, .. } => {
-                    self.register_newtype(name, type_vars, con_name.as_deref(), inner);
+                Decl::NewtypeDef { name, type_vars, con_name, field, inner, .. } => {
+                    self.register_newtype(name, type_vars, con_name.as_deref(), field.as_deref(), inner);
                 }
                 _ => {}
             }

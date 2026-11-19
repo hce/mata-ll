@@ -1,0 +1,14 @@
+(P {px = 1, py = 2},P {px = 3, py = 4},5,6)
+(True,True,True,EQ)
+[Circle {name = "c", radius = 1},Rect {name = "r", w = 2, h = 3},Tri {a = 3, b = 4, c = 5, name = "t"}]
+(Rect {name = "r", w = 2, h = 3},Tri {a = 3, b = 4, c = 5, name = "t"})
+[6,10,12]
+(["c","r","t"],2,3,4)
+(True,True,True)
+(Rect {name = "r", w = 2, h = 30},Tri {a = 3, b = 40, c = 5, name = "u"})
+Mix {lo = 1, hi = 2, labels = ["a"], notes = [], count = 3}
+(True,2.5,["y","z"])
+(11,20,4)
+(7,7)
+((:+) {re = 3, im = 4},(:+) {re = 1, im = 2},5,6,(:+) {re = 1, im = -2})
+((:+) {re = 1, im = 9},True,True)

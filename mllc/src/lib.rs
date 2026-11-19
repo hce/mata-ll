@@ -517,7 +517,7 @@ fn compile_impl(
 
     // Type check
     checker.set_prelude_decl_count(prelude_count);
-    let tir_module = checker.check_module_with_local_start(&module, local_start);
+    let tir_module = checker.check_module_with_local_start(&mut module, local_start);
 
     if !checker.errors.is_empty() {
         let errors = std::mem::take(&mut checker.errors);

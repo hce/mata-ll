@@ -44,6 +44,76 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **Records by constructor: record patterns `C { f = p }` / `C {}`, fields
+  declared under one signature `C { a, b :: T }`, and selectors and
+  updates that find a field where the value's constructor has it** (wrong
+  rejection, and wrong output). GHC accepts `data P = P { px, py :: Int
+  }`, `Rect { name :: String, w, h :: !Int }`, `swapP P { px = a, py = b
+  } = …`, `area Dot {} = 0`, `isJust' Just {} = True` and `Circle { name
+  = n } -> …`; mata-ll rejected each with a parse error ("Expected '::',
+  found ','", "Expected '=', found '{'"). And for `data S = A { v :: Int
+  } | B { w :: Int, v :: Int }` it compiled `v (A 1)` to a read of slot 3
+  of a two-slot table (`nil`, then "attempt to perform arithmetic on a
+  nil value"), and `(R { rx = 1, ry = 2 }) { rx = 5 }` on `data Q = Q Int
+  | R { rx, ry :: Int }` to a copy that dropped `ry`. One cause: a
+  field's position was kept per field NAME (the last constructor
+  declaring it won), where it is a fact about a (constructor, field)
+  pair. Haskell 2010 defines every record construct by the positional
+  form of the constructor it is used with (§3.15, §3.17.2), and that is
+  now how each is compiled, over one table of each constructor's fields
+  (`typechecker/records.rs`).
+  *Declarations.* `fielddecl → vars :: (type | ! atype)`: every field of
+  the list gets the type and the strictness flag, in the order written —
+  the order of the components, of derived `Show`/`Eq`/`Ord`, of the JSON
+  and Generic derives; each may carry its own `as "key"` rename. A field
+  repeated inside one signature is the duplicate-field error with both
+  places, and `newtype W = W { a, b :: Int }` is the one-field error.
+  *Patterns.* `apat → qcon { fpat1 , … , fpatk }` is one alternative of
+  the atomic pattern, so it stands in every pattern position — function
+  and operator heads (several arguments, no parentheses: it binds tighter
+  than application), `case`, lambda, `let`/`where` and top-level pattern
+  bindings, do-binds (a pattern on a type's only constructor is
+  irrefutable there, a refutable one goes through `fail`), generators,
+  pattern guards, nested, under `!`/`~`/`@`, as an operand of a
+  constructor-operator chain. The type checker replaces it by `C p1 …
+  pk` with `_` for the fields not named, before anything reads a
+  pattern, so `C {}` matches any value of `C` — record constructor or
+  not, any arity (`Just {}`, `(:+) {}`, a GADT constructor, `True {}`) —
+  and exhaustiveness, the match compiler and code generation needed no
+  change. A field pun `C { f }` is `C { f = f }` in patterns,
+  construction and update (GHC's NamedFieldPuns; part of GHC2021). A
+  failed lazy record pattern names the pattern as GHC prints it
+  ("Non-exhaustive patterns in Circle {radius = r}").
+  *Selectors.* A field that every constructor of its type has at one
+  position is still read by index. Any other is a function that matches
+  on the constructor and fails with GHC's "No match in record selector
+  v" on a constructor without the field (it used to return another
+  component or `nil`) (Q2).
+  *Update.* `e { f = v }` applies to the constructors that have every
+  updated field, keeps their other components, and fails with
+  "Non-exhaustive patterns in record update" on the rest; on a type with
+  several constructors, and on a newtype record (which was "Unknown
+  record field"), it is the constructor match the Report defines it as
+  (Q86, Q14). It is typed as that match, so an update may change the
+  type in the variables only updated fields mention (`(Pair 1 True) {
+  pfst = "x" }`, rejected before), and a new value takes its field's
+  type from the constructor: `let px = 50 in p { px = px }` typed `50`
+  as an `Integer` inside an `Int` field, because the field's type was
+  looked up under the field's name in the local scope. Fields of no
+  common constructor, and a field updated twice, are GHC's errors.
+  *Labels.* A label may be qualified, `M.P { M.px = a }`, in patterns,
+  construction and update (Q69).
+  *Errors*, each GHC's: "Constructor 'Circle' does not have field 'w'"
+  with the constructor's fields in a note, "Not in scope: record field
+  'zz'", "Duplicate field name 'px' in record pattern" with both places,
+  "Illegal `..' in record pattern" (RecordWildCards is not in GHC's
+  default language either; the note shows the spelling without it).
+  (GHC-goldened cases `record_patterns`, `record_patterns_declarations`,
+  `record_patterns_import`, `record_patterns_qualified`,
+  `record_field_positions`, `record_shared_field_types`; case
+  `record_shared_fields_derives`; compile_errors and runtime tests.
+  Review ids F12d, F12e, Q2, Q86, Q14, Q69.)
+
 - **Constructor operators: infix constructors `a :+: b` and backtick
   constructors ``a `C` b``, in declarations, expressions and patterns**
   (wrong rejection). GHC accepts all of it and mata-ll knew one infix

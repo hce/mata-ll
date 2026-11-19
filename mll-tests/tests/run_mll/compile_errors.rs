@@ -9009,3 +9009,300 @@ fn operator_pattern_variables_are_linear() {
         &["Conflicting definitions for '+' in an equation for 'f'", "at 2:8"],
     );
 }
+
+// Record patterns and shared-signature field declarations (F12d, F12e):
+// record_patterns.mll, record_patterns_import.mll,
+// record_patterns_qualified.mll, record_field_positions.mll and
+// record_shared_field_types.mll are the accepting side. Each rejection
+// below is one GHC 9.14 makes for the same program.
+
+const RECORD_SHAPES: &str = "data Shape = Circle { name :: String, radius :: Int } | Rect { name :: String, w, h :: !Int } | Dot\n";
+
+/// A label names a field of the pattern's CONSTRUCTOR. A field of a
+/// sibling constructor is GHC-53822 ("Constructor 'Circle' does not have
+/// field 'w'"), a name that is no field is GHC-76037 ("Not in scope"), and
+/// a constructor declared without field names has none — the one record
+/// pattern it takes is `C {}`.
+#[test]
+fn record_pattern_labels_are_fields_of_the_constructor() {
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}f :: Shape -> Int\nf Circle {{ w = x }} = x\nf _ = 0\nmain :: IO ()\nmain = print (f Dot)\n"),
+        &[],
+        &[
+            "Constructor 'Circle' does not have field 'w'",
+            "'Circle' is declared with the fields 'name', 'radius'",
+            "in clause 1 of 'f'",
+        ],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { zz = x } = x\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Not in scope: record field 'zz'", "'P' is declared with the fields 'px', 'py'"],
+    );
+    // A function of the program is no field either.
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nzz :: P -> Int\nzz _ = 0\nf :: P -> Int\nf P { zz = x } = x\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Not in scope: record field 'zz'"],
+    );
+    expect_compile_error(
+        "f :: Maybe Int -> Int\nf Just { px = x } = x\nf _ = 0\nmain :: IO ()\nmain = print (f Nothing)\n",
+        &[],
+        &["Not in scope: record field 'px'", "'Just' is declared without field names", "'Just {}'"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: Maybe Int -> Int\nf Just { px = x } = x\nf _ = 0\nmain :: IO ()\nmain = print (f Nothing)\n",
+        &[],
+        &["Constructor 'Just' does not have field 'px'", "'Just' is declared without field names"],
+    );
+    expect_compile_error(
+        "data Q = Q Int Int | R { rx :: Int }\nf :: Q -> Int\nf Q { rx = x } = x\nf _ = 0\nmain :: IO ()\nmain = print (f (Q 1 2))\n",
+        &[],
+        &["Constructor 'Q' does not have field 'rx'"],
+    );
+    // In a case alternative, a lambda and a let binding alike: the
+    // record pattern is one production of the atomic pattern.
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}f :: Shape -> Int\nf s = case s of\n  Rect {{ radius = r }} -> r\n  _ -> 0\nmain :: IO ()\nmain = print (f Dot)\n"),
+        &[],
+        &["Constructor 'Rect' does not have field 'radius'"],
+    );
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}f :: Shape -> Int\nf = \\Dot {{ name = n }} -> 0\nmain :: IO ()\nmain = print (f Dot)\n"),
+        &[],
+        &["Constructor 'Dot' does not have field 'name'"],
+    );
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}f :: Shape -> Int\nf s = let Circle {{ h = x }} = s in x\nmain :: IO ()\nmain = print (f Dot)\n"),
+        &[],
+        &["Constructor 'Circle' does not have field 'h'"],
+    );
+    // Nested under another pattern.
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}f :: Maybe Shape -> Int\nf (Just Circle {{ w = x }}) = x\nf _ = 0\nmain :: IO ()\nmain = print (f Nothing)\n"),
+        &[],
+        &["Constructor 'Circle' does not have field 'w'"],
+    );
+}
+
+/// A field is named at most once in one record pattern (Haskell 2010
+/// §3.17.2; GHC-85524 "Duplicate field name 'px' in record pattern"), and
+/// a pattern's variables are bound once whether a field pattern or a pun
+/// binds them (GHC-10498).
+#[test]
+fn record_pattern_names_each_field_and_variable_once() {
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = x, px = y } = x\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Duplicate field name 'px' in record pattern: at 3:7 and again", "at 3:15"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px, py = 1, px = 2 } = px\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Duplicate field name 'px' in record pattern"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = a, py = a } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Conflicting definitions for 'a' in an equation for 'f': bound at 3:12 and again", "at 3:20"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\ng :: P -> Int -> Int\ng P { px } px = px\nmain :: IO ()\nmain = print (g (P 1 2) 3)\n",
+        &[],
+        &["Conflicting definitions for 'px' in an equation for 'g': bound at 3:7 and again", "at 3:12"],
+    );
+}
+
+/// A record pattern is typed as the positional pattern it stands for: a
+/// field's pattern at the field's type, the whole at the constructor's
+/// type, an unknown constructor unknown, and one argument of the equation
+/// (it binds tighter than application: `f Just P { px = a }` is two
+/// arguments, as GHC-91938 says of it).
+#[test]
+fn record_pattern_is_typed_as_its_positional_pattern() {
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = \"s\" } = 1\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Cannot unify 'Int' with 'String'"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: Maybe Int -> Int\nf P { px = x } = x\nmain :: IO ()\nmain = print (f Nothing)\n",
+        &[],
+        &["Cannot unify"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf Q { px = x } = 1\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Unknown constructor: Q"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf Q {} = 1\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Unknown constructor: Q"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P {} x = 1\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["The equation for 'f' has 2 arguments, but its type 'P -> Int' has only one argument"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: Maybe P -> Int\nf (Just P { px = a }) = a\nf Just P { px = a } = a\nmain :: IO ()\nmain = print (f Nothing)\n",
+        &[],
+        &["Equations for 'f' have different numbers of arguments"],
+    );
+    // A match by record patterns is checked for coverage like any other;
+    // the missing constructor is named.
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}area :: Shape -> Int\narea Circle {{ radius = r }} = r\narea Rect {{ w = a }} = a\nmain :: IO ()\nmain = print (area Dot)\n"),
+        &[],
+        &["Non-exhaustive patterns in 'area': missing patterns for Dot"],
+    );
+    expect_compile_error(
+        &format!("{RECORD_SHAPES}area :: Shape -> Int\narea Circle {{}} = 1\narea Dot {{}} = 0\nmain :: IO ()\nmain = print (area Dot)\n"),
+        &[],
+        &["Non-exhaustive patterns in 'area': missing patterns for Rect _ _ _"],
+    );
+}
+
+/// `C { .. }` is GHC's RecordWildCards, which neither GHC's default
+/// language nor mata-ll has (GHC-37132: "Illegal `..' in record pattern");
+/// a field pattern list has no trailing comma, and a record pattern takes
+/// no second brace group.
+#[test]
+fn record_pattern_syntax_errors_are_located() {
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { .. } = px\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Illegal `..' in record pattern", "at 3:7", "RecordWildCards", "'P { field = pattern, … }'"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = a, .. } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Illegal `..' in record pattern", "at 3:15"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = a, } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Expected field name, found '}'", "at 3:15"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = a } { py = b } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["found '{'", "at 3:16"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> Int\nf P { 1 = a } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
+        &[],
+        &["Expected field name", "at 3:7"],
+    );
+}
+
+/// A qualified label names the field the alias binds it to; under an alias
+/// that offers no such field it names nothing.
+#[test]
+fn qualified_record_label_resolves_through_its_alias() {
+    let cases_dir = Path::new("tests/cases");
+    expect_compile_error_in(
+        "import qualified RecDefs as R\nf :: R.P -> Int\nf R.P { R.nope = x } = x\nmain :: IO ()\nmain = print (f R.origin)\n",
+        cases_dir,
+        &[],
+        &["Not in scope: record field 'R.nope'"],
+    );
+    expect_compile_error_in(
+        "import qualified RecDefs as R\nf :: R.P -> Int\nf R.P { R.radius = x } = x\nmain :: IO ()\nmain = print (f R.origin)\n",
+        cases_dir,
+        &[],
+        &["does not have field", "'P' is declared with the fields 'px', 'py'"],
+    );
+    expect_compile_error_in(
+        "import qualified RecDefs as R\nf :: R.P -> Int\nf R.P { X.px = x } = x\nmain :: IO ()\nmain = print (f R.origin)\n",
+        cases_dir,
+        &[],
+        &["Not in scope: record field 'X.px'"],
+    );
+}
+
+/// `fielddecl → vars :: type`: the fields of one signature are fields like
+/// any other — named once per constructor (GHC-85524, both places shown),
+/// one for a newtype (GHC-23517), and the list ends in a signature.
+#[test]
+fn shared_signature_field_declarations_keep_the_field_rules() {
+    expect_compile_error(
+        "data P = P { a, a :: Int }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Duplicate field name 'a' in the record declaration of 'P': at 1:14 and again", "at 1:17"],
+    );
+    expect_compile_error(
+        "data P = P { a, b :: Int, c, a :: String }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Duplicate field name 'a' in the record declaration of 'P': at 1:14 and again", "at 1:30"],
+    );
+    expect_compile_error(
+        "newtype W = W { a, b :: Int }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["A newtype has exactly one field", "at 1:18"],
+    );
+    expect_compile_error(
+        "data P = P { px, py }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Expected '::', found '}'", "at 1:21"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: !Maybe Int }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Unexpected strictness (!) annotation in the type of field 'px, py'", "'!(Maybe Int)'"],
+    );
+    // Two constructors still give a shared field one type.
+    expect_compile_error(
+        "data T = A { x, y :: Int } | B { y, z :: String }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Constructors 'A' and 'B' give different types for field 'y'"],
+    );
+    // Two types of one module still cannot share a field name.
+    expect_compile_error(
+        "data T = A { x, y :: Int }\ndata U = U { y, z :: Int }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["'y'"],
+    );
+}
+
+/// A record update rebuilds the value with the constructor it has: the
+/// updated fields are fields of one constructor (GHC-14392: "No constructor
+/// in scope has all of the following fields"), each named once (GHC-85524),
+/// and a new value has its field's type whatever is in scope under the
+/// field's spelling.
+#[test]
+fn record_update_fields_belong_to_one_constructor() {
+    expect_compile_error(
+        "data S = A { v :: Int } | B { w :: Int }\nf :: S -> S\nf s = s { v = 1, w = 2 }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["No constructor of 'S' has all these fields: 'v', 'w'"],
+    );
+    expect_compile_error(
+        "data S = A { v :: Int } | B { w :: Int }\nf :: S -> S\nf s = s { v = 1, v = 2 }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Duplicate field name 'v' in record update"],
+    );
+    expect_compile_error(
+        "data S = A { v :: Int } | B { w :: Int, v :: Int }\nf :: S -> S\nf s = s { v = \"s\" }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot unify"],
+    );
+    expect_compile_error(
+        "data P = P { px, py :: Int }\nf :: P -> P\nf p = let px = \"s\" in p { px = px }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot unify"],
+    );
+    expect_compile_error(
+        "newtype W = W { unW :: Int }\nf :: W -> W\nf x = x { unW = \"s\" }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot unify"],
+    );
+    // An update changes the type only in the variables no kept field
+    // mentions: `two` keeps `a` at Int.
+    expect_compile_error(
+        "data Two a = Two { one :: a, two :: a }\nf :: Two Int -> Two String\nf t = t { one = \"a\" }\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot unify"],
+    );
+}

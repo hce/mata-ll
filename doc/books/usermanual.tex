@@ -432,6 +432,53 @@ olderBob = bob
     { age = 45 }
 \end{lstlisting}
 
+Several fields may share one signature, and a field may be strict; a
+type may have several record constructors, with a field in any of them:
+
+\begin{lstlisting}
+data Point = Point { px, py :: Int }
+
+data Shape
+  = Circle { name :: String, radius :: Int }
+  | Rect { name :: String, w, h :: !Int }
+  | Dot
+\end{lstlisting}
+
+A \emph{record pattern} names the fields it looks at, in any order, and
+ignores the rest.  It needs no parentheses as an argument, and it may
+stand wherever a pattern may --- in a function head, a \texttt{case}, a
+lambda, a \texttt{let}, a \texttt{<-}, nested inside another pattern.
+\texttt{C \{\}} matches any value built with \texttt{C}, also for a
+constructor declared without field names.  A field written without
+\texttt{= pattern} binds a variable of the field's own name:
+
+\begin{lstlisting}
+area :: Shape -> Int
+area Circle { radius = r } = 3 * r * r
+area Rect { h = b, w = a } = a * b
+area Dot {} = 0
+
+describe :: Shape -> String
+describe s = case s of
+  Rect { name, h = 0 } -> name <> " (flat)"
+  Rect { name }        -> name
+  Circle { name }      -> name
+  Dot                  -> "dot"
+
+isJust :: Maybe a -> Bool
+isJust Just {}    = True
+isJust Nothing {} = False
+\end{lstlisting}
+
+A field belongs to its constructor.  The selector \texttt{name} works on
+a \texttt{Circle} and on a \texttt{Rect} and fails on \texttt{Dot}
+(\texttt{No match in record selector name}); the update \texttt{s \{ w
+= 1 \}} rebuilds a \texttt{Rect} and fails on the other two
+(\texttt{Non-exhaustive patterns in record update}).  Naming a field
+the pattern's constructor does not have is a compile-time error.  All of
+this is GHC's behaviour; \texttt{C \{ .. \}} (GHC's
+\texttt{RecordWildCards} extension) is not available.
+
 \subsection{Newtypes}
 
 Zero-cost wrappers:

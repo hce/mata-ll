@@ -1396,3 +1396,79 @@ fn lazy_operand_and_lazy_infix_pattern_of_a_constructor_operator() {
         ),
     ]);
 }
+
+// A selector applied to a value whose constructor lacks the field fails as
+// GHC's does ("No match in record selector v"), and so does an update of
+// fields the value's constructor does not have ("Non-exhaustive patterns in
+// record update"); neither reads another constructor's component. The
+// accepting side is record_field_positions.mll. (Q2, Q86)
+#[test]
+fn selector_and_update_fail_on_a_constructor_without_the_field() {
+    let decl = "data S = A { v :: Int } | B { w :: Int, v :: Int } | N deriving Show\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n";
+    let cases: Vec<(String, &str)> = vec![
+        (format!("{decl}  print (v N)\n"), "No match in record selector v"),
+        (format!("{decl}  print (w (A 1))\n"), "No match in record selector w"),
+        (format!("{decl}  print (map w [B 1 2, N])\n"), "No match in record selector w"),
+        (format!("{decl}  print ((A 1) {{ w = 2 }})\n"), "Non-exhaustive patterns in record update"),
+        (format!("{decl}  print ((N) {{ v = 2 }})\n"), "Non-exhaustive patterns in record update"),
+        (format!("{decl}  print ((A 1) {{ w = 2, v = 3 }})\n"), "Non-exhaustive patterns in record update"),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+    expect_raise_after_before(&cases);
+}
+
+// Every field of a strict shared signature `w, h :: !Int` is strict:
+// construction — positional, record, by update, on a type with one
+// constructor and with several — evaluates each of them although the match
+// that follows reads another field. The lazy fields of the same
+// constructors are record_shared_field_types.mll's. (F12e)
+#[test]
+fn shared_strict_fields_are_each_evaluated() {
+    let multi = "data Shape = Circle { name :: String, radius :: Int } | Rect { name :: String, w, h :: !Int }\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n";
+    let single = "data R = R { tag :: String, w, h :: !Int }\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n";
+    let cases: Vec<String> = vec![
+        format!("{multi}  putStrLn (name (Rect \"r\" (error \"was evaluated\") 2))\n"),
+        format!("{multi}  putStrLn (name (Rect \"r\" 1 (error \"was evaluated\")))\n"),
+        format!("{multi}  putStrLn (name (Rect {{ name = \"r\", h = error \"was evaluated\", w = 1 }}))\n"),
+        format!("{multi}  putStrLn (name ((Rect \"r\" 1 2) {{ w = error \"was evaluated\" }}))\n"),
+        format!("{multi}  putStrLn (name ((Rect \"r\" 1 2) {{ h = error \"was evaluated\" }}))\n"),
+        format!("{single}  putStrLn (tag (R \"r\" (error \"was evaluated\") 2))\n"),
+        format!("{single}  putStrLn (tag (R \"r\" 1 (error \"was evaluated\")))\n"),
+        format!("{single}  putStrLn (tag ((R \"r\" 1 2) {{ h = error \"was evaluated\" }}))\n"),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|c| (c.as_str(), "was evaluated")).collect();
+    expect_raise_after_before(&cases);
+}
+
+// A record pattern evaluates what its positional pattern evaluates: the
+// value to its constructor, and a field only where the field's pattern
+// does. A failed lazy record pattern names the pattern as GHC prints it,
+// and a bang on a record pattern's field forces that field. (F12d)
+#[test]
+fn record_patterns_evaluate_like_their_positional_patterns() {
+    let decl = "data Shape = Circle { name :: String, radius :: Int } | Rect { name :: String, w :: Int, h :: Int } | Dot\n\n";
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("{decl}main :: IO ()\nmain = do\n  putStrLn \"before\"\n  let Circle {{ radius = r }} = Dot\n  print r\n"),
+            "Non-exhaustive patterns in Circle {radius = r}",
+        ),
+        (
+            format!("{decl}f :: Shape -> Int\nf ~Rect {{ w = a, h = 0 }} = a\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  print (f (Rect \"r\" 1 2))\n"),
+            "Non-exhaustive patterns in Rect {w = a, h = 0}",
+        ),
+        (
+            format!("{decl}f :: Shape -> Int\nf Rect {{ w = !a }} = 1\nf _ = 0\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  print (f (Rect \"r\" (error \"was evaluated\") 2))\n"),
+            "was evaluated",
+        ),
+        (
+            format!("{decl}f :: Shape -> Int\nf Rect {{}} = 1\nf _ = 0\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  print (f (error \"was evaluated\"))\n"),
+            "was evaluated",
+        ),
+        (
+            format!("{decl}f :: Shape -> Int\nf Rect {{ h = 0 }} = 1\nf _ = 0\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  print (f (Rect \"r\" (error \"not this one\") (error \"was evaluated\")))\n"),
+            "was evaluated",
+        ),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+    expect_raise_after_before(&cases);
+}

@@ -268,6 +268,14 @@ impl Desugar<'_> {
                 self.irrefutable_cons.contains(name)
                     && args.iter().all(|q| self.pattern_irrefutable(q))
             }
+            // A record pattern is its constructor's pattern with the
+            // field patterns as arguments and wildcards for the rest
+            // (the type checker, which runs after this pass, puts them in
+            // their positions): the same question of the same constructor.
+            Pattern::Record { name, fields } => {
+                self.irrefutable_cons.contains(name)
+                    && fields.iter().all(|(_, q)| self.pattern_irrefutable(q))
+            }
         }
     }
 }

@@ -1,0 +1,7 @@
+(P {px = 2, py = 1},P {px = 0, py = 0})
+([12,12,0],[False,True])
+[1,2,13]
+(Rect {name = "r", w = 30, h = 4},B {tagB = "b", v = 20},7)
+(W {unW = 1},2,W {unW = 4})
+6
+P {px = 40, py = 2}

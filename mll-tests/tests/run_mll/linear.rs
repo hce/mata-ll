@@ -1044,3 +1044,28 @@ fn linear_rejects_liolinear_double_close() {
     assert!(msg.contains("'h' must be consumed exactly once"), "{}", msg);
     assert!(msg.contains("more than once"), "{}", msg);
 }
+
+/// A record update drops the previous value of every updated field, so a
+/// record built from a `%1` value cannot be updated — whichever way the
+/// update is compiled: a type with one constructor (a copy of the record)
+/// and a type with several (a match on the constructor, whose discarded
+/// component is what the checker then reports).
+#[test]
+fn linear_rejects_record_update_over_a_linear_record() {
+    for decl in [
+        "data R = R { held :: Int, n :: Int }\n",
+        "data R = R { held :: Int, n :: Int } | Q { n :: Int }\n",
+    ] {
+        let msg = expect_linear_reject(&format!(
+            "{decl}\
+             build :: Int %1 -> R\n\
+             build h = R h 0\n\
+             swap :: Int %1 -> R\n\
+             swap h = (build h) {{ held = 0 }}\n\
+             main :: IO ()\n\
+             main = print (n (swap 1))\n",
+        ));
+        assert!(msg.contains("'h' must be consumed exactly once"), "{}", msg);
+        assert!(msg.contains("discards"), "{}", msg);
+    }
+}

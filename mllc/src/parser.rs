@@ -389,6 +389,17 @@ impl Parser {
         self.pattern_binders.push(tok);
     }
 
+    /// The variable the binder token at index `tok` binds: an identifier,
+    /// an operator in parentheses (`var → varid | ( varsym )`), or the
+    /// field a punned record label names (`C { M.f }` binds `f`).
+    fn binder_name(&self, tok: usize) -> Option<&str> {
+        match &self.tokens[tok].token {
+            Token::Ident(name) | Token::Operator(name) => Some(name),
+            Token::QualIdent(name) => Some(crate::lexer::unqualified(name)),
+            _ => None,
+        }
+    }
+
     /// THE linearity check (Haskell 2010 §3.17.1: a pattern, and the set of
     /// patterns bound together, names each variable at most once). `from`
     /// is the index of the first token of a binder list the caller has just
@@ -403,12 +414,11 @@ impl Parser {
         for (i, &tok) in list.iter().enumerate() {
             // A pattern variable is an identifier or an operator in
             // parentheses (`var → varid | ( varsym )`).
-            let (Token::Ident(name) | Token::Operator(name)) = &self.tokens[tok].token else {
+            let Some(name) = self.binder_name(tok) else {
                 continue;
             };
             let first = list[..i].iter().copied().find(|&earlier| {
-                matches!(&self.tokens[earlier].token,
-                    Token::Ident(n) | Token::Operator(n) if n == name)
+                self.binder_name(earlier) == Some(name)
             });
             if let Some(first) = first {
                 let mut diag = Diagnostic::parse_at(
@@ -1517,48 +1527,67 @@ impl Parser {
                 if self.at(&Token::RightBrace) {
                     break;
                 }
-                let field_tok = self.cur();
-                let field_name = self.expect_ident()?;
-                // One constructor names each of its fields once: a second
-                // `x ::` would be a second component under the same label,
-                // which no selector, record pattern or update could tell
-                // from the first.
-                if let Some(i) = fields.iter().position(|f| f.name == field_name) {
-                    let mut diag = Diagnostic::parse_at(
-                        format!(
-                            "Duplicate field name '{}' in the record declaration of '{}': \
-                             at {} and again",
-                            field_name, name, self.span_of(field_toks[i]),
-                        ),
-                        self.span_of(field_tok),
-                    );
-                    diag.notes.push(
-                        "a field name labels one component of a constructor; rename \
-                         one of the two fields."
-                            .to_string(),
-                    );
-                    return Err(Box::new(diag));
-                }
-                field_toks.push(field_tok);
-                self.declare(&field_name, DeclaredAs::Field(type_name.to_string()), field_tok);
-                // Optional external-key rename: `fieldName as "key" :: T`.
-                // One shared name for every external boundary (LuaDict table
-                // key, JSON object key). 'as' is not a reserved word — check
-                // for Ident("as").
-                let external_key = if matches!(self.peek(), Token::Ident(s) if s == "as") {
-                    self.advance();
-                    match self.peek().clone() {
-                        Token::StrLit(s) => { self.advance(); Some(self.strlit_as_symbol(s, "a field rename key")?) }
-                        _ => {
-                            return Err(self.err_here(format!(
-                                "Expected a string literal after 'as' in field '{}' (e.g. `{} as \"key\" :: T`), found {}",
-                                field_name, field_name, self.peek()
-                            )));
-                        }
+                // `fielddecl → vars :: (type | ! atype)` with `vars → var1
+                // , … , varn` (Haskell 2010 §4.2.1): the fields of one
+                // signature, in the order written, each with its own
+                // optional external-key rename. Each gets the signature's
+                // type and strictness flag, exactly as if it had been
+                // declared with a signature of its own.
+                let mut group: Vec<(String, Option<String>)> = Vec::new();
+                loop {
+                    let field_tok = self.cur();
+                    let field_name = self.expect_ident()?;
+                    // One constructor names each of its fields once: a second
+                    // `x ::` would be a second component under the same label,
+                    // which no selector, record pattern or update could tell
+                    // from the first.
+                    if let Some(i) = fields.iter().map(|f| &f.name)
+                        .chain(group.iter().map(|(n, _)| n))
+                        .position(|n| *n == field_name)
+                    {
+                        let mut diag = Diagnostic::parse_at(
+                            format!(
+                                "Duplicate field name '{}' in the record declaration of '{}': \
+                                 at {} and again",
+                                field_name, name, self.span_of(field_toks[i]),
+                            ),
+                            self.span_of(field_tok),
+                        );
+                        diag.notes.push(
+                            "a field name labels one component of a constructor; rename \
+                             one of the two fields."
+                                .to_string(),
+                        );
+                        return Err(Box::new(diag));
                     }
-                } else {
-                    None
-                };
+                    field_toks.push(field_tok);
+                    self.declare(&field_name, DeclaredAs::Field(type_name.to_string()), field_tok);
+                    // Optional external-key rename: `fieldName as "key" :: T`.
+                    // One shared name for every external boundary (LuaDict table
+                    // key, JSON object key). 'as' is not a reserved word — check
+                    // for Ident("as").
+                    let external_key = if matches!(self.peek(), Token::Ident(s) if s == "as") {
+                        self.advance();
+                        match self.peek().clone() {
+                            Token::StrLit(s) => { self.advance(); Some(self.strlit_as_symbol(s, "a field rename key")?) }
+                            _ => {
+                                return Err(self.err_here(format!(
+                                    "Expected a string literal after 'as' in field '{}' (e.g. `{} as \"key\" :: T`), found {}",
+                                    field_name, field_name, self.peek()
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    group.push((field_name, external_key));
+                    if self.at(&Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                let shown = group.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
                 self.expect(&Token::DblColon)?;
                 // `field :: !T` (Haskell 2010 §4.2.1 `fielddecl → vars ::
                 // (type | ! atype)`): the flag takes an atomic type.
@@ -1570,7 +1599,7 @@ impl Parser {
                             "Unexpected strictness (!) annotation in the type of field '{}': \
                              the flag applies to the one type atom after it, and the type \
                              continues with {}",
-                            field_name,
+                            shown,
                             self.peek(),
                         ));
                         diag.notes.push(format!(
@@ -1578,7 +1607,7 @@ impl Parser {
                              or a type in parentheses or brackets; put a compound type in \
                              parentheses, '!(Maybe Int)' (GHC rejects the unparenthesised \
                              form the same way).",
-                            field_name,
+                            shown,
                         ));
                         return Err(diag);
                     }
@@ -1586,8 +1615,10 @@ impl Parser {
                 } else {
                     self.parse_type()?
                 };
-                strict.push(field_strict);
-                fields.push(crate::ast::RecordField { name: field_name, external_key, ty: field_type });
+                for (field_name, external_key) in group {
+                    strict.push(field_strict);
+                    fields.push(crate::ast::RecordField { name: field_name, external_key, ty: field_type.clone() });
+                }
                 if self.at(&Token::Comma) {
                     self.advance();
                 } else {
@@ -1792,17 +1823,25 @@ impl Parser {
                 let sel_tok = self.cur();
                 let sel = self.expect_ident()?;
                 self.declare(&sel, DeclaredAs::Field(name.clone()), sel_tok);
+                // One field: a second one is an error whether it shares
+                // the first's signature (`{ a, b :: T }`) or has its own
+                // (`{ a :: T, b :: U }`).
+                let one_field = |p: &Self| -> PResult<()> {
+                    if p.at(&Token::Comma) {
+                        return Err(p.err_here(format!(
+                            "A newtype has exactly one field, so 'newtype {} = \
+                             {} {{ … }}' can declare only one selector",
+                            name,
+                            con_name.as_deref().unwrap_or(&name),
+                        )));
+                    }
+                    Ok(())
+                };
+                one_field(self)?;
                 self.expect(&Token::DblColon)?;
                 self.newtype_strictness_error(&name)?;
                 inner = self.parse_type()?;
-                if self.at(&Token::Comma) {
-                    return Err(self.err_here(format!(
-                        "A newtype has exactly one field, so 'newtype {} = \
-                         {} {{ … }}' can declare only one selector",
-                        name,
-                        con_name.as_deref().unwrap_or(&name),
-                    )));
-                }
+                one_field(self)?;
                 self.expect(&Token::RightBrace)?;
                 field = Some(sel);
             } else {
@@ -2338,12 +2377,16 @@ impl Parser {
                 Token::Comma => ",".to_string(),
                 Token::At => "@".to_string(),
                 Token::Backtick => "`".to_string(),
+                Token::LeftBrace => "{".to_string(),
+                Token::RightBrace => "}".to_string(),
+                Token::Eq => "=".to_string(),
                 other => other.to_string().trim_matches('\'').to_string(),
             };
             let backtick = loc.token == Token::Backtick;
             let closes = matches!(
                 loc.token,
-                Token::RightParen | Token::RightBracket | Token::Comma | Token::At
+                Token::RightParen | Token::RightBracket | Token::RightBrace
+                    | Token::Comma | Token::At
             ) || (backtick && in_backticks);
             if !glue && !closes {
                 out.push(' ');
@@ -2352,7 +2395,8 @@ impl Parser {
             in_backticks ^= backtick;
             glue = matches!(
                 loc.token,
-                Token::LeftParen | Token::LeftBracket | Token::At | Token::Bang | Token::Tilde
+                Token::LeftParen | Token::LeftBracket | Token::LeftBrace
+                    | Token::At | Token::Bang | Token::Tilde
             ) || (backtick && in_backticks);
         }
         out
@@ -3783,6 +3827,11 @@ impl Parser {
                     self.take_lazy(p, out);
                 }
             }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields {
+                    self.take_lazy(p, out);
+                }
+            }
             Pattern::OpChain(chain) => {
                 self.take_lazy(&mut chain.first, out);
                 for (_, operand) in &mut chain.rest {
@@ -4998,11 +5047,10 @@ impl Parser {
                 break;
             }
             let field_name = match self.peek().clone() {
-                Token::Ident(n) => { self.advance(); n }
+                Token::Ident(n) | Token::QualIdent(n) => { self.advance(); n }
                 _ => return Err(self.err_here("Expected field name".to_string())),
             };
-            self.expect(&Token::Eq)?;
-            let value = self.parse_expr()?;
+            let value = self.parse_field_value(&field_name)?;
             updates.push((field_name, value));
             if self.at(&Token::Comma) {
                 self.advance();
@@ -5833,7 +5881,10 @@ impl Parser {
                 Self::pg_irrefutable(inner)
             }
             Pattern::Tuple(ps) => ps.iter().all(Self::pg_irrefutable),
-            Pattern::Constructor { .. } | Pattern::LitPat(_) | Pattern::OpChain(_) => false,
+            Pattern::Constructor { .. }
+            | Pattern::Record { .. }
+            | Pattern::LitPat(_)
+            | Pattern::OpChain(_) => false,
             Pattern::Lazy { .. } => true,
         }
     }
@@ -6080,9 +6131,8 @@ impl Parser {
                         self.advance();
                         break;
                     }
-                    let field_name = self.expect_ident()?;
-                    self.expect(&Token::Eq)?;
-                    let value = self.parse_expr()?;
+                    let field_name = self.parse_field_label()?;
+                    let value = self.parse_field_value(&field_name)?;
                     fields.push((field_name, value));
                     if self.at(&Token::Comma) {
                         self.advance();
@@ -6287,6 +6337,9 @@ impl Parser {
             },
         };
         let pat = match con {
+            // `qcon { fpat, … }` is an atom: it takes no arguments, and
+            // whatever follows it is the next pattern.
+            Some(name) if self.at(&Token::LeftBrace) => self.parse_record_pattern(name)?,
             // `True` and `False` take no arguments here (as they always
             // have): a following atom is the next pattern. Which entity
             // they denote is decided by import resolution, which turns the
@@ -6431,6 +6484,9 @@ impl Parser {
                 self.advance();
                 self.advance();
                 self.advance();
+                if self.at(&Token::LeftBrace) {
+                    return self.parse_record_pattern(name);
+                }
                 Ok(Pattern::Constructor { name, args: vec![] })
             }
             // A variable operator in parentheses is a variable (`var → (
@@ -6497,10 +6553,17 @@ impl Parser {
                 }
                 Ok(pat)
             }
-            // A constructor in atom position is nullary. Constructors with arguments must be parenthesized to
-            // appear in argument position, e.g. `(T R a x b)`.
+            // A constructor in atom position is nullary, or the head of a
+            // record pattern. Constructors with positional arguments must
+            // be parenthesized to appear in argument position, e.g.
+            // `(T R a x b)`; a record pattern binds tighter than
+            // application and needs none (`f P { px = a } = a` takes one
+            // argument, `Just P { px = 0 }` is `Just (P { px = 0 })`).
             Token::UpperIdent(name) | Token::QualUpperIdent(name) => {
                 self.advance();
+                if self.at(&Token::LeftBrace) {
+                    return self.parse_record_pattern(name);
+                }
                 Ok(Pattern::Constructor { name, args: vec![] })
             }
             // Bang pattern `!apat`: evaluate, then match.
@@ -6524,6 +6587,101 @@ impl Parser {
             // A pattern variable binds a name; a qualified one cannot.
             Token::QualIdent(name) => Err(self.qualified_binder_error(&name)),
             _ => Err(self.err_expected("pattern")),
+        }
+    }
+
+    /// The braces of a record pattern, `qcon { fpat1 , … , fpatk }` with
+    /// `k ≥ 0` and `fpat → qvar = pat` (Haskell 2010 §3.17.1), the
+    /// constructor `name` already read. THE one place a record pattern is
+    /// read: it is an alternative of the atomic pattern, which every
+    /// pattern position goes through. A field written without `= pat` is
+    /// a pun (`C { f }` is `C { f = f }`; GHC's NamedFieldPuns, part of its
+    /// default language GHC2021), which binds the field's unqualified
+    /// name. `..` is GHC's RecordWildCards, which its default language
+    /// does not have.
+    ///
+    /// Which component a label names is not known here — a label is a
+    /// name, bound to a field of the constructor by import resolution,
+    /// and the component's position is the type checker's knowledge — so
+    /// the node keeps the fields as written (`Pattern::Record`).
+    fn parse_record_pattern(&mut self, name: String) -> PResult<Pattern> {
+        self.expect(&Token::LeftBrace)?;
+        let mut fields: Vec<(String, Pattern)> = Vec::new();
+        let mut label_toks: Vec<usize> = Vec::new();
+        // `{}`, or one field pattern and one more after each comma (GHC:
+        // "parse error on input '}'" for a trailing comma).
+        while !(fields.is_empty() && self.at(&Token::RightBrace)) {
+            if matches!(self.peek(), Token::Operator(op) if op == "..") {
+                let mut diag = self.err_here("Illegal `..' in record pattern".to_string());
+                diag.notes.push(format!(
+                    "'{name} {{ .. }}' is GHC's RecordWildCards extension, which binds every \
+                     field of the constructor under its own name; neither GHC's default \
+                     language nor mata-ll has it. Name the fields the equation uses: \
+                     '{name} {{ field = pattern, … }}', or '{name} {{ field }}' to bind a \
+                     field under its own name."
+                ));
+                return Err(diag);
+            }
+            let label_tok = self.cur();
+            let label = self.parse_field_label()?;
+            // §3.17.2: a field may be named at most once in one pattern.
+            if let Some(i) = fields.iter().position(|(l, _)| *l == label) {
+                let mut diag = Diagnostic::parse_at(
+                    format!(
+                        "Duplicate field name '{}' in record pattern: at {} and again",
+                        label, self.span_of(label_toks[i]),
+                    ),
+                    self.span_of(label_tok),
+                );
+                diag.notes.push(
+                    "a record pattern gives each field one pattern; to match a field \
+                     against two patterns at once, bind it with an as-pattern \
+                     ('field = whole@pattern')."
+                        .to_string(),
+                );
+                return Err(Box::new(diag));
+            }
+            let pat = if self.at(&Token::Eq) {
+                self.advance();
+                self.parse_pattern()?
+            } else {
+                // A pun: the label's token is the binder.
+                self.bind_pattern_var(label_tok);
+                Pattern::Var(crate::lexer::unqualified(&label).to_string())
+            };
+            label_toks.push(label_tok);
+            fields.push((label, pat));
+            if self.at(&Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&Token::RightBrace)?;
+        Ok(Pattern::Record { name, fields })
+    }
+
+    /// The value a record construction or update gives the field
+    /// `label`, just read: `= exp`, or nothing — a pun, `C { f }` for `C {
+    /// f = f }` (GHC's NamedFieldPuns, part of its default language), the
+    /// variable spelled like the field's unqualified name.
+    fn parse_field_value(&mut self, label: &str) -> PResult<Expr> {
+        if matches!(self.peek(), Token::Comma | Token::RightBrace) {
+            return Ok(Expr::Var(crate::lexer::unqualified(label).to_string()));
+        }
+        self.expect(&Token::Eq)?;
+        self.parse_expr()
+    }
+
+    /// A field label of a record pattern, construction or update: `qvar`,
+    /// an identifier, bare or module-qualified.
+    fn parse_field_label(&mut self) -> PResult<String> {
+        match self.peek().clone() {
+            Token::Ident(name) | Token::QualIdent(name) => {
+                self.advance();
+                Ok(name)
+            }
+            _ => Err(self.err_expected("field name")),
         }
     }
 
