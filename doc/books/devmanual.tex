@@ -247,6 +247,27 @@ declaration reads its constructors only after an \texttt{=}; and a
 The alternatives of the layout block and of an explicit \texttt{\{ \ldots
 \}} are read by one function (\texttt{parse\_case\_alt}).
 
+A right-hand side is read by one function wherever it stands.  Haskell 2010
+gives a declaration (\S4.4.3) and a case alternative (\S3.13) the same
+production up to one token, and \texttt{parse\_rhs} takes that token
+(\texttt{=} or \texttt{->}): a guard chain or a body, then the optional
+\texttt{where} block.  Rows whose guards can fall through --- function
+clauses with pattern guards, guarded local equations, and case alternatives
+with a pattern guard or with guards under a \texttt{where} block --- are
+lowered by one function, \texttt{lower\_match\_rows}: each row re-matches
+its patterns, its \texttt{where} block becomes a \texttt{let} inside the
+match and around the whole guard chain, and a failed row jumps to a lazily
+bound join point holding the rows after it.  The \texttt{let} placement is
+the scope of the block (the pattern's variables are visible in it, the next
+row is outside it) and its evaluation (one thunk per binding and match,
+shared by the guards).  No stage after the parser knows that an alternative
+had a \texttt{where} block.
+
+A semicolon written in the source is the separator of the innermost implicit
+block, like the one the layout rule inserts: \texttt{at\_separator} answers
+for both, so every block loop takes \texttt{a; b} without a case of its
+own.
+
 Declaration forms: \texttt{TypeSig}, \texttt{FunDef}, \texttt{DataDef},
 \texttt{NewtypeDef}, \texttt{ClassDecl}, \texttt{InstanceDecl},
 \texttt{TypeFamily}, \texttt{TypeAlias}, \texttt{FixityDecl}, \texttt{Import},

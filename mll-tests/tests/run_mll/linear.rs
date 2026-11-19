@@ -1101,3 +1101,43 @@ fn linear_empty_case_consumes_its_scrutinee() {
     assert!(msg.contains("'n' must be consumed exactly once"), "{}", msg);
     assert!(msg.contains("consumed zero times"), "{}", msg);
 }
+
+/// The `where` block of a case alternative is a binding group like any
+/// other to the usage check: a `%1` variable of the alternative's pattern
+/// that the group's one binding consumes is consumed when the body uses
+/// that binding once (GHC accepts `Just n -> k where k = n` under a `%1`
+/// scrutinee), and using the binding twice is the double use (GHC rejects
+/// it too). (F12l)
+#[test]
+fn linear_case_alternative_where_block_is_a_binding_group() {
+    let source = "data Token = Token Int\n\
+                  spend :: Token %1 -> Int\n\
+                  spend (Token n) = n\n\
+                  f :: Maybe Token %1 -> Int\n\
+                  f m = case m of\n  \
+                    Just t -> k\n    \
+                      where k = spend t\n  \
+                    Nothing -> 0\n\
+                  main :: IO ()\n\
+                  main = print (f (Just (Token 4)), f Nothing)\n";
+    let lua_code = compile(source, Path::new("."), &[])
+        .unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"))
+        .lua_code;
+    let lua = mlua::Lua::new();
+    lua.load(&lua_code).set_name("linear_alt_where").exec().expect("runs");
+
+    let msg = expect_linear_reject(
+        "data Token = Token Int\n\
+         spend :: Token %1 -> Int\n\
+         spend (Token n) = n\n\
+         f :: Maybe Token %1 -> Int\n\
+         f m = case m of\n  \
+           Just t -> k + k\n    \
+             where k = spend t\n  \
+           Nothing -> 0\n\
+         main :: IO ()\n\
+         main = print (f Nothing)\n",
+    );
+    assert!(msg.contains("'t' must be consumed exactly once"), "{}", msg);
+    assert!(msg.contains("'k' is used more than once"), "{}", msg);
+}

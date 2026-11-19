@@ -617,6 +617,12 @@ mll_test!(empty_types_import, "empty_types_import.mll");
 mll_test!(case_braces_guards, "case_braces_guards.mll");
 mll_test!(backslash_operators, "backslash_operators.mll");
 mll_test!(backslash_operators_import, "backslash_operators_import.mll");
+
+// A case alternative's right-hand side is a declaration's: guards, then
+// one `where` block scoping over all of them (F12l); and a written-out
+// `;` separates the items of the implicit block it stands in (Q97).
+mll_test!(case_alt_where, "case_alt_where.mll");
+mll_test!(block_semicolons, "block_semicolons.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");

@@ -912,16 +912,24 @@ Two small syntactic gaps against Haskell 2010's grammar:
   token level for very little gain — `@`-headed operators are rare even
   in GHC code.
 
-- Explicit brace-and-semicolon layout is supported for `case … of
-  { p1 -> e1; p2 | g -> e2 }` (guards, empty alternatives and the
-  alternative-less `{}` included) but not for `do { a; b }` or `where
-  { … }` — the `where` of a function, and the body of a class or
-  instance (`instance C T where {}` is `instance C T`); those use the
-  indentation rule only. A `;` separates the bindings of a `let` or
-  `where` group written on one line (`let a = 1; b = 2 in …`);
-  elsewhere outside a braced case it is not consumed.
+- Explicit braces are supported for `case … of { p1 -> e1; p2 | g ->
+  e2 }` (guards, empty alternatives and the alternative-less `{}`
+  included) but not for `do { a; b }`, `let { … }` or `where { … }` —
+  the `where` of a function or of a case alternative, and the body of a
+  class or instance (`instance C T where {}` is `instance C T`); those
+  blocks are opened by indentation only. The `;` itself is not part of
+  the gap: it separates the items of every implicit block, as in GHC
+  (`let a = 1; b = 2 in …`, `do a; b`, `case m of Nothing -> 0; Just n
+  -> n`), and belongs to the innermost one.
 
-Both are loud (a parse error at the exact token), not silent deviations.
+- There is no multi-way `if` (`if | c1 -> e1 | c2 -> e2`, GHC's
+  MultiWayIf, not in its default language) and, as said above, no
+  `\case`: write a guarded `case () of _ | c1 -> e1 | c2 -> e2` and `\x
+  -> case x of …`. A case alternative's guards and `where` block are
+  Haskell 2010's and are supported in full (SPEC.md, "Case
+  expressions").
+
+All three are loud (a parse error at the exact token), not silent deviations.
 
 Every other symbol character heads an operator as in GHC, the
 backslash included: `\\`, `/\`, `\/` are operator names, and a lambda's

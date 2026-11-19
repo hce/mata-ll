@@ -1570,10 +1570,54 @@ should be handled just like in haskell.
 The compiler is free to generate multiple Lua functions for
 optimization or structuring.
 
+An alternative's right-hand side is a declaration's right-hand side
+with `->` in place of `=` (Haskell 2010 §3.13 `alt → pat -> exp [where
+decls] | pat gdpat [where decls]`, next to §4.4.3's `rhs`): a body or a
+guard chain, then one optional `where` block.
+
+    clamp :: Maybe Int -> Int
+    clamp m = case m of
+        Just n | n > hi    -> hi
+               | n < lo    -> lo
+          where hi = 100
+                lo = 0 - hi
+        Just n  -> n
+        Nothing -> none
+          where none = 0
+
+The block scopes over every guard and every guarded body of its
+alternative and over nothing else: it sees the variables the
+alternative's pattern binds, its names shadow outer ones, and they are
+not in scope of the alternative that a failed guard chain falls through
+to (`Just n -> n` above). Its bindings are lazy and shared — each is
+evaluated when a guard or body first demands it, at most once per
+match — and a strict binding (`where !k = e`) is evaluated when the
+pattern has matched, before the first guard. It takes the declarations
+every `where` block takes (see "let/in and where").
+
+Which construct a `where` belongs to is decided by the layout rule: on
+the alternative's line, or on a line indented past the alternatives'
+column, it continues the alternative and is the alternative's; at or
+left of that column it ends the alternatives and belongs to the
+enclosing equation. An alternative has one `where` block, and it ends
+the alternative: a second `where` indented past the alternatives ends
+the case too (it is the enclosing equation's), and a guard after the
+block is a parse error.
+
 The alternatives may be written in explicit braces, separated by `;`
 — `case m of { Nothing -> 0; Just n | n > 0 -> n | otherwise -> 0 }` —
 with guards as in the layout form; an alternative may be empty (`;;`, a
-leading or trailing `;`).
+leading or trailing `;`). Without braces a `;` separates them as well:
+`(case m of Nothing -> 0; Just n -> n) + 1`. A written `;` is the
+separator of the innermost implicit block it stands in — the module's
+declarations, a class or instance body, a `where` or `let` group, a
+`do` block, a case's alternatives — exactly like the one the layout
+rule inserts at a line start (§10.3), so `do print 1; print 2` and `f x
+= a + b where a = 1; b = 2` are one-line blocks. "Innermost" is strict,
+as in GHC: in `case x of { 1 -> do a; _ -> b }` and `case x of { 1 -> y
+where y = 1; _ -> 2 }` the `;` continues the `do` block and the `where`
+block, and both are parse errors at the `->`; parenthesise the inner
+construct or put it on lines of its own.
 
 A case may have no alternatives (GHC's EmptyCase): `case v of {}`, or
 with layout a `case v of` whose next line is not indented past the
@@ -1652,7 +1696,9 @@ first pattern starts with a symbol takes a space: `\ ~(a, b) -> a`, `\ !x
 
 # Guards
 
-Guards are supported on function definitions and case branches:
+Guards are supported on function definitions and case branches, and a
+`where` block after the guards scopes over all of them in both (see
+"Case expressions" for the alternative's):
 
     abs :: Int -> Int
     abs n | n < 0     = -n

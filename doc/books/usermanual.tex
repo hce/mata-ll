@@ -182,7 +182,8 @@ past the column of the enclosing block's items --- the module's
 declarations, the bindings of a \texttt{where} or \texttt{let}, the
 statements of a \texttt{do}, the alternatives of a \texttt{case} ---
 continues the item above it, whatever that item is; a line at that column
-starts the next item; a line indented less ends the block.  So any part of
+starts the next item (as does a semicolon); a line indented less ends the
+block.  So any part of
 a construct may start a new line, as long as the line is indented past the
 block:
 
@@ -836,15 +837,52 @@ eval e = case e of
           | otherwise -> -(eval n)
 \end{lstlisting}
 
-\subsection{Braces, and the Case without Alternatives}
+An alternative may end in a \texttt{where} block, exactly as a function
+equation may.  Its bindings are in scope of all the alternative's guards
+and bodies, and they see the variables of the alternative's pattern:
 
-The alternatives may be written on one line, in braces and separated by
-semicolons, with guards as usual:
+\begin{lstlisting}
+clamp :: Maybe Int -> Int
+clamp m = case m of
+    Just n | n > hi    -> hi
+           | n < lo    -> lo
+      where hi = 100
+            lo = 0 - hi
+    Just n  -> n
+    Nothing -> fallback
+  where fallback = 0
+\end{lstlisting}
+
+The indentation says whose \texttt{where} it is.  Indented past the
+alternatives (\texttt{where hi}, above) it belongs to the alternative it
+follows, and its names are unknown everywhere else --- also in the
+alternative that is tried when all the guards fail (\texttt{Just n -> n}).
+At the alternatives' column or left of it (\texttt{where fallback}) it ends
+the case and belongs to the function, in scope of every alternative.  The
+bindings are lazy: one that the chosen guard and body do not use is never
+evaluated, and one that several guards use is evaluated once.
+
+\subsection{Braces, Semicolons, and the Case without Alternatives}
+
+The alternatives may be written on one line, separated by semicolons, with
+guards as usual; braces around them are optional:
 
 \begin{lstlisting}
 sign :: Int -> Int
 sign n = case n of { 0 -> 0; m | m < 0 -> -1 | otherwise -> 1 }
+
+orZero :: Maybe Int -> Int
+orZero m = (case m of Nothing -> 0; Just n -> n) + 1
 \end{lstlisting}
+
+A semicolon separates the items of any block the layout rule would
+otherwise separate by lines --- \texttt{do print 1; print 2}, \texttt{let
+a = 1; b = 2 in a + b}, \texttt{where a = 1; b = 2} --- and it always
+belongs to the innermost block that is open.  In \texttt{case x of \{ 1 ->
+do a; \_ -> b \}} that is the \texttt{do} block, which makes \texttt{\_ ->
+b} a (malformed) statement; write \texttt{(do a)}, or use lines.  Braces
+are available for \texttt{case} only; \texttt{do}, \texttt{let} and
+\texttt{where} blocks are opened by indentation.
 
 A case may have no alternatives at all: \texttt{case v of \{\}}.  It
 evaluates \texttt{v} and has any result type, and it compiles exactly

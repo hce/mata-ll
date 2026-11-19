@@ -1498,3 +1498,35 @@ fn empty_case_evaluates_its_scrutinee() {
     let cases: Vec<(&str, &str)> = cases.iter().map(|c| (c.as_str(), "was evaluated")).collect();
     expect_raise_after_before(&cases);
 }
+
+// When the `where` block of a case alternative is evaluated: a strict
+// binding (`where !k = e`) when the alternative's pattern has matched,
+// before the first guard and whichever guard would fire; a lazy binding
+// when a guard or body demands it, in guard order; and a guard chain that
+// fails under a `where` block falls through to the alternatives after it,
+// past the last one to the match failure. GHC raises the same error in
+// each. The accepting side is case_alt_where.mll. (F12l)
+#[test]
+fn case_alternative_where_block_is_evaluated_when_demanded() {
+    let main = "main :: IO ()\nmain = do\n  putStrLn \"before\"\n";
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("f :: Int -> Int\nf x = case x of\n  n | n > 5 -> 1\n    | otherwise -> 2\n    where !k = error \"strict binding\"\n\n{main}  print (f 9)\n"),
+            "strict binding",
+        ),
+        (
+            format!("f :: Int -> Int\nf x = case x of\n  n | n > 5 -> 1\n    | k > 0 -> 2\n    | otherwise -> j\n    where k = error \"second guard\"\n          j = error \"third body\"\n  _ -> 0\n\n{main}  print (f 9)\n  print (f 1)\n"),
+            "second guard",
+        ),
+        (
+            format!("f :: Int -> Int\nf x = case x of\n  n | n > 5 -> 1\n    | n > 3 -> j\n    where k = error \"never demanded\"\n          j = error \"second body\"\n  _ -> 0\n\n{main}  print (f 9 + f 0)\n  print (f 4)\n"),
+            "second body",
+        ),
+        (
+            format!("f :: Maybe Int -> Int\nf m = case m of\n  Just n | n > k -> 1\n    where k = 5\n  Nothing -> 0\n\n{main}  print (f (Just 9) + f Nothing)\n  print (f (Just 1))\n"),
+            "Non-exhaustive patterns",
+        ),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+    expect_raise_after_before(&cases);
+}

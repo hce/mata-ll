@@ -123,16 +123,54 @@ fn gen_expr(r: &mut Rng, depth: usize, out: &mut String) {
                 gen_operand(r, 0, out);
             }
         }
-        // Case with two alternatives (layout-sensitive).
+        // Case with two alternatives (layout-sensitive). An alternative's
+        // right-hand side is a declaration's: sometimes a guard chain,
+        // sometimes a `where` block — on the alternative's line, on a
+        // deeper line (the alternative's), at the alternatives' column or
+        // left of it (the enclosing construct's, or an error) — and
+        // sometimes the alternatives share a line behind a `;`.
         _ => {
             out.push_str("case ");
             gen_expr(r, depth - 1, out);
             out.push_str(" of\n        Just ");
             out.push_str(r.pick(VARS));
+            gen_alt_rhs(r, depth, out);
+            out.push_str(if r.chance(1, 6) { "; " } else { "\n        " });
+            out.push_str("Nothing");
+            gen_alt_rhs(r, depth, out);
+        }
+    }
+}
+
+/// The right-hand side of a case alternative, from just after its
+/// pattern: `-> e` or a guard chain, then perhaps a `where` block at a
+/// random indentation.
+fn gen_alt_rhs(r: &mut Rng, depth: usize, out: &mut String) {
+    if r.chance(1, 4) {
+        for _ in 0..(1 + r.below(2)) {
+            out.push_str(if r.chance(1, 3) { "\n          | " } else { " | " });
+            gen_expr(r, 0, out);
             out.push_str(" -> ");
             gen_expr(r, depth - 1, out);
-            out.push_str("\n        Nothing -> ");
-            gen_expr(r, depth - 1, out);
+        }
+    } else {
+        out.push_str(" -> ");
+        gen_expr(r, depth - 1, out);
+    }
+    if r.chance(1, 4) {
+        out.push_str(*r.pick(&[
+            " where ",
+            "\n          where ",
+            "\n            where\n              ",
+            "\n        where ",
+            "\n      where ",
+        ]));
+        out.push_str(r.pick(VARS));
+        out.push_str(" = ");
+        gen_expr(r, 0, out);
+        if r.chance(1, 4) {
+            out.push_str("; w = ");
+            gen_expr(r, 0, out);
         }
     }
 }

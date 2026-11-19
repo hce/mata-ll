@@ -613,6 +613,8 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_case_braces_guards, "cases", "case_braces_guards.mll"),
         (ghc_oracle_backslash_operators, "cases", "backslash_operators.mll"),
         (ghc_oracle_backslash_operators_import, "cases", "backslash_operators_import.mll"),
+        (ghc_oracle_case_alt_where, "cases", "case_alt_where.mll"),
+        (ghc_oracle_block_semicolons, "cases", "block_semicolons.mll"),
         (ghc_oracle_stress_many_functions, "cases", "stress_many_functions.mll"),
         (ghc_oracle_stress_many_instances, "cases", "stress_many_instances.mll"),
         (ghc_oracle_stress_nested_expr, "cases", "stress_nested_expr.mll"),

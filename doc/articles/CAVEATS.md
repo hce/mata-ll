@@ -181,7 +181,19 @@ fallthrough:
   - coverage that depends on GADT index refinement in nested patterns or
     across linked columns (`vzip VNil VNil = …`) — matched constructors of
     an index-refined type are trusted; only top-level missing constructors
-    (filtered by the scrutinee's index) are still reported.
+    (filtered by the scrutinee's index) are still reported;
+  - the alternatives of a `case` from the first one on whose guards the
+    match compiler cannot hold as guards: a guard with a pattern or `let`
+    qualifier (`Just n | Just v <- lookup n t -> …`), or a guard chain
+    under the alternative's own `where` block (`Just n | n > k -> … where
+    k = …`). Such an alternative and every alternative after it are
+    matched one after the other with fall-through (the parser's lowering,
+    COMPILER.md), and a constructor none of them covers is found at run
+    time. The same holds for the equations of a function from its first
+    pattern-guard equation on, and for a local function's equations from
+    the first guarded one that another equation follows. An alternative
+    with a `where` block and no guards, and a function equation with
+    plain guards under a `where` block, stay under the check.
 
 The runtime fallthrough calls:
 

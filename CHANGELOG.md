@@ -44,6 +44,81 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A case alternative takes a `where` block** (wrong rejection). GHC
+  accepts
+
+      f m = case m of
+        Just n | n > k -> n - k
+               | otherwise -> k
+          where k = 10
+        Nothing -> z
+          where z = 0 - 1
+
+  and mata-ll answered "parse error on input 'Nothing'": the reader of
+  alternatives knew no `where`, so the keyword ended the alternatives'
+  block, the enclosing equation took the block as its own, and the next
+  alternative had nothing left to belong to. Haskell 2010 §3.13 gives an
+  alternative the right-hand side §4.4.3 gives a declaration, with `->`
+  in place of `=` — `alt → pat -> exp [where decls] | pat gdpat [where
+  decls]` — and the parser now has one reader for the two
+  (`Parser::parse_rhs`, taking the separator token): a body or a guard
+  chain, then one optional `where` block. The block scopes over every
+  guard and guarded body of its alternative, sees the variables the
+  alternative's pattern binds, shadows outer names, is evaluated lazily
+  and at most once per match however many guards read it, and is out of
+  scope in the alternative a failed guard chain falls through to
+  (§3.17.3). It holds whatever a `where` block holds anywhere: functions
+  with guards and their own `where`, pattern bindings, operators with a
+  signature and a fixity, strict bindings (`where !k = e`, evaluated
+  before the first guard). Alternatives are lowered by the function that
+  lowers function clauses and local equations (`lower_match_rows`): a
+  `where` block is a `let` inside the alternative's pattern match and
+  around its guard chain, and the fall-through target is a join point
+  bound outside it. Which construct a `where` belongs to is the layout
+  algorithm's answer, as in GHC: on the alternative's line or on a line
+  indented past the alternatives it is the alternative's; at or left of
+  the alternatives' column it ends the case and belongs to the enclosing
+  equation. Rejected as in GHC: a guard after the `where` block, a
+  further alternative after a second `where`, and a use of the block's
+  names in another alternative ("Unbound variable").
+  **Behaviour change:** a `where` written after a case's LAST
+  alternative and indented past the alternatives used to be read as the
+  enclosing equation's, in scope of the whole equation; it is now that
+  alternative's, as in GHC, and a use of its names outside the
+  alternative is "Unbound variable". A `where` meant for the equation
+  stands at or left of the alternatives' column. No program of the test
+  corpus, the examples or the benchmarks was written the old way. An
+  alternative with a guard chain under a `where` block is matched through
+  the fall-through lowering pattern guards use, so constructors the case
+  does not cover are found at run time ("Non-exhaustive patterns"), not
+  by the compile-time coverage check (CAVEATS.md). There is no `\case`
+  and no multi-way `if` in mata-ll (HASKDIFF.md). (Fresh-eyes F12l;
+  GHC-goldened case `case_alt_where`.)
+
+- **A `;` separates the items of every layout block** (wrong
+  rejection). GHC accepts `(case m of Nothing -> 0; Just n -> n) + 1`,
+  `[case b of True -> 1; False -> 0 | b <- bs]`, `do print 1; print 2`,
+  `f x = a + b where a = 1; b = 2` and `a :: Int; a = 1`; mata-ll
+  accepted the `;` between the bindings of a `let` or `where` group and
+  inside an explicit `case … of { … }` only — "Expected ')', found ';'".
+  Haskell 2010 §10.3 only adds braces and semicolons to the token
+  stream, so a written `;` is the separator of the implicit block it
+  stands in exactly like an inserted one; it is now read where the
+  layout `;` is read (`Parser::at_separator`), for every block: a
+  module's declarations, a class or instance body, `where`, `let`, `do`
+  and `of`, with empty items (`a;; b`) and the optional `;` before
+  `then` and `else` (§3.6). **Behaviour change:** the `;` belongs to the
+  INNERMOST open block, in GHC and now here. `case x of { 1 -> case y
+  of A -> 1; B -> 2 }` gives `B -> 2` to the inner case (it was the
+  outer's second alternative), and `case x of { 1 -> do a; _ -> b }` and
+  `case x of { 1 -> y where y = 1; _ -> 2 }` are GHC's parse error on
+  the `->` (the first was accepted with `_ -> b` as the outer case's
+  alternative); the error carries a note that says which block took the
+  `;`. Parenthesise the inner construct or give it its own lines. The
+  explicit braces of `do { … }`, `let { … }` and `where { … }` stay
+  unsupported (HASKDIFF.md). (Fresh-eyes Q97; GHC-goldened
+  case `block_semicolons`.)
+
 - **A class or instance declaration needs no `where`** (wrong rejection).
   GHC accepts `instance Tag Bool` (every method is the class's default),
   `class Mark a` (a class without methods, used as a constraint or a

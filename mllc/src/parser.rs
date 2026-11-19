@@ -111,8 +111,9 @@ struct LocalEquation {
     operand_cons: Vec<HeadOperand>,
 }
 
-/// The right-hand side of a declaration (Haskell 2010 §4.4.3 `rhs`):
-/// `= body`, or a guard chain.
+/// A right-hand side without its `where` block: `= body` or a guard
+/// chain for a declaration (Haskell 2010 §4.4.3 `rhs`), `-> body` or a
+/// guard chain for a case alternative (§3.13 `alt`).
 enum Rhs {
     Body(Expr),
     Guards(GuardChain),
@@ -127,20 +128,16 @@ enum LocalEntry {
     Lowered { defs: Vec<LocalDef>, bound: Vec<(String, Span)> },
 }
 
-/// One clause of a clause group being collapsed into a single match over
-/// fresh parameters (`collapse_match_rows`): its patterns, right-hand side
-/// and `where` block. A top-level function clause and a local equation
-/// both reduce to this.
+/// One row of a match being lowered to nested matches with join-point
+/// fall-through (`lower_match_rows`): its patterns, its right-hand side
+/// and the `where` block of that right-hand side. A top-level function
+/// clause, a local equation and a case alternative all reduce to this —
+/// Haskell 2010 gives the three the same right-hand side (§4.4.3 `rhs`,
+/// §3.13 `alt`), and one lowering gives them the same meaning.
 struct MatchRow {
     patterns: Vec<Pattern>,
-    rhs: RowRhs,
+    rhs: Rhs,
     where_binds: Vec<LocalDef>,
-}
-
-enum RowRhs {
-    Body(Expr),
-    Plain(Vec<Guard>),
-    Raw(Vec<RawGuard>),
 }
 
 /// What a module's source declares a top-level name as: the kind of one
@@ -326,6 +323,13 @@ struct Parser {
     /// list in which a second declaration may legitimately come from
     /// another module.
     declared: Vec<Declared>,
+    /// The written-out `;` tokens read as the separator of an implicit
+    /// block other than the module's (`skip_separators`): token index and
+    /// the block's 0-based item column. Read by `inner_semicolon_note`
+    /// when a syntax error follows one on its line.
+    block_semicolons: Vec<(usize, usize)>,
+    /// The 0-based column of the module's declarations.
+    module_col: usize,
 }
 
 /// A parser position to rewind to when a speculative parse fails. Captures
@@ -355,6 +359,8 @@ impl Parser {
             pattern_binders: Vec::new(),
             gadt_strict: None,
             layout_empty_cases: Vec::new(),
+            block_semicolons: Vec::new(),
+            module_col: 0,
             declared: Vec::new(),
         }
     }
@@ -823,18 +829,67 @@ impl Parser {
         matches!(self.peek(), Token::EOF)
     }
 
-    /// Is the current token the layout `;` of the innermost implicit block
-    /// — the start of a line at exactly the block's column?
+    /// Is the current token a `;` of the innermost implicit block? Either
+    /// the one the layout rule puts there — the start of a line at exactly
+    /// the block's column — or one written out: Haskell 2010 §10.3 only
+    /// ADDS braces and semicolons to the token stream, so a `;` in the
+    /// source separates the items of the implicit block it stands in just
+    /// as an inserted one does (`case m of Nothing -> 0; Just n -> n`,
+    /// `do a; b`, `where a = 1; b = 2`). It belongs to the INNERMOST open
+    /// block, whatever the writer meant — the rule GHC applies too. Inside
+    /// an explicit `{ … }` no implicit block is open and the construct
+    /// that owns the braces reads its own `;`.
     fn at_separator(&self) -> bool {
-        matches!((self.peek(), self.layout), (Token::Indent(n), Layout::Block(col)) if *n == col)
+        match (self.peek(), self.layout) {
+            (Token::Indent(n), Layout::Block(col)) => *n == col,
+            (Token::Semicolon, Layout::Block(_)) => true,
+            _ => false,
+        }
     }
 
-    /// Consume the layout `;` before the block's next item, if the current
-    /// token is one. Only the block loops call this; everything else sees
+    /// Consume the `;`s before the block's next item, if the current
+    /// token is one (an item may be empty: `a;; b`). Only the block loops call this; everything else sees
     /// the mark as the token it is and stops in front of it.
     fn skip_separators(&mut self) {
         while self.at_separator() {
+            if let (Token::Semicolon, Layout::Block(col)) = (self.peek(), self.layout)
+                && col != self.module_col
+            {
+                self.block_semicolons.push((self.cur(), col));
+            }
             self.advance();
+        }
+    }
+
+    /// Add to a syntax error the note that says how a written-out `;`
+    /// before it on its line was read, when that `;` was taken by an
+    /// implicit block. `case x of { 1 -> y where y = 1; _ -> 2 }` and
+    /// `case x of { 1 -> do a; _ -> b }` are errors in GHC and here for
+    /// one reason: the `;` continues the INNERMOST open block — the
+    /// `where`'s bindings, the `do`'s statements — and the alternative
+    /// meant to follow it is read as that block's next item. The error
+    /// then names a `->` or a pattern, and nothing about it says that the
+    /// `;` was the place where the reading and the intention parted.
+    fn inner_semicolon_note(&self, diag: &mut Diagnostic) {
+        let Some(at) = diag.span else { return };
+        let taken = self.block_semicolons.iter().rev().find_map(|&(tok, col)| {
+            let semi = &self.tokens[tok];
+            (semi.line == at.line && semi.col < at.col).then_some((semi, col))
+        });
+        if let Some((semi, col)) = taken {
+            diag.notes.push(format!(
+                "the ';' at {}:{} was read as the separator of the innermost block open \
+                 there: the layout block whose items start at column {} (the block of \
+                 the nearest 'where', 'let', 'do' or 'of' written without braces), so \
+                 what follows the ';' is that block's next item, not the next item of \
+                 an enclosing block or `{{ … }}`. A layout block ends only where a line \
+                 is indented less than its items or a token cannot continue it; to end \
+                 it before the ';', write the inner construct in parentheses or on \
+                 lines of its own (GHC reads the ';' the same way).",
+                semi.line,
+                semi.col,
+                col + 1,
+            ));
         }
     }
 
@@ -1108,6 +1163,7 @@ impl Parser {
         // first token when it has no header) — column 0 in practice.
         let top = if self.at_eof() { 0 } else { self.peek_loc().col.saturating_sub(1) };
         self.layout = Layout::Block(top);
+        self.module_col = top;
 
         // Parse declarations, recovering at declaration boundaries: a failed
         // declaration records its diagnostic and parsing resumes at the next
@@ -1143,6 +1199,7 @@ impl Parser {
                 Err(mut e) => {
                     self.glued_backslash_note(&mut e);
                     self.empty_case_note(&mut e);
+                    self.inner_semicolon_note(&mut e);
                     errors.push(*e);
                     // The context is the module's again: every block parses
                     // its items under `in_layout`, which restores the
@@ -3202,7 +3259,7 @@ impl Parser {
             );
             return Err(Box::new(diag));
         }
-        let (rhs, where_binds) = self.parse_rhs(false)?;
+        let (rhs, where_binds) = self.parse_rhs(&Token::Eq, false)?;
         let rhs = self.rhs_expr(rhs, where_binds);
         // `~p = e` is `p = e` (a pattern binding is lazy already), and a
         // variable under the tilde is a plain value binding.
@@ -3401,7 +3458,7 @@ impl Parser {
     fn finish_clause(&mut self, mut lhs: FunLhs, binders_from: usize) -> PResult<Clause> {
         self.check_linear(binders_from, &format!("an equation for '{}'", lhs.name))?;
         let lazy = self.take_lazy_patterns(&mut lhs.patterns);
-        let (rhs, where_binds) = self.parse_rhs(false)?;
+        let (rhs, where_binds) = self.parse_rhs(&Token::Eq, false)?;
         let mut where_binds = Self::under_patterns(lazy, where_binds);
         let rhs = Self::force_strict_where(&mut where_binds, rhs);
         // A guarded clause has no single body: the guard chain IS the
@@ -3425,16 +3482,22 @@ impl Parser {
         })
     }
 
-    /// The right-hand side of a declaration and its `where` block (Haskell
-    /// 2010 §4.4.3 `rhs → = exp [where decls] | gdrhs [where decls]`),
-    /// from just after the head: a guard chain (`| cond = body`, each part
-    /// free to start a new line indented past the block's column) or `=
-    /// body`. `spanned` marks the body as a statement-boundary expression
-    /// (`parse_stmt_expr`), which the bindings of a local group are.
-    fn parse_rhs(&mut self, spanned: bool) -> PResult<(Rhs, Vec<LocalDef>)> {
-        let chain = self.parse_guard_chain(&Token::Eq)?;
+    /// A right-hand side and its `where` block, from just after the head:
+    /// a guard chain (`| cond <sep> body`, each part free to start a new
+    /// line indented past the block's column) or `<sep> body`, then the
+    /// optional `where` block. Haskell 2010 has this production twice,
+    /// alike but for the token `sep`: §4.4.3 `rhs → = exp [where decls] |
+    /// gdrhs [where decls]` for a declaration, and §3.13 `alt → pat -> exp
+    /// [where decls] | pat gdpat [where decls]` for a case alternative.
+    /// This is the one reader of both, so the two cannot differ in what
+    /// they accept: guards, then ONE `where` block for the whole
+    /// right-hand side. `spanned` marks the body as a statement-boundary
+    /// expression (`parse_stmt_expr`), which the bindings of a local group
+    /// and the bodies of alternatives are.
+    fn parse_rhs(&mut self, sep: &Token, spanned: bool) -> PResult<(Rhs, Vec<LocalDef>)> {
+        let chain = self.parse_guard_chain(sep)?;
         let rhs = if chain.is_empty() {
-            self.expect(&Token::Eq)?;
+            self.expect(sep)?;
             Rhs::Body(if spanned { self.parse_stmt_expr()? } else { self.parse_expr()? })
         } else {
             Rhs::Guards(chain)
@@ -3719,11 +3782,7 @@ impl Parser {
                 .into_iter()
                 .map(|eq| MatchRow {
                     patterns: eq.patterns,
-                    rhs: match eq.rhs {
-                        Rhs::Body(b) => RowRhs::Body(b),
-                        Rhs::Guards(GuardChain::Plain(g)) => RowRhs::Plain(g),
-                        Rhs::Guards(GuardChain::Raw(r)) => RowRhs::Raw(r),
-                    },
+                    rhs: eq.rhs,
                     where_binds: eq.where_binds,
                 })
                 .collect();
@@ -4118,14 +4177,16 @@ impl Parser {
         Ok(())
     }
 
-    /// The optional `where` block of an equation — a top-level or
-    /// class/instance clause, or a LOCAL equation inside a `let` or `where`
-    /// group. The keyword belongs to the equation when it stands on the
-    /// equation's line or on a line that continues it (indented past the
-    /// enclosing block's column); a `where` at or left of that column is
-    /// not visible here — the layout context shows the line start instead
-    /// — and closes the group for the enclosing clause, as in
-    /// `main = do { let x = 1; … } where helper = …`.
+    /// The optional `where` block of a right-hand side — of a top-level or
+    /// class/instance clause, of a LOCAL equation inside a `let` or `where`
+    /// group, or of a case alternative. The keyword belongs to the item
+    /// when it stands on the item's line or on a line that continues it
+    /// (indented past the enclosing block's column); a `where` at or left
+    /// of that column is not visible here — the layout context shows the
+    /// line start instead — and closes the block for the enclosing
+    /// construct: the `where` under a `do` block's statements is the
+    /// equation's, the `where` at a case's alternatives' column is the
+    /// equation's and not the last alternative's.
     fn parse_where(&mut self) -> PResult<Vec<LocalDef>> {
         if !self.at(&Token::Where) {
             return Ok(vec![]);
@@ -4167,12 +4228,6 @@ impl Parser {
                 // do a comprehension's `,` and `]`.
                 if p.at_block_end() || p.at_block_closer() {
                     break;
-                }
-                // Explicit `;` between bindings (`let a = 1; b = 2 in …`) —
-                // the Haskell 2010 separator, accepted alongside layout.
-                if p.at(&Token::Semicolon) {
-                    p.advance();
-                    continue;
                 }
                 if matches!(p.peek(), Token::Infixl | Token::Infixr | Token::Infix) {
                     let (assoc, prec, ops) = p.parse_fixity_ops()?;
@@ -4217,7 +4272,7 @@ impl Parser {
                         // The guard chain is kept raw for
                         // `close_local_group`, which knows the next
                         // equation to fall through to.
-                        let (rhs, where_binds) = p.parse_rhs(true)?;
+                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq, true)?;
                         let where_binds = Self::under_patterns(lazy, where_binds);
                         entries.push(LocalEntry::Equation(LocalEquation {
                             name: lhs.name,
@@ -4232,7 +4287,7 @@ impl Parser {
                         let text = p.pattern_text(head_tok, p.cur(), &pattern);
                         p.expect_pattern_binding_rhs(head_tok)?;
                         p.check_linear(head_tok, "a pattern binding")?;
-                        let (rhs, where_binds) = p.parse_rhs(true)?;
+                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq, true)?;
                         let body = p.rhs_expr(rhs, where_binds);
                         let fresh = format!("{fresh_prefix}{fresh_counter}");
                         fresh_counter += 1;
@@ -5584,10 +5639,10 @@ impl Parser {
         // constructors. With layout that is `case v of` followed by a line
         // that is not indented past the enclosing block (§10.3 inserts
         // `{}`), or by a token no alternative begins with.
-        let mut branches = Vec::new();
-        // (branch index, raw chain) for alternatives whose guards use
-        // binding qualifiers — lowered after the loop.
-        let mut raw_branches: Vec<(usize, Vec<RawGuard>)> = Vec::new();
+        // The alternatives as read, lowered to branches after the loop:
+        // a guard chain falls through to the alternatives after it, which
+        // are not parsed yet when it is.
+        let mut alts: Vec<MatchRow> = Vec::new();
 
         if self.at(&Token::LeftBrace) {
             // Explicit braces: case x of { A -> e1; B | c -> e2 }. Inside
@@ -5603,7 +5658,7 @@ impl Parser {
                 if self.at(&Token::RightBrace) {
                     break;
                 }
-                self.parse_case_alt(&mut branches, &mut raw_branches)?;
+                self.parse_case_alt(&mut alts)?;
                 if !self.at(&Token::Semicolon) {
                     break;
                 }
@@ -5632,105 +5687,58 @@ impl Parser {
                     if !p.is_case_alt_start() {
                         break;
                     }
-                    p.parse_case_alt(&mut branches, &mut raw_branches)?;
+                    p.parse_case_alt(&mut alts)?;
                 }
                 Ok(())
             })?;
         }
 
-        let branches = self.desugar_pattern_guard_branches(branches, raw_branches);
+        let branches = self.desugar_case_alts(alts);
         Ok(Expr::Case {
             scrutinee: Box::new(scrutinee),
             branches,
         })
     }
 
-    /// One case alternative — `pat -> exp` or `pat | guard -> exp …` —
-    /// appended to `branches`; a guard chain with binding qualifiers is
-    /// remembered in `raw_branches` for `desugar_pattern_guard_branches`.
-    /// The one reader for the alternatives of a layout block and of an
-    /// explicit `{ … }`: the two once differed, and a guarded alternative
-    /// inside braces was a parse error.
-    fn parse_case_alt(
-        &mut self,
-        branches: &mut Vec<CaseBranch>,
-        raw_branches: &mut Vec<(usize, Vec<RawGuard>)>,
-    ) -> PResult<()> {
+    /// One case alternative (Haskell 2010 §3.13 `alt → pat -> exp [where
+    /// decls] | pat gdpat [where decls]`), appended to `alts`. After its
+    /// pattern an alternative IS a declaration's right-hand side with `->`
+    /// where that has `=`, so the one reader of right-hand sides reads it
+    /// (`parse_rhs`): a body or a guard chain, then the optional `where`
+    /// block that scopes over all of it. The one reader for the
+    /// alternatives of a layout block and of an explicit `{ … }`.
+    ///
+    /// A guard chain may begin on the line after the pattern
+    /// (`Just a\n    | a < 0 -> …`), indented past the alternatives'
+    /// column, exactly as a function clause's guards may; a `|` at or
+    /// left of that column is not seen here (its line start is), and the
+    /// `->` check reports it. The `where` likewise: on the alternative's
+    /// line or a line indented past the alternatives' column it is the
+    /// alternative's; at or left of that column the layout context shows
+    /// the line start instead, the alternatives' block ends there, and the
+    /// `where` belongs to whatever encloses the `case`.
+    ///
+    /// The selectors of the pattern's lazy sub-patterns join the `where`
+    /// block, as they do for an equation (`under_patterns`): both scope
+    /// over the alternative's guards and bodies.
+    fn parse_case_alt(&mut self, alts: &mut Vec<MatchRow>) -> PResult<()> {
         let (pattern, lazy) = self.parse_case_pattern()?;
-
-        // A guard chain may begin on the line after the pattern
-        // (`Just a\n    | a < 0 -> …`), indented past the alternatives'
-        // column, exactly as a function clause's guards may; a `|` at or
-        // left of that column is not seen here (its line start is), and
-        // the `->` check reports it.
-        if self.at(&Token::Pipe) {
-            let chain = self.parse_guard_chain(&Token::Arrow)?;
-            match Self::guards_under_lazy(lazy, chain) {
-                GuardChain::Plain(guards) => branches.push(CaseBranch {
-                    pattern,
-                    guards,
-                    body: None,
-                }),
-                GuardChain::Raw(raws) => {
-                    // A binding-qualifier chain (§3.13); remembered per
-                    // branch and lowered once the alternatives it can fall
-                    // through to are parsed.
-                    raw_branches.push((branches.len(), raws));
-                    branches.push(CaseBranch {
-                        pattern,
-                        guards: vec![],
-                        body: None,
-                    });
-                }
-            }
-        } else {
-            self.expect(&Token::Arrow)?;
-            let body = Self::let_in(lazy, self.parse_stmt_expr()?);
-            branches.push(CaseBranch {
-                pattern,
-                guards: vec![],
-                body: Some(body),
-            });
-        }
+        let (rhs, where_binds) = self.parse_rhs(&Token::Arrow, true)?;
+        let where_binds = Self::under_patterns(lazy, where_binds);
+        alts.push(MatchRow { patterns: vec![pattern], rhs, where_binds });
         Ok(())
     }
 
     /// The pattern of one case alternative — a binder list of its own —
     /// and the selectors of its lazy sub-patterns (`take_lazy_patterns`),
-    /// which the caller puts in scope of the alternative's guards and
-    /// body.
+    /// which the caller puts in scope of the alternative's guards, `where`
+    /// block and body.
     fn parse_case_pattern(&mut self) -> PResult<(Pattern, Vec<LocalDef>)> {
         let binders_from = self.cur();
         let mut pattern = self.parse_pattern()?;
         self.check_linear(binders_from, "a case alternative")?;
         let lazy = self.take_lazy_patterns(std::slice::from_mut(&mut pattern));
         Ok((pattern, lazy))
-    }
-
-    /// The guard chain of a case alternative whose pattern had lazy
-    /// sub-patterns, with their selectors `lazy` in scope of every guard
-    /// and body. An alternative has no `where` group to hold them, so each
-    /// guard begins with them as a `let` qualifier — the form a binding
-    /// in scope of a guard and its body already has (§3.13); the chain is
-    /// then one with binding qualifiers, lowered with the alternatives it
-    /// falls through to (`desugar_pattern_guard_branches`). The bindings
-    /// are lazy and read one shared variable, so repeating the group per
-    /// guard repeats no evaluation of the matched value.
-    fn guards_under_lazy(lazy: Vec<LocalDef>, chain: GuardChain) -> GuardChain {
-        if lazy.is_empty() {
-            return chain;
-        }
-        let mut raws = match chain {
-            GuardChain::Raw(raws) => raws,
-            GuardChain::Plain(guards) => guards
-                .into_iter()
-                .map(|g| RawGuard { quals: vec![GuardQual::Bool(g.condition)], body: g.body })
-                .collect(),
-        };
-        for raw in &mut raws {
-            raw.quals.insert(0, GuardQual::Let(lazy.clone()));
-        }
-        GuardChain::Raw(raws)
     }
 
     /// A `do` block: layout-driven statement list with `let`, `pat <-`,
@@ -6146,24 +6154,44 @@ impl Parser {
     }
 
     /// Collapse `rows` — the clauses of one function from some clause on —
-    /// into one match over fresh parameters: each row re-matches its
-    /// patterns against the parameters and runs its guards, and every
-    /// "this row failed" edge (a pattern mismatch, an exhausted guard
-    /// chain) jumps to a lazily let-bound JOIN POINT holding the rows after
-    /// it; past the last row stands the match-failure error. Returns the
-    /// parameter names and the body. Shared by the top-level clause groups
-    /// with pattern guards (`desugar_pattern_guard_clauses`) and the local
+    /// into one match over fresh parameters (`lower_match_rows`); past the
+    /// last row stands the match-failure error. Returns the parameter
+    /// names and the body. Shared by the top-level clause groups with
+    /// pattern guards (`desugar_pattern_guard_clauses`) and the local
     /// binding groups whose guards fall through to a later equation
     /// (`lower_local_equations`).
     fn collapse_match_rows(&mut self, name: &str, arity: usize, rows: Vec<MatchRow>) -> (Vec<String>, Expr) {
         let params: Vec<String> = (0..arity).map(|_| self.pg_fresh_name("a")).collect();
-        let mut acc = Self::pg_error(&format!("Non-exhaustive patterns in {}", name));
+        let exhausted = Self::pg_error(&format!("Non-exhaustive patterns in {}", name));
+        let body = self.lower_match_rows(&params, rows, exhausted);
+        (params, body)
+    }
+
+    /// Lower `rows` to one expression over the variables `params`, which
+    /// hold the values being matched: each row re-matches its patterns
+    /// against them and runs its right-hand side, and every "this row
+    /// failed" edge (a pattern mismatch, an exhausted guard chain) jumps
+    /// to a lazily let-bound JOIN POINT holding the rows after it; past
+    /// the last row stands `exhausted`.
+    ///
+    /// A row's `where` block becomes a `let` INSIDE the row's pattern
+    /// match and AROUND its whole guard chain. That is its scope by
+    /// Haskell 2010 §4.4.3 and §3.13 — the bindings see the variables the
+    /// row's patterns bind, and every guard condition and guarded body
+    /// sees the bindings — and its evaluation: one group per match of the
+    /// row, each binding evaluated when first demanded and then shared by
+    /// all the guards. The join point the chain falls through to is bound
+    /// OUTSIDE the match, so the rows after this one are not in the
+    /// group's scope (§3.17.3 (c): a failed guard set continues with the
+    /// following alternative, to which the bindings mean nothing).
+    fn lower_match_rows(&mut self, params: &[String], rows: Vec<MatchRow>, exhausted: Expr) -> Expr {
+        let mut acc = exhausted;
         for row in rows.into_iter().rev() {
             let (bind, fail) = self.pg_join(acc);
             let inner = match row.rhs {
-                RowRhs::Raw(raws) => self.guard_chain_expr(raws, fail.clone()),
-                RowRhs::Plain(guards) => Self::pg_plain_guards(guards, &fail),
-                RowRhs::Body(body) => body,
+                Rhs::Guards(GuardChain::Raw(raws)) => self.guard_chain_expr(raws, fail.clone()),
+                Rhs::Guards(GuardChain::Plain(guards)) => Self::pg_plain_guards(guards, &fail),
+                Rhs::Body(body) => body,
             };
             let mut inner = Self::wrap_where(row.where_binds, inner);
             let pats: Vec<(String, Pattern)> = params.iter().cloned().zip(row.patterns).collect();
@@ -6172,7 +6200,7 @@ impl Parser {
             }
             acc = Self::pg_wrap_join(bind, inner);
         }
-        (params, acc)
+        acc
     }
 
     /// End-of-parse lowering for a function clause group in which some
@@ -6207,11 +6235,11 @@ impl Parser {
             .map(|c| MatchRow {
                 patterns: c.patterns,
                 rhs: if let Some(raws) = c.raw_guards {
-                    RowRhs::Raw(raws)
+                    Rhs::Guards(GuardChain::Raw(raws))
                 } else if !c.guards.is_empty() {
-                    RowRhs::Plain(c.guards)
+                    Rhs::Guards(GuardChain::Plain(c.guards))
                 } else {
-                    RowRhs::Body(c.body.expect("clause with neither guards nor body"))
+                    Rhs::Body(c.body.expect("clause with neither guards nor body"))
                 },
                 where_binds: c.where_binds,
             })
@@ -6229,42 +6257,58 @@ impl Parser {
         Ok(())
     }
 
-    /// The case-expression twin of `desugar_pattern_guard_clauses`: from
-    /// the first alternative with a raw chain on, alternatives collapse
-    /// into one final catch-all branch that binds the scrutinee value and
-    /// re-matches each original alternative with join-point fall-through.
-    fn desugar_pattern_guard_branches(
-        &mut self,
-        mut branches: Vec<CaseBranch>,
-        raws: Vec<(usize, Vec<RawGuard>)>,
-    ) -> Vec<CaseBranch> {
-        if raws.is_empty() {
-            return branches;
+    /// The case-expression twin of `desugar_pattern_guard_clauses`.
+    /// `alts` are the alternatives in source order, each with the `where`
+    /// block of its right-hand side. An alternative codegen's own match
+    /// can express stays a `CaseBranch`: a body (its `where` block a `let`
+    /// around it), or an all-boolean guard chain without a `where` block.
+    /// From the first alternative that needs more — a chain with binding
+    /// qualifiers, or a guard chain under a `where` block, whose bindings
+    /// scope over every guard and so cannot be written into any one of
+    /// them — the alternatives collapse into one final catch-all branch
+    /// that binds the scrutinee value and re-matches each of them with
+    /// join-point fall-through (`lower_match_rows`).
+    fn desugar_case_alts(&mut self, alts: Vec<MatchRow>) -> Vec<CaseBranch> {
+        let needs_rows = |alt: &MatchRow| match &alt.rhs {
+            Rhs::Body(_) => false,
+            Rhs::Guards(GuardChain::Plain(_)) => !alt.where_binds.is_empty(),
+            Rhs::Guards(GuardChain::Raw(_)) => true,
+        };
+        let mut alts = alts;
+        let tail = match alts.iter().position(needs_rows) {
+            Some(k) => alts.split_off(k),
+            None => Vec::new(),
+        };
+        let mut branches: Vec<CaseBranch> = alts
+            .into_iter()
+            .map(|alt| {
+                let pattern = alt.patterns.into_iter().next().expect("an alternative's pattern");
+                match alt.rhs {
+                    Rhs::Body(body) => CaseBranch {
+                        pattern,
+                        guards: vec![],
+                        body: Some(Self::wrap_where(alt.where_binds, body)),
+                    },
+                    Rhs::Guards(GuardChain::Plain(guards)) => {
+                        CaseBranch { pattern, guards, body: None }
+                    }
+                    Rhs::Guards(GuardChain::Raw(_)) => {
+                        unreachable!("a binding-qualifier chain before the collapsed tail")
+                    }
+                }
+            })
+            .collect();
+        if !tail.is_empty() {
+            let scrut = self.pg_fresh_name("s");
+            // The same message codegen's own fall-off statement raises.
+            let exhausted = Self::pg_error("Non-exhaustive patterns");
+            let body = self.lower_match_rows(std::slice::from_ref(&scrut), tail, exhausted);
+            branches.push(CaseBranch {
+                pattern: Pattern::Var(scrut),
+                guards: vec![],
+                body: Some(body),
+            });
         }
-        let k = raws[0].0;
-        let mut raw_map: std::collections::HashMap<usize, Vec<RawGuard>> =
-            raws.into_iter().collect();
-        let tail = branches.split_off(k);
-        let scrut = self.pg_fresh_name("s");
-        // The same message codegen's own fall-off statement raises.
-        let mut acc = Self::pg_error("Non-exhaustive patterns");
-        for (i, b) in tail.into_iter().enumerate().rev() {
-            let (bind, fail) = self.pg_join(acc);
-            let inner = if let Some(rg) = raw_map.remove(&(k + i)) {
-                self.guard_chain_expr(rg, fail.clone())
-            } else if !b.guards.is_empty() {
-                Self::pg_plain_guards(b.guards, &fail)
-            } else {
-                b.body.expect("case branch with neither guards nor body")
-            };
-            let inner = Self::pg_match_var(&scrut, b.pattern, inner, &fail);
-            acc = Self::pg_wrap_join(bind, inner);
-        }
-        branches.push(CaseBranch {
-            pattern: Pattern::Var(scrut),
-            guards: vec![],
-            body: Some(acc),
-        });
         branches
     }
 

@@ -9562,3 +9562,110 @@ fn backslash_operator_names_obey_the_rules_of_every_operator() {
         &["Parse error", "'.\\' on this line is ONE operator"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// F12l: a case alternative's right-hand side is a declaration's right-hand
+// side — guards, then ONE `where` block (Haskell 2010 §3.13). The accepting
+// side is case_alt_where.mll. Each rejection below is GHC's, at GHC's
+// position.
+// ---------------------------------------------------------------------------
+
+/// The `where` block ends an alternative: nothing of the alternative can
+/// follow it. A guard after the block — on a line of its own, or after a
+/// one-line block — is GHC's "parse error on input '|'".
+#[test]
+fn case_alternative_where_block_ends_the_alternative() {
+    let tail = "\nmain :: IO ()\nmain = print (f 1)\n";
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  n | n > 1 -> a\n    where a = 1\n    | otherwise -> 2\n  _ -> 0\n{tail}"),
+        &[],
+        &["parse error on input '|'", "at 5:5"],
+    );
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  n | n > a -> 1 where a = 1\n    | otherwise -> 2\n{tail}"),
+        &[],
+        &["parse error on input '|'", "at 4:5"],
+    );
+}
+
+/// An alternative has one `where` block. A second `where` indented past
+/// the alternatives cannot continue the alternative, so it ends the
+/// alternatives' block (the layout algorithm's parse-error rule) and is
+/// the enclosing equation's — after which a further alternative is GHC's
+/// parse error on its first token. Likewise a `where` AT the alternatives'
+/// column: it is the equation's, and the line after it is no alternative.
+#[test]
+fn case_alternative_second_where_closes_the_case() {
+    let tail = "\nmain :: IO ()\nmain = print (f 1)\n";
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  1 -> a\n    where a = 1\n    where b = 2\n  _ -> 0\n{tail}"),
+        &[],
+        &["parse error on input '_'", "at 6:3"],
+    );
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  1 -> a\n  where a = 1\n  _ -> 2\n{tail}"),
+        &[],
+        &["parse error on input '_'", "at 5:3"],
+    );
+}
+
+/// A `where` at a column no open construct has: the equation took its
+/// `where` block already, and the module's block has no item that begins
+/// with the keyword (GHC: parse error on input 'where').
+#[test]
+fn where_at_a_column_of_no_open_construct_is_a_parse_error() {
+    expect_compile_error(
+        "f :: Int -> Int\nf x = case x of\n  1 -> 1\n  _ -> 0\n where a = 1\nwhere b = 2\n\nmain :: IO ()\nmain = print (f 1)\n",
+        &[],
+        &["parse error on input 'where'", "at 6:1"],
+    );
+}
+
+/// The bindings of an alternative's `where` block are in scope of that
+/// alternative's guards and bodies only (§3.17.3): not of the alternative
+/// a failed guard chain falls through to, and not of an earlier one.
+#[test]
+fn case_alternative_where_is_out_of_scope_in_other_alternatives() {
+    let tail = "\nmain :: IO ()\nmain = print (f 1)\n";
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  1 -> a\n    where a = 1\n  _ -> a\n{tail}"),
+        &[],
+        &["Unbound variable: a", "at 5:8"],
+    );
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  n | n > a -> a\n    where a = 1\n  _ -> a\n{tail}"),
+        &[],
+        &["Unbound variable: a", "at 5:8"],
+    );
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of\n  n | n > 0 -> a\n  _ -> a\n    where a = 1\n{tail}"),
+        &[],
+        &["Unbound variable: a", "at 3:16"],
+    );
+}
+
+/// A written-out `;` belongs to the innermost implicit block: after a
+/// `where` or `do` opened without braces inside a one-line case it
+/// continues THAT block, and the alternative meant to follow is read as
+/// its next binding or statement. GHC rejects each of these at the `->`;
+/// the note says how the `;` was read.
+#[test]
+fn semicolon_after_an_inner_layout_block_continues_that_block() {
+    let tail = "\nmain :: IO ()\nmain = print 1\n";
+    let note = "was read as the separator of the innermost block open there";
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = case x of {{ 1 -> y where y = 1; _ -> 2 }}\n{tail}"),
+        &[],
+        &["parse error on input '_'", "but found '->'", "at 2:39", "the ';' at 2:37", note, "items start at column 32"],
+    );
+    expect_compile_error(
+        &format!("f :: Int -> Int\nf x = (case x of 1 -> y where y = 1; _ -> 2) + 1\n{tail}"),
+        &[],
+        &["parse error on input '_'", "but found '->'", "the ';' at 2:36", note],
+    );
+    expect_compile_error(
+        &format!("f :: Int -> IO Int\nf x = case x of {{ 1 -> do return x; _ -> return 2 }}\n{tail}"),
+        &[],
+        &["Expected '}', found '_'", "at 2:37", "the ';' at 2:35", note],
+    );
+}

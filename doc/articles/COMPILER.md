@@ -120,6 +120,73 @@ Two ordering facts that are easy to get wrong and matter:
   the case is empty and why (`empty_case_note`), since the token GHC and
   mata-ll both stop at (`->`) says nothing about indentation.
 
+- **A right-hand side has one grammar and one lowering.** Haskell 2010
+  writes it twice — §4.4.3 `rhs → = exp [where decls] | gdrhs [where
+  decls]` for a declaration, §3.13 `alt → pat -> exp [where decls] | pat
+  gdpat [where decls]` for a case alternative — and the two differ in
+  one token. `Parser::parse_rhs(sep, …)` reads both: the guard chain
+  (`parse_guard_chain`, which always took the separator), else `sep` and
+  a body, then `parse_where`. It returns an `Rhs` (body, or a
+  `GuardChain` that is `Plain` when every qualifier is boolean and `Raw`
+  when one binds) and the `where` group. `parse_case_alt` is the
+  pattern, `parse_rhs(&Token::Arrow, …)`, and `under_patterns` for the
+  pattern's lazy selectors; until 2026-11 it was a reader of its own
+  that knew no `where`, so the keyword — a block closer in the
+  alternatives' loop — ended the case and the enclosing equation took
+  the block.
+
+  The three users of a right-hand side with fall-through reduce to one
+  shape, `MatchRow { patterns, rhs, where_binds }`, and one lowering,
+  `lower_match_rows(params, rows, exhausted)`: over variables holding
+  the matched values, each row re-matches its patterns
+  (`pg_match_var`), runs its guards (`guard_chain_expr` for a `Raw`
+  chain, `pg_plain_guards` for a `Plain` one) and jumps on failure to a
+  lazily let-bound JOIN POINT (`pg_join`, `ast::JOIN_POINT_PREFIX`)
+  holding the rows after it. The row's `where` group is a `let` INSIDE
+  the pattern match and AROUND the whole guard chain (`wrap_where` →
+  `let_in`, which also puts a strict binding's `seq` before the first
+  guard). That placement is the scoping rule and the evaluation rule at
+  once: the bindings see the pattern's variables, every guard and body
+  sees the bindings, a binding is a thunk created once per match and
+  forced by whichever guard reads it first, and the join point — bound
+  outside the match — is the next alternative, to which the bindings do
+  not exist (§3.17.3 (c)). Top-level clause groups with a pattern guard
+  (`desugar_pattern_guard_clauses`) and local equations
+  (`lower_local_equations`) reach it through `collapse_match_rows`;
+  case alternatives through `desugar_case_alts`.
+
+  What `desugar_case_alts` keeps as a `CaseBranch` is exactly what
+  codegen's match compiler can express: a body (its `where` group a
+  `let` around it) or a `Plain` chain with no `where` group. A
+  `CaseBranch` has no place for bindings that scope over SEVERAL guard
+  conditions, and writing them into each guard would evaluate them once
+  per guard; so from the first alternative with a `Raw` chain, or with a
+  guard chain under a non-empty `where` group, the alternatives become
+  one catch-all branch over the scrutinee (`__pgs_N`) holding the
+  lowered rows. Nothing after the parser knows an alternative's `where`
+  group: the checker, demand analysis, the WHNF mirrors and the emitter
+  see `let`, `if`, `case` and a join point, the shapes pattern guards
+  already produced. The price is the one pattern guards already pay:
+  the coverage check does not look through the catch-all (CAVEATS.md).
+  A top-level function clause is the one right-hand side that is NOT
+  lowered when it has plain guards and a `where` group: `Clause` carries
+  `where_binds` to the emitter, which opens the group before the guards
+  (`where_binds_stmts`).
+
+- **A written `;` is the layout `;`.** §10.3 only adds tokens, so a `;`
+  in the source separates the items of the implicit block it stands in.
+  `Parser::at_separator` answers yes for a line-start mark at the
+  block's column and for `Token::Semicolon` under `Layout::Block`, and
+  `skip_separators` — the first thing every block loop does — consumes
+  either; no loop has a `;` case of its own (the `let`/`where` loop had
+  one, and it was the only block that took the token). Under
+  `Layout::Explicit` the answer is no, and the braced `case` reads its
+  own separators. The `;` goes to the INNERMOST block, which is GHC's
+  reading and surprises in one-line code (`case x of { 1 -> do a; _ ->
+  b }`): `skip_separators` records each written `;` an inner block took
+  (`Parser::block_semicolons`), and a syntax error later on that line
+  gets a note naming it (`inner_semicolon_note`).
+
 - **`\` is a symbol character.** An operator lexeme is the maximal run
   of `is_operator_char` (Haskell 2010 §2.2's `symbol`, backslash
   included), and a reserved operator is a run spelled exactly like it:
@@ -151,7 +218,8 @@ Two ordering facts that are easy to get wrong and matter:
   itself (`parse_pattern`), so a head's operands are whatever a pattern
   is and the one operator the pattern parser leaves is the name being
   defined — GHC's `isFunLhs` decides the same way. What follows the head
-  is `parse_rhs` (`= e` or guards, then `where`) for every group. Until
+  is `parse_rhs` (`= e` or guards, then `where`) for every group — and
+  for a case alternative, below. Until
   2026-11 there were five hand-written head parsers, each a subset: the
   top level read `ident op atom`, class and instance bodies additionally
   a parenthesised left operand, `where` and `let` groups a name and
@@ -210,15 +278,13 @@ Two ordering facts that are easy to get wrong and matter:
   the same `case v of p -> x` bindings a local pattern binding's
   variables are, and Haskell 2010 §3.17.3's own definition of `~p`).
   Each construct puts that group in the scope its pattern variables
-  have: an equation prepends it to its `where` group (`under_patterns`;
-  the `where` group scopes over guards and bodies, and a `where` binding
-  of the same name shadows the pattern's variable, whose selector is
-  dropped), a lambda and an unguarded alternative wrap the body in a
-  `let`, a guarded alternative gets the group as a `let` qualifier in
-  front of every guard (`guards_under_lazy`, which makes the chain one
-  the pattern-guard lowering handles), a `<-` statement, a generator and
-  a pattern guard are followed by a `let`, and a pattern binding adds
-  the selectors to its own group. Because the position is a plain
+  have: an equation and a case alternative prepend it to their `where`
+  group (`under_patterns`; the `where` group scopes over guards and
+  bodies, and a `where` binding of the same name shadows the pattern's
+  variable, whose selector is dropped), a lambda wraps the body in a
+  `let`, a `<-` statement, a generator and a pattern guard are followed
+  by a `let`, and a pattern binding adds the selectors to its own
+  group. Because the position is a plain
   variable afterwards, nothing downstream has a lazy-pattern case and
   nothing can get it wrong: a variable forces nothing, cannot fail, and
   is irrefutable to the exhaustiveness check, the do-bind `MonadFail`
