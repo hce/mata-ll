@@ -174,7 +174,13 @@ The lexer is layout-sensitive.  It emits \texttt{Indent(n)} at the start of
 every line that carries a token, \texttt{n} being the line's indentation; what
 that mark means is decided by the parser (below).  Block comments
 \texttt{\{- \ldots\ -\}} nest correctly.  Operators are maximal sequences of
-symbol characters.
+symbol characters (Haskell 2010 \S2.2: the backslash is one), and a
+reserved operator is a run spelled exactly like it: the lambda's
+\texttt{Token::Backslash} is the run \texttt{\textbackslash} alone, while
+\texttt{\textbackslash\textbackslash}, \texttt{/\textbackslash} and
+\texttt{\$\textbackslash} are \texttt{Token::Operator}.  The one
+character still cut out of a run is a leading \texttt{@}
+(\texttt{Token::At}).
 
 %----------------------------------------------------------------------
 \subsection{Parser (\texttt{mllc/src/parser.rs})}
@@ -230,6 +236,17 @@ the enclosing context to read in turn.  A block whose next line begins with a
 token no item can start with closes there (the parse-error(t) rule), and the
 token belongs to the enclosing construct.
 
+A block may be empty wherever the grammar lets it: \texttt{open\_block}
+returns no column when the token after the layout keyword is not indented
+past the enclosing block (\S10.3 inserts \texttt{\{\}}).  The body of a class
+or instance is ``the block after \texttt{where}, if there is one''
+(\texttt{open\_body\_block}), so \texttt{instance C T}, \texttt{instance C T
+where} and a \texttt{where} with members are one production; a data
+declaration reads its constructors only after an \texttt{=}; and a
+\texttt{case} keeps whatever alternatives its block holds, none included.
+The alternatives of the layout block and of an explicit \texttt{\{ \ldots
+\}} are read by one function (\texttt{parse\_case\_alt}).
+
 Declaration forms: \texttt{TypeSig}, \texttt{FunDef}, \texttt{DataDef},
 \texttt{NewtypeDef}, \texttt{ClassDecl}, \texttt{InstanceDecl},
 \texttt{TypeFamily}, \texttt{TypeAlias}, \texttt{FixityDecl}, \texttt{Import},
@@ -279,6 +296,23 @@ Key capabilities:
         \texttt{Bounded}, \texttt{Functor}, \texttt{ToJSON}, \texttt{FromJSON},
         \texttt{LuaDict}
 \end{itemize}
+
+A case without alternatives (\texttt{case v of \{\}}) never leaves the checker
+as such.  \texttt{check\_case} types it as written, and at the end of
+\texttt{check\_function} --- after the linear usage check, which must see that
+the case consumes its scrutinee --- \texttt{lower\_empty\_cases} gives it the
+one alternative \texttt{!\_ -> error "\ldots"}: evaluate the scrutinee, then
+fail, which is what GHC compiles an empty case to.  Demand analysis, the WHNF
+mirrors and the
+emitter meet a shape they already handle.  Whether the empty alternative list
+covers the scrutinee is a question about its type alone
+(\texttt{empty\_case\_witnesses}: no constructor of the type can return it);
+a scrutinee type that inference has not fixed where the case stands is judged
+at the end of \texttt{check\_function}, with the wanted constraints.  The
+derived methods of a type without constructors are built the same way
+(\texttt{empty\_type\_clause}), and its derived \texttt{==} and
+\texttt{compare} claim no strictness: they answer without evaluating an
+operand.
 
 %----------------------------------------------------------------------
 \subsection{Monomorphizer (\texttt{mllc/src/mono.rs})}

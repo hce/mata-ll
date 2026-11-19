@@ -223,6 +223,17 @@ backticks (``1 `P` 2``, ``a `P` b ->``). A constructor operator has
 the fixity its module declares for it (`infixl 9` without a
 declaration); see "Operator fixity declarations".
 
+The constructor list is optional (Haskell 2010 §4.2.1): `data Void`,
+`data Proxy a` declare a type with no constructors — an ordinary type
+with an empty constructor set, used as a phantom index (`data Open;
+data Closed; newtype Door s = Door Int`) or as the type argument that
+makes a branch impossible (`Either Void a`). It can be exported
+(`Void`, `Void()`, `Void(..)`), given instances, and derive `Show`,
+`Eq`, `Ord` and `Functor` (see "Deriving"). An `=` commits to at least
+one constructor: `data T =` with nothing after it is a parse error. A
+value of such a type is eliminated by the case without alternatives
+(see "Case expressions").
+
 And also newtype:
 
     newtype A = A Int
@@ -492,6 +503,11 @@ To define a typeclass:
     class X T where
         fun :: T -> Int
         (+) :: T -> T -> Int
+
+The `where` part is optional (Haskell 2010 §4.3.1): `class Mark a` is a
+class without methods, usable as a constraint and as a superclass, and
+`class Mark a where` followed by a line that is not indented past the
+declaration is the same class.
 
 Since we don't want to support full haskell, for now we only support
 typeclasses with a single type argument for now.
@@ -1554,6 +1570,29 @@ should be handled just like in haskell.
 The compiler is free to generate multiple Lua functions for
 optimization or structuring.
 
+The alternatives may be written in explicit braces, separated by `;`
+— `case m of { Nothing -> 0; Just n | n > 0 -> n | otherwise -> 0 }` —
+with guards as in the layout form; an alternative may be empty (`;;`, a
+leading or trailing `;`).
+
+A case may have no alternatives (GHC's EmptyCase): `case v of {}`, or
+with layout a `case v of` whose next line is not indented past the
+enclosing block's items. It evaluates its scrutinee and has any result
+type; it is exhaustive — and compiles — exactly when no constructor can
+build a value of the scrutinee's type, which makes it the elimination
+of a type without constructors:
+
+    data Void
+
+    absurd :: Void -> a
+    absurd v = case v of {}
+
+At a type that has values it is a non-exhaustive match, rejected like
+every other (CAVEATS.md). The checker gives it the one alternative `!_
+-> error "Non-exhaustive patterns in case"`, so evaluating it raises
+whatever its scrutinee raises. Under a linear arrow it consumes its
+scrutinee (`absurd :: Void %1 -> a`).
+
 # if/then/else
 
 The syntax is just like in haskell:
@@ -1603,6 +1642,13 @@ You get a lambda. Writing
 Shall be semantically equivalent to the first one.
 
 Pattern matching in lambda arguments is supported.
+
+The backslash is a symbol character (Haskell 2010 §2.2), and a lambda's
+backslash is the symbol run that is exactly `\`: `\x`, `\(a, b)`, `\_`
+and `\[x]` start lambdas, while a backslash glued to another symbol
+character is part of an operator name (`\\`, `/\`, `$\`). A lambda whose
+first pattern starts with a symbol takes a space: `\ ~(a, b) -> a`, `\ !x
+-> x`, `f $ \x -> x`.
 
 # Guards
 
@@ -1738,6 +1784,13 @@ the same reason.
     instance Show a => Show (Tree a) where
         show (Leaf x)     = "Leaf " <> show x
         show (Branch l r) = "Branch (" <> show l <> ") (" <> show r <> ")"
+
+The `where` part is optional (Haskell 2010 §4.3.2): `instance Tag Bool`
+defines no method, so every method is the class's default, and
+`instance Tag Bool where` followed by a line that is not indented past
+the declaration is the same instance. A method that has no default and
+is left out is warned about at the instance, and a use of it is an
+error (HASKDIFF.md, "Every builtin class carries GHC's defaults").
 
 Superclass constraints on instances? Yes, with Haskell 2010's rule
 (§4.3.2): for `instance cx => C (T u1 … uk)`, every superclass
@@ -2071,6 +2124,13 @@ operator list may be comma-separated, and named (backtick) operators
 may be declared with or without backticks. An operator without a
 declaration is `infixl 9`.
 
+An operator name is a maximal run of the symbol characters `! # $ % &
+* + . / < = > ? @ \ ^ | - ~ :` (Haskell 2010 §2.2, §2.4) that is not a
+reserved operator (`..`, `:`, `::`, `=`, `\`, `|`, `<-`, `->`, `@`,
+`~`, `=>`) and does not begin with `@` (HASKDIFF.md). So `\\` (list
+difference, `infix 5 \\`), `/\`, `\/` and `<\>` are operators like any
+other.
+
 A fixity belongs to the operator that is declared, not to its
 spelling:
 
@@ -2150,6 +2210,12 @@ The compiler generates the obvious structural instances. Enum derives
 for enumerations (constructors with no fields); Bounded for
 enumerations and for a single-constructor product whose fields are all
 Bounded, as in GHC.
+
+A type without constructors derives `Show`, `Eq`, `Ord` and `Functor`
+as in GHC: `show` and `fmap` evaluate their argument (there is nothing
+to show or rebuild), `_ == _` is `True` and `compare _ _` is `EQ`
+without evaluating either operand. It derives none of the other
+classes (HASKDIFF.md, "Types without constructors").
 
 A derived instance is checked like a written one: `deriving (Ord)`
 requires an `Eq` instance for the type (its superclass), and a derived

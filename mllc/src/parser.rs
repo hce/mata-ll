@@ -311,6 +311,12 @@ struct Parser {
     /// `!` anywhere else in a type finds no collector and is the parse
     /// error it is in every other type.
     gadt_strict: Option<Vec<bool>>,
+    /// The source lines that directly follow a `case … of` whose block the
+    /// layout rule left empty (the line is not indented past the enclosing
+    /// block). Read only by `empty_case_note`, to explain a syntax error
+    /// on such a line; an entry from an abandoned speculative parse is
+    /// harmless, since the same tokens parse to the same empty case again.
+    layout_empty_cases: Vec<usize>,
     /// The declaration table: every top-level name this module's source
     /// declares, in source order. Filled as the declarations are parsed
     /// (`declare`), checked once at the end of the module
@@ -348,6 +354,7 @@ impl Parser {
             let_in_pending: 0,
             pattern_binders: Vec::new(),
             gadt_strict: None,
+            layout_empty_cases: Vec::new(),
             declared: Vec::new(),
         }
     }
@@ -870,6 +877,119 @@ impl Parser {
         Some(self.peek_loc().col.saturating_sub(1))
     }
 
+    /// Add to a syntax error the note that explains a lambda backslash
+    /// glued to further symbol characters, when the error's line has one
+    /// at or before the error. An operator lexeme is the maximal run of
+    /// symbol characters (Haskell 2010 §2.4), so `\~(a, b) -> a`, `\!x ->
+    /// x`, `\-1 -> 0` and `f $\x -> x` hold the operators `\~`, `\!`,
+    /// `\-` and `$\` — in GHC as here — and the parse fails somewhere
+    /// after them, at a token that says nothing about the cause. Only a
+    /// run written tight against the token it would bind (the way a
+    /// lambda is written) is named.
+    fn glued_backslash_note(&self, diag: &mut Diagnostic) {
+        let Some(at) = diag.span else { return };
+        let glued = self.tokens.windows(2).find_map(|w| {
+            let (tok, next) = (&w[0], &w[1]);
+            let Token::Operator(op) = &tok.token else { return None };
+            if !(op.len() > 1 && (op.starts_with('\\') || op.ends_with('\\'))) {
+                return None;
+            }
+            let binds_next = next.line == tok.line
+                && next.col == tok.end_col
+                && matches!(
+                    next.token,
+                    Token::Ident(_) | Token::UpperIdent(_) | Token::Underscore
+                        | Token::LeftParen | Token::LeftBracket | Token::IntLit(_)
+                        | Token::NumLit(_) | Token::StrLit(_)
+                );
+            (tok.line == at.line && tok.col <= at.col && binds_next).then_some(op)
+        });
+        if let Some(op) = glued {
+            diag.notes.push(format!(
+                "'{op}' on this line is ONE operator: an operator is the longest run \
+                 of symbol characters, so a '\\' directly followed or preceded by \
+                 another symbol character is part of an operator name, not the '\\' \
+                 of a lambda (GHC reads it the same way). If a lambda was meant, \
+                 separate its '\\' from the other symbol characters with a space."
+            ));
+        }
+    }
+
+    /// Add to a syntax error on a line that follows a `case … of` ending
+    /// its line the note that says why the line is not an alternative. A
+    /// case may have no alternatives (GHC's EmptyCase), so a line that is
+    /// not indented past the enclosing block's items leaves the case
+    /// empty and is read as that block's next item — where an alternative
+    /// `pat -> e` is then no declaration, binding or statement, and the
+    /// error names the `->` or the pattern, not the indentation.
+    fn empty_case_note(&self, diag: &mut Diagnostic) {
+        let Some(at) = diag.span else { return };
+        if !self.layout_empty_cases.contains(&at.line) {
+            return;
+        }
+        let mut line = self.tokens.iter().filter(|t| {
+            t.line == at.line && !matches!(t.token, Token::Indent(_))
+        });
+        let Some(first) = line.next() else { return };
+        if line.any(|t| t.token == Token::Arrow) {
+            diag.notes.push(format!(
+                "the 'case … of' on the line above has no alternatives: this line \
+                 starts at column {}, which is not past the column of the enclosing \
+                 block's items, so the layout rule ends the case's block before it \
+                 (a case without alternatives is legal, `case v of {{}}`) and reads \
+                 the line as the enclosing block's next item. Indent the \
+                 alternatives past the start of the item that holds the case.",
+                first.col,
+            ));
+        }
+    }
+
+    /// The optional body of a class or instance declaration (`what` names
+    /// which): consume a `where` if the head is followed by one and open
+    /// its block (`open_block`). `None` when there is no `where` or its
+    /// block is empty — the two spell one declaration, a body without
+    /// members. Without a `where` the declaration ends with its head, so
+    /// the next token must start the enclosing block's next item; one
+    /// that continues the head's line instead (a method indented under a
+    /// head that lacks its `where`) is GHC's parse error, reported here
+    /// where the reason can be said.
+    fn open_body_block(&mut self, what: &str) -> PResult<Option<usize>> {
+        if !self.at(&Token::Where) {
+            if self.at_block_end() {
+                return Ok(None);
+            }
+            let mut diag = self.parse_error_on_input();
+            diag.notes.clear();
+            let (article, head) = if what == "instance" {
+                ("an", "instance [context =>] Class type")
+            } else {
+                ("a", "class [context =>] Name tyvar")
+            };
+            diag.notes.push(format!(
+                "the head of {article} {what} declaration is `{head}` and ends before \
+                 this token; nothing but the keyword 'where' continues it. The \
+                 members of {article} {what} are the block after 'where', one per \
+                 line, indented — a line indented under a head without 'where' \
+                 continues the head."
+            ));
+            return Err(diag);
+        }
+        self.advance();
+        if self.at(&Token::LeftBrace) {
+            let mut diag = self.err_here("parse error on input '{'".to_string());
+            diag.notes.push(
+                "mata-ll lays out the members of a class or instance body by \
+                 indentation only; the explicit brace-and-semicolon form `where { a; \
+                 b }` of Haskell 2010 is not supported (an explicit `case … of { … }` \
+                 is). Put each member on its own line, indented under the head; a \
+                 body without members is the head alone, with or without `where`."
+                    .to_string(),
+            );
+            return Err(diag);
+        }
+        Ok(self.open_block())
+    }
+
     /// Is the next token one that ends an implicit layout block from
     /// INSIDE its line — the closing bracket of an enclosing paren/list/
     /// record, the separator of an enclosing tuple/list, or the keyword of
@@ -1020,7 +1140,9 @@ impl Parser {
                         self.push_decl(&mut decls, decl, started_at);
                     }
                 }
-                Err(e) => {
+                Err(mut e) => {
+                    self.glued_backslash_note(&mut e);
+                    self.empty_case_note(&mut e);
                     errors.push(*e);
                     // The context is the module's again: every block parses
                     // its items under `in_layout`, which restores the
@@ -1262,13 +1384,19 @@ impl Parser {
             });
         }
 
-        self.expect(&Token::Eq)?;
-
+        // Haskell 2010 §4.2.1: `data [context =>] simpletype [= constrs]
+        // [deriving]` — the constructor list is optional. `data Void` is a
+        // type with an empty constructor set (no value of it is ever
+        // built, so it is a phantom index or the argument that makes a
+        // branch impossible); an `=` commits to at least one constructor.
         let mut constructors = Vec::new();
-        constructors.push(self.parse_constructor(&name)?);
-        while self.at(&Token::Pipe) {
+        if self.at(&Token::Eq) {
             self.advance();
             constructors.push(self.parse_constructor(&name)?);
+            while self.at(&Token::Pipe) {
+                self.advance();
+                constructors.push(self.parse_constructor(&name)?);
+            }
         }
 
         let deriving = self.parse_deriving()?;
@@ -2548,10 +2676,14 @@ impl Parser {
         let class_name = self.expect_upper_ident()?;
         self.declare(&class_name, DeclaredAs::Class, class_tok);
         let type_var = self.expect_ident()?;
-        self.expect(&Token::Where)?;
 
+        // Haskell 2010 §4.3.1: `class [scontext =>] tycls tyvar [where
+        // cdecls]` — the body is the block after `where`, if there is one.
+        // A class without `where` and a class whose `where` opens an empty
+        // block (§10.3: the next line is not indented past the enclosing
+        // block) are the same declaration: a class with no methods.
         let mut methods = Vec::new();
-        let Some(method_col) = self.open_block() else {
+        let Some(method_col) = self.open_body_block("class")? else {
             return Ok(vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods }]);
         };
 
@@ -2666,12 +2798,13 @@ impl Parser {
         let class_name = self.expect_upper_ident()?;
         let target_type = self.parse_type_atom()?;
 
-        self.expect(&Token::Where)?;
-
-        // An empty body (`instance C T where` with every method defaulted)
-        // is legal; the following declarations are NOT its methods.
+        // Haskell 2010 §4.3.2: `instance [scontext =>] qtycls inst [where
+        // idecls]` — as for a class, the body is the block after `where`,
+        // if there is one. Without it, and with an empty block, the
+        // instance defines no method: every method is the class's default.
+        // The following declarations are NOT its methods.
         let mut methods = Vec::new();
-        let Some(method_col) = self.open_block() else {
+        let Some(method_col) = self.open_body_block("instance")? else {
             return Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods }]);
         };
 
@@ -5444,99 +5577,122 @@ impl Parser {
         let scrutinee = self.parse_expr()?;
         self.expect(&Token::Of)?;
 
-        // Explicit brace syntax: case x of { A -> e1; B -> e2 }. Inside
-        // the braces no implicit block is open (`advance` suspended the
-        // context at the `{`), so line starts mean nothing.
-        if self.at(&Token::LeftBrace) {
-            self.advance();
-            let mut branches = Vec::new();
-            loop {
-                if self.at(&Token::RightBrace) { break; }
-                let (pattern, lazy) = self.parse_case_pattern()?;
-                self.expect(&Token::Arrow)?;
-                let body = Self::let_in(lazy, self.parse_stmt_expr()?);
-                branches.push(CaseBranch { pattern, guards: vec![], body: Some(body) });
-                if self.at(&Token::Semicolon) { self.advance(); } else { break; }
-            }
-            self.expect(&Token::RightBrace)?;
-            return Ok(Expr::Case {
-                scrutinee: Box::new(scrutinee),
-                branches,
-            });
-        }
-
-        // Layout-based syntax
+        // The alternatives form a block like any other (Haskell 2010
+        // §3.13 `{ alt1 ; … ; altn }`), and the block may be EMPTY: GHC's
+        // EmptyCase (in its default language) reads `case v of {}` as a
+        // case with no alternatives — the elimination of a type without
+        // constructors. With layout that is `case v of` followed by a line
+        // that is not indented past the enclosing block (§10.3 inserts
+        // `{}`), or by a token no alternative begins with.
         let mut branches = Vec::new();
         // (branch index, raw chain) for alternatives whose guards use
         // binding qualifiers — lowered after the loop.
         let mut raw_branches: Vec<(usize, Vec<RawGuard>)> = Vec::new();
-        let Some(case_col) = self.open_block() else {
-            // `case x of` followed by a line at or left of the enclosing
-            // block's column: the alternatives are `{}`.
-            return Err(self.err_expected("case alternative"));
-        };
 
-        self.in_layout(Layout::Block(case_col), |p| {
+        if self.at(&Token::LeftBrace) {
+            // Explicit braces: case x of { A -> e1; B | c -> e2 }. Inside
+            // them no implicit block is open (`advance` suspended the
+            // context at the `{`), so line starts mean nothing and `;`
+            // separates the alternatives; an alternative may be empty
+            // (`{ ; A -> 1 ; }`), as §3.13's `alt → ε` says.
+            self.advance();
             loop {
-                p.skip_separators();
-                if p.at_block_end() || p.at_block_closer() {
+                while self.at(&Token::Semicolon) {
+                    self.advance();
+                }
+                if self.at(&Token::RightBrace) {
                     break;
                 }
-                // A token no alternative begins with closes the block (the
-                // parse-error(t) rule) and is read by the enclosing
-                // construct: a `|` at the alternatives' column continues
-                // the enclosing clause's guard chain (`| c = case … of …`
-                // then `| otherwise = …` aligned with the alternatives),
-                // an operator there makes the whole `case` its left operand.
-                if !p.is_case_alt_start() {
+                self.parse_case_alt(&mut branches, &mut raw_branches)?;
+                if !self.at(&Token::Semicolon) {
                     break;
-                }
-                let (pattern, lazy) = p.parse_case_pattern()?;
-
-                // A guard chain may begin on the line after the pattern
-                // (`Just a\n    | a < 0 -> …`), indented past the
-                // alternatives' column, exactly as a function clause's
-                // guards may; a `|` at or left of that column is not seen
-                // here (its line start is), and the `->` check reports it.
-                if p.at(&Token::Pipe) {
-                    // Guards on case branch
-                    let chain = p.parse_guard_chain(&Token::Arrow)?;
-                    match Self::guards_under_lazy(lazy, chain) {
-                        GuardChain::Plain(guards) => branches.push(CaseBranch {
-                            pattern,
-                            guards,
-                            body: None,
-                        }),
-                        GuardChain::Raw(raws) => {
-                            // A binding-qualifier chain (§3.13); remembered per
-                            // branch and lowered below, once the alternatives
-                            // it can fall through to are parsed.
-                            raw_branches.push((branches.len(), raws));
-                            branches.push(CaseBranch {
-                                pattern,
-                                guards: vec![],
-                                body: None,
-                            });
-                        }
-                    }
-                } else {
-                    p.expect(&Token::Arrow)?;
-                    let body = Self::let_in(lazy, p.parse_stmt_expr()?);
-                    branches.push(CaseBranch {
-                        pattern,
-                        guards: vec![],
-                        body: Some(body),
-                    });
                 }
             }
-            Ok(())
-        })?;
+            self.expect(&Token::RightBrace)?;
+        } else if self.at_block_end() {
+            // No alternatives by layout. Remember the line that follows:
+            // if it was meant as an alternative, the error it causes is
+            // explained there (`empty_case_note`).
+            let next_line = self.nth(1).line;
+            self.layout_empty_cases.push(next_line);
+        } else if let Some(case_col) = self.open_block() {
+            self.in_layout(Layout::Block(case_col), |p| {
+                loop {
+                    p.skip_separators();
+                    if p.at_block_end() || p.at_block_closer() {
+                        break;
+                    }
+                    // A token no alternative begins with closes the block
+                    // (the parse-error(t) rule) and is read by the
+                    // enclosing construct: a `|` at the alternatives'
+                    // column continues the enclosing clause's guard chain
+                    // (`| c = case … of …` then `| otherwise = …` aligned
+                    // with the alternatives), an operator there makes the
+                    // whole `case` its left operand.
+                    if !p.is_case_alt_start() {
+                        break;
+                    }
+                    p.parse_case_alt(&mut branches, &mut raw_branches)?;
+                }
+                Ok(())
+            })?;
+        }
 
         let branches = self.desugar_pattern_guard_branches(branches, raw_branches);
         Ok(Expr::Case {
             scrutinee: Box::new(scrutinee),
             branches,
         })
+    }
+
+    /// One case alternative — `pat -> exp` or `pat | guard -> exp …` —
+    /// appended to `branches`; a guard chain with binding qualifiers is
+    /// remembered in `raw_branches` for `desugar_pattern_guard_branches`.
+    /// The one reader for the alternatives of a layout block and of an
+    /// explicit `{ … }`: the two once differed, and a guarded alternative
+    /// inside braces was a parse error.
+    fn parse_case_alt(
+        &mut self,
+        branches: &mut Vec<CaseBranch>,
+        raw_branches: &mut Vec<(usize, Vec<RawGuard>)>,
+    ) -> PResult<()> {
+        let (pattern, lazy) = self.parse_case_pattern()?;
+
+        // A guard chain may begin on the line after the pattern
+        // (`Just a\n    | a < 0 -> …`), indented past the alternatives'
+        // column, exactly as a function clause's guards may; a `|` at or
+        // left of that column is not seen here (its line start is), and
+        // the `->` check reports it.
+        if self.at(&Token::Pipe) {
+            let chain = self.parse_guard_chain(&Token::Arrow)?;
+            match Self::guards_under_lazy(lazy, chain) {
+                GuardChain::Plain(guards) => branches.push(CaseBranch {
+                    pattern,
+                    guards,
+                    body: None,
+                }),
+                GuardChain::Raw(raws) => {
+                    // A binding-qualifier chain (§3.13); remembered per
+                    // branch and lowered once the alternatives it can fall
+                    // through to are parsed.
+                    raw_branches.push((branches.len(), raws));
+                    branches.push(CaseBranch {
+                        pattern,
+                        guards: vec![],
+                        body: None,
+                    });
+                }
+            }
+        } else {
+            self.expect(&Token::Arrow)?;
+            let body = Self::let_in(lazy, self.parse_stmt_expr()?);
+            branches.push(CaseBranch {
+                pattern,
+                guards: vec![],
+                body: Some(body),
+            });
+        }
+        Ok(())
     }
 
     /// The pattern of one case alternative — a binder list of its own —

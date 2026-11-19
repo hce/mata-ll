@@ -691,12 +691,26 @@ fn operator_line_at_block_column_is_next_item() {
     );
     // A `case` whose alternatives stand at the column of the `let`
     // binding it belongs to: the layout rule reads that line as the next
-    // binding, so the case has no alternatives (GHC: parse error on the
-    // alternative; the parser used to accept the shape).
+    // binding, so the case has no alternatives — which is a legal case
+    // (GHC's EmptyCase) — and the alternative is no binding (GHC: parse
+    // error on its `->`; the parser used to accept the shape). The note
+    // names the indentation, which the token does not.
     expect_compile_error(
         "main :: IO ()\nmain = do\n    let x = Just (3 :: Int)\n    let res = case x of\n        Just n -> n\n        Nothing -> 0\n    print res\n",
         &[],
-        &["parse error on input 'Just'", "at 5:9", "case alternative expected"],
+        &[
+            "parse error on input 'Just'",
+            "at 5:9",
+            "continues with '=', but found '->'",
+            "the 'case … of' on the line above has no alternatives",
+            "starts at column 9",
+        ],
+    );
+    // The same line under a variable pattern, and at the top level.
+    expect_compile_error(
+        "f :: Int -> Int\nf x = y\n  where\n    y = case x of\n    n -> n\nmain :: IO ()\nmain = print (f 1)\n",
+        &[],
+        &["Parse error", "the 'case … of' on the line above has no alternatives"],
     );
 }
 
@@ -9304,5 +9318,247 @@ fn record_update_fields_belong_to_one_constructor() {
         "data Two a = Two { one :: a, two :: a }\nf :: Two Int -> Two String\nf t = t { one = \"a\" }\nmain :: IO ()\nmain = print 1\n",
         &[],
         &["Cannot unify"],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F12m: a class or instance declaration without a body. The accepting side
+// is class_instance_no_body.mll / empty_types_import.mll.
+// ---------------------------------------------------------------------------
+
+/// Without `where` the declaration ends with its head, so a member line
+/// indented under it continues the head — GHC's parse error (on the `=` or
+/// `::` further along; here at the token that cannot continue the head,
+/// with the reason).
+#[test]
+fn member_under_a_head_without_where_is_a_parse_error() {
+    let class = "class Tag a where\n  tag :: a -> String\n  tag _ = \"default\"\n\n";
+    expect_compile_error(
+        &format!("{class}instance Tag Bool\n  tag _ = \"x\"\n\nmain :: IO ()\nmain = putStrLn (tag True)\n"),
+        &[],
+        &[
+            "parse error on input 'tag'",
+            "at 6:3",
+            "the head of an instance declaration is `instance [context =>] Class type`",
+            "nothing but the keyword 'where' continues it",
+        ],
+    );
+    expect_compile_error(
+        "class Tag a\n  tag :: a -> String\n\nmain :: IO ()\nmain = putStrLn \"x\"\n",
+        &[],
+        &[
+            "parse error on input 'tag'",
+            "at 2:3",
+            "the head of a class declaration is `class [context =>] Name tyvar`",
+        ],
+    );
+    // Anything else after the head, on its line: GHC's parse error too.
+    expect_compile_error(
+        &format!("{class}instance Tag Bool =\n\nmain :: IO ()\nmain = putStrLn (tag True)\n"),
+        &[],
+        &["parse error on input '='", "at 5:19", "nothing but the keyword 'where' continues it"],
+    );
+    expect_compile_error(
+        "class Foo a b where\n  foo :: a -> b\n\nmain :: IO ()\nmain = putStrLn \"x\"\n",
+        &[],
+        &["parse error on input 'b'", "at 1:13"],
+    );
+}
+
+/// The explicit-brace body is the documented gap of every declaration
+/// block (HASKDIFF, "`do`/`where` have no explicit-brace layout"): GHC
+/// accepts `instance Tag Bool where {}`, mata-ll rejects both braced
+/// spellings at the brace, with the reason.
+#[test]
+fn braced_class_and_instance_bodies_fail_loudly() {
+    let class = "class Tag a where\n  tag :: a -> String\n  tag _ = \"default\"\n\n";
+    for body in ["{}", "{ tag _ = \"x\" }"] {
+        expect_compile_error(
+            &format!("{class}instance Tag Bool where {body}\n\nmain :: IO ()\nmain = putStrLn (tag True)\n"),
+            &[],
+            &["parse error on input '{'", "at 5:25", "by indentation only", "with or without `where`"],
+        );
+    }
+    expect_compile_error(
+        "class Tag a where { tag :: a -> String }\n\nmain :: IO ()\nmain = putStrLn \"x\"\n",
+        &[],
+        &["parse error on input '{'", "at 1:19", "by indentation only"],
+    );
+}
+
+/// An instance that leaves out a method without a default is one instance
+/// however its empty body is spelled: accepted (GHC warns), and a use of
+/// the method is the same error for `instance C T` and `instance C T
+/// where` (GHC: a runtime error, "No instance nor default method").
+#[test]
+fn missing_method_is_the_same_error_with_and_without_where() {
+    for head in ["instance Named Bool", "instance Named Bool where"] {
+        expect_compile_error(
+            &format!("class Named a where\n  name :: a -> String\n\n{head}\n\nmain :: IO ()\nmain = putStrLn (name True)\n"),
+            &[],
+            &[
+                "No instance for 'name' on type 'Bool'",
+                "there is an instance 'Named Bool', but it does not define 'name'",
+            ],
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F12n: a data declaration without constructors and the case without
+// alternatives. The accepting side is empty_data_types.mll /
+// empty_types_import.mll / case_braces_guards.mll.
+// ---------------------------------------------------------------------------
+
+/// An `=` commits to at least one constructor (GHC: parse error).
+#[test]
+fn data_declaration_with_equals_needs_a_constructor() {
+    expect_compile_error(
+        "data T =\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["parse error on input 'main'", "at 2:1", "type/constructor name expected"],
+    );
+    expect_compile_error(
+        "data T =\n  deriving Show\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Expected type/constructor name, found 'deriving'", "at 2:3"],
+    );
+}
+
+/// A case without alternatives covers its scrutinee exactly when the
+/// type has no constructor that can build a value of it. At every other
+/// type it is the compile error an incomplete match is in mata-ll (GHC:
+/// `-Wincomplete-patterns`, and "Non-exhaustive patterns in case" at run
+/// time), naming the type's constructors, or `_` for a type that is no
+/// data type.
+#[test]
+fn empty_case_on_an_inhabited_type_is_non_exhaustive() {
+    let tail = "\nmain :: IO ()\nmain = print 1\n";
+    let cases: &[(&str, &[&str])] = &[
+        ("f :: Maybe Int -> Int\nf m = case m of {}\n", &["case expression in 'f'", "missing patterns for Just _, Nothing"]),
+        ("f :: Maybe Int -> Int\nf m = case m of\n", &["case expression in 'f'", "missing patterns for Just _, Nothing"]),
+        ("data C = R | G Int | B\nf :: C -> Int\nf c = case c of {}\n", &["missing patterns for R, G _, B"]),
+        ("f :: Int -> Int\nf n = case n of {}\n", &["case expression in 'f'", "missing patterns for _"]),
+        ("f :: Bool -> Int\nf b = case b of {}\n", &["missing patterns for _"]),
+        ("f :: [Int] -> Int\nf xs = case xs of {}\n", &["missing patterns for _"]),
+        ("f :: (Int -> Int) -> Int\nf g = case g of {}\n", &["missing patterns for _"]),
+        // a type variable may be any type
+        ("f :: a -> Int\nf x = case x of {}\n", &["case expression in 'f'", "missing patterns for _"]),
+        // the scrutinee's type is fixed only after the case is read
+        ("f :: [Int] -> [Int]\nf xs = map (\\v -> case v of {}) xs\n", &["case expression in 'f'", "missing patterns for _"]),
+        ("f :: [Maybe Int] -> [Int]\nf xs = map (\\v -> case v of {}) xs\n", &["missing patterns for Just _, Nothing"]),
+        // a GADT index a constructor returns
+        ("data G a where\n  GB :: G Bool\n  GI :: G Int\nf :: G Bool -> Int\nf g = case g of {}\n", &["missing patterns for GB"]),
+        // emptiness is the type's own constructor set (HASKDIFF): GHC
+        // looks through a newtype and a strict field, mata-ll does not
+        ("data Void\nnewtype N = N Void\nf :: N -> Int\nf n = case n of {}\n", &["missing patterns for N _"]),
+        ("data Void\ndata S = S !Void\nf :: S -> Int\nf s = case s of {}\n", &["missing patterns for S _"]),
+    ];
+    for (decls, needles) in cases {
+        let mut all = vec!["Non-exhaustive patterns"];
+        all.extend_from_slice(needles);
+        expect_compile_error(&format!("{decls}{tail}"), &[], &all);
+    }
+}
+
+/// What a type without constructors derives: `Enum` and `Bounded` are
+/// GHC's rejections; `Generic`, `ToJSON` and `FromJSON` are mata-ll's
+/// (HASKDIFF, "Types without constructors") — a rejection with the
+/// reason, where `FromJSON` used to be a compiler panic.
+#[test]
+fn derives_a_type_without_constructors_cannot_have() {
+    let lib = Path::new("../lib");
+    let tail = "\nmain :: IO ()\nmain = print 1\n";
+    expect_compile_error(
+        &format!("data V deriving (Enum)\n{tail}"),
+        &[],
+        &["Cannot derive 'Enum' for 'V'", "an empty type has none to number"],
+    );
+    expect_compile_error(
+        &format!("data V deriving (Bounded)\n{tail}"),
+        &[],
+        &["Cannot derive 'Bounded' for 'V'"],
+    );
+    expect_compile_error(
+        &format!("import Data.Generics\ndata V deriving (Generic)\n{tail}"),
+        &[lib],
+        &["Cannot derive 'Generic' for 'V'", "a type with no constructors has no representation"],
+    );
+    for class in ["ToJSON", "FromJSON"] {
+        for decl in ["data V", "data V where\n "] {
+            expect_compile_error(
+                &format!("import JSON\n{decl} deriving ({class})\n{tail}"),
+                &[lib],
+                &[
+                    &format!("Cannot derive '{class}' for 'V'"),
+                    "a type with no constructors has no JSON form",
+                    &format!("Write the {class} instance by hand"),
+                ],
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F12o: `\` is a symbol character. The accepting side is
+// backslash_operators.mll / backslash_operators_import.mll.
+// ---------------------------------------------------------------------------
+
+/// A backslash glued to another symbol character is part of an operator
+/// name, in GHC as here: `\~`, `\!`, `\-`, `$\`, `>>=\` are operators, so
+/// the lambda that was meant is a parse error (GHC: "parse error on input
+/// '->'"). The note names the operator the run became.
+#[test]
+fn backslash_glued_to_a_symbol_is_an_operator_not_a_lambda() {
+    let cases: &[(&str, &str)] = &[
+        ("main = print ((\\~(a, b) -> a) (1, 2))", "'\\~' on this line is ONE operator"),
+        ("main = print ((\\!x -> x) 1)", "'\\!' on this line is ONE operator"),
+        ("main = print ((\\-1 -> 0) (-1))", "'\\-' on this line is ONE operator"),
+        ("main = print (id $\\x -> x + 1)", "'$\\' on this line is ONE operator"),
+        ("main = Just 1 >>=\\x -> print x", "'>>=\\' on this line is ONE operator"),
+        ("main = print (map (not .\\x -> x) [True])", "'.\\' on this line is ONE operator"),
+    ];
+    for (line, note) in cases {
+        expect_compile_error(
+            &format!("main :: IO ()\n{line}\n"),
+            &[],
+            &["Parse error", "at 2:", note, "separate its '\\' from the other symbol characters with a space"],
+        );
+    }
+}
+
+/// The lambda backslash is the symbol run that is exactly `\`: alone in
+/// operator position it is no operator (GHC: parse error); `\\` is an
+/// operator name like any other — unbound when nothing defines it, and a
+/// fixity declaration for it needs its definition (GHC-44432); and `--\`
+/// is an operator, not the start of a comment (Haskell 2010 §2.3).
+#[test]
+fn backslash_operator_names_obey_the_rules_of_every_operator() {
+    expect_compile_error(
+        "main :: IO ()\nmain = print (1 \\ 2)\n",
+        &[],
+        &["Parse error", "Expected ')', found '\\'", "at 2:17"],
+    );
+    expect_compile_error(
+        "infix 5 \\\\\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["The fixity declaration for '\\\\' has no accompanying definition", "at 1:9"],
+    );
+    expect_compile_error(
+        "main :: IO ()\nmain = print ([1, 2] \\\\ [1])\n",
+        &[],
+        &["Unbound variable: (\\\\)"],
+    );
+    expect_compile_error(
+        "main :: IO ()\nmain = print 1 --\\ x\n",
+        &[],
+        &["Unbound variable: (--\\)"],
+    );
+    // A qualified reserved backslash is not a qualified operator: `M.\x`
+    // is the constructor `M`, the operator `.\` and `x`.
+    expect_compile_error(
+        "main :: IO ()\nmain = print (Just.\\x -> x)\n",
+        &[],
+        &["Parse error", "'.\\' on this line is ONE operator"],
     );
 }

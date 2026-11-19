@@ -396,6 +396,30 @@ decided by that fixity.  A constructor operator is imported and exported
 with its type (\texttt{Expr(..)}, \texttt{Expr((:+:))}) and may be
 written qualified (\texttt{M.:+:}, \texttt{`M.Tag`}).
 
+A type may be declared without constructors.  It has no values; it
+serves as a phantom index, or as the type argument that makes a branch
+impossible:
+
+\begin{lstlisting}
+data Void
+
+data Open
+data Closed
+newtype Door s = Door Int
+
+open :: Door Closed -> Door Open
+open (Door n) = Door (n + 1)
+
+fromRight :: Either Void a -> a
+fromRight (Right a) = a
+fromRight (Left v)  = case v of {}
+\end{lstlisting}
+
+\texttt{case v of \{\}} is the case without alternatives (see
+\emph{Case Expressions}).  Such a type derives \texttt{Show},
+\texttt{Eq}, \texttt{Ord} and \texttt{Functor} as in GHC, and is
+exported and imported like any other type.
+
 \subsection{Records}
 
 Named fields with accessor functions:
@@ -545,7 +569,13 @@ addPair = \(a, b) c -> a + b + c
 \end{lstlisting}
 
 A parameter takes every pattern a function equation takes, as-patterns
-(\texttt{xs@(x:\_)}), lazy patterns and bang patterns included.
+(\texttt{xs@(x:\_)}), lazy patterns and bang patterns included.  The
+backslash is a symbol character, so a lambda whose first pattern begins
+with a symbol takes a space: \texttt{\textbackslash\ \textasciitilde(a,
+b) -> a}, \texttt{\textbackslash\ !x -> x}, and \texttt{f \$
+\textbackslash x -> x} rather than \texttt{f \$\textbackslash x -> x}
+(GHC reads \texttt{\textbackslash\textasciitilde} and
+\texttt{\$\textbackslash} as operators too).
 
 \subsection{Operators}
 
@@ -563,6 +593,22 @@ result = 10 `div` 3
 double = (* 2)
 inc    = (+ 1)
 halve  = (`div` 2)
+\end{lstlisting}
+
+An operator name is a run of the symbol characters
+\texttt{!\#\$\%\&*+./<=>?@\textbackslash\textasciicircum|-\textasciitilde:}
+that does not begin with \texttt{@}.  The backslash is one of them, so
+\texttt{\textbackslash\textbackslash}, \texttt{/\textbackslash} and
+\texttt{\textbackslash/} are ordinary operators:
+
+\begin{lstlisting}
+infix 5 \\
+
+(\\) :: [Int] -> [Int] -> [Int]
+xs \\ ys = filter (\x -> not (elem x ys)) xs
+
+(/\) :: Bool -> Bool -> Bool
+a /\ b = a && b
 \end{lstlisting}
 
 \subsubsection{Operator Precedence}
@@ -790,6 +836,32 @@ eval e = case e of
           | otherwise -> -(eval n)
 \end{lstlisting}
 
+\subsection{Braces, and the Case without Alternatives}
+
+The alternatives may be written on one line, in braces and separated by
+semicolons, with guards as usual:
+
+\begin{lstlisting}
+sign :: Int -> Int
+sign n = case n of { 0 -> 0; m | m < 0 -> -1 | otherwise -> 1 }
+\end{lstlisting}
+
+A case may have no alternatives at all: \texttt{case v of \{\}}.  It
+evaluates \texttt{v} and has any result type, and it compiles exactly
+when the type of \texttt{v} has no constructors --- it is how a value of
+such a type is eliminated:
+
+\begin{lstlisting}
+data Void
+
+absurd :: Void -> a
+absurd v = case v of {}
+\end{lstlisting}
+
+At a type that has values, a case without alternatives is a
+non-exhaustive match and a compile-time error, like every other
+incomplete match (GHC warns and fails at run time).
+
 %======================================================================
 \section{Typeclasses}
 
@@ -798,6 +870,17 @@ eval e = case e of
 \begin{lstlisting}
 class Printable a where
     display :: a -> String
+\end{lstlisting}
+
+A method may have a default, and a class may have no methods at all ---
+then it needs no \texttt{where}:
+
+\begin{lstlisting}
+class Tagged a where
+    tag :: a -> String
+    tag _ = "untagged"
+
+class Marked a
 \end{lstlisting}
 
 \subsection{Instances}
@@ -809,6 +892,16 @@ instance Printable Int where
 instance Printable Bool where
     display True  = "yes"
     display False = "no"
+\end{lstlisting}
+
+An instance that defines no method --- every method is the class's
+default, or the class has none --- is the head alone; \texttt{where}
+with nothing under it means the same:
+
+\begin{lstlisting}
+instance Tagged Bool
+instance Marked Int
+instance Marked Bool where
 \end{lstlisting}
 
 \subsection{Superclass Constraints}
@@ -2208,7 +2301,8 @@ compile time, which places requirements on the type:
         MATA-LL does not derive constrained codecs, so derive for
         concrete types and wrap each instantiation you need in its own
         data type.)
-  \item No GADT or existential constructors.
+  \item No GADT or existential constructors, and at least one
+        constructor (a type without constructors has no JSON form).
   \item Every field must be \texttt{Int}, \texttt{Number},
         \texttt{String}, \texttt{Bool}, \texttt{Json} (kept verbatim),
         a list or \texttt{Maybe} of a supported type, or a type that

@@ -356,6 +356,7 @@ fn operator_word(c: char) -> Option<&'static str> {
         ':' => "colon",
         '%' => "pct",
         '#' => "hash",
+        '\\' => "bslash",
         _ => return None,
     })
 }
@@ -416,7 +417,7 @@ fn is_operator_name(lua_name: &str) -> bool {
         let Some(body) = rest.strip_prefix('_') else { return false };
         let Some(end) = body.find('_') else { return false };
         let word = &body[..end];
-        let known = "<>+-*/!?|&=^~@$.:%#".chars().any(|c| operator_word(c) == Some(word));
+        let known = "<>+-*/!?|&=^~@$.:%#\\".chars().any(|c| operator_word(c) == Some(word));
         if !known {
             return false;
         }
@@ -701,6 +702,7 @@ mod tests {
             "x", "A", "1", "_", "'", "_prime", "prime", "usr", "_usr", "local",
             "end", "not", "select", "show", "Int", "lt", "dot", "u2e", ".", "-",
             "<", ":", "+", "\u{b7}", "\u{e9}", " ", "map", "try", "e",
+            "\\", "/", "bslash",
         ];
         let mut names: Vec<String> = vec![String::new()];
         let mut level: Vec<String> = vec![String::new()];
@@ -824,6 +826,8 @@ mod tests {
             ("__local_error", "__local_error"), ("__dict1_Show", "__dict1_Show"),
             ("end", "end_"), ("end_", "end__"), ("function", "function_"),
             ("<+>", "_usr_lt__plus__gt_"), ("==", "_usr_eq__eq_"), (">>=", "_usr_gt__gt__eq_"),
+            ("\\\\", "_usr_bslash__bslash_"), ("/\\", "_usr_slash__bslash_"),
+            ("\\/", "_usr_bslash__slash_"), ("<\\>", "_usr_lt__bslash__gt_"),
             ("Just", "Just"), ("map", "map"), ("not", "not_"), ("foldl'", "foldl_prime"),
             ("bsLength", "__mll_bs[1]"), ("newIORef", "__mll_ref_new"),
             ("show_Int", "show_Int"), ("main", "main"),

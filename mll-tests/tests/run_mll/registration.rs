@@ -604,6 +604,19 @@ mll_test!(record_patterns_qualified, "record_patterns_qualified.mll");
 mll_test!(record_field_positions, "record_field_positions.mll");
 mll_test!(record_shared_field_types, "record_shared_field_types.mll");
 mll_lib_test!(record_shared_fields_derives, "record_shared_fields_derives.mll");
+
+// Three productions the grammar makes optional: a class or instance
+// declaration without a body (F12m), a data declaration without
+// constructors and the case without alternatives that eliminates it, with
+// the alternatives of a braced case read like a layout block's (F12n), and
+// operator names containing the symbol character `\` (F12o) — each also
+// across modules.
+mll_test!(class_instance_no_body, "class_instance_no_body.mll");
+mll_test!(empty_data_types, "empty_data_types.mll");
+mll_test!(empty_types_import, "empty_types_import.mll");
+mll_test!(case_braces_guards, "case_braces_guards.mll");
+mll_test!(backslash_operators, "backslash_operators.mll");
+mll_test!(backslash_operators_import, "backslash_operators_import.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");
@@ -1213,6 +1226,8 @@ fn mll_case_registry_is_complete() {
         "FixityTypeOps.mll",
         "ConOpDefs.mll",
         "RecDefs.mll",
+        "EmptyDefs.mll",
+        "SlashOps.mll",
     ];
 
     let source = std::fs::read_to_string("tests/run_mll/registration.rs")

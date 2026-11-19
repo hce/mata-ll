@@ -754,6 +754,12 @@ pub struct Checker {
     /// attributed to. None outside any statement (a clause head's bare
     /// body, a signature's constraint).
     stmt_span: Option<Span>,
+    /// The scrutinee types of the alternative-less cases (`case v of {}`)
+    /// read so far in the current top-level binding whose type inference
+    /// had not fixed where the case stood, with the statement each arose
+    /// in. `check_function` judges them once the binding is solved, like
+    /// the `wanted` constraints.
+    empty_cases: Vec<(Ty, Option<Span>)>,
     /// The types integer literal patterns were checked at while checking
     /// the current function — the `Eq` wanteds those patterns pushed, so a
     /// missing `Eq` in the signature's context can say it is the pattern's
@@ -884,6 +890,7 @@ impl Checker {
             wanted: Vec::new(),
             stmt_span: None,
             lit_pat_eq_wanted: Vec::new(),
+            empty_cases: Vec::new(),
             binder_types: Vec::new(),
             fromjson_types: HashSet::new(),
             functor_fmap_futures: HashMap::new(),

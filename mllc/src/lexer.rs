@@ -665,10 +665,6 @@ pub fn lex_with_pragmas(
                 tokens.push(Located { token: Token::Backtick, line: tok_line, col: tok_col, end_col: tok_col + 1 });
                 pos += 1; col += 1;
             }
-            '\\' => {
-                tokens.push(Located { token: Token::Backslash, line: tok_line, col: tok_col, end_col: tok_col + 1 });
-                pos += 1; col += 1;
-            }
             '@' => {
                 tokens.push(Located { token: Token::At, line: tok_line, col: tok_col, end_col: tok_col + 1 });
                 pos += 1; col += 1;
@@ -678,6 +674,16 @@ pub fn lex_with_pragmas(
                 tokens.push(Located { token: Token::Tick, line: tok_line, col: tok_col, end_col: tok_col + 1 });
                 pos += 1; col += 1;
             }
+            // Haskell 2010 §2.4: an operator lexeme is the MAXIMAL run of
+            // symbol characters, and a reserved operator is such a run that
+            // is spelled exactly like one. So the lambda backslash is not a
+            // character the lexer may cut out of a run: `\\`, `/\` and
+            // `<\>` are operator names, `\x`, `\(` and `\_` hold the
+            // reserved lexeme because the next character is no symbol, and
+            // `\~p`, `\!x`, `\-1` are each ONE operator (`\~`, `\!`, `\-`)
+            // exactly as in GHC, which rejects those spellings and wants
+            // the space. (A leading `@` is still cut out above — HASKDIFF,
+            // "Operators cannot begin with `@`".)
             _ if is_operator_char(ch) => {
                 let start = pos;
                 while pos < chars.len() && is_operator_char(chars[pos]) {
@@ -686,6 +692,7 @@ pub fn lex_with_pragmas(
                 }
                 let op: String = chars[start..pos].iter().collect();
                 let token = match op.as_str() {
+                    "\\" => Token::Backslash,
                     "->" => Token::Arrow,
                     "=>" => Token::FatArrow,
                     "::" => Token::DblColon,
@@ -823,11 +830,12 @@ fn prefix_occurrence(chars: &[char], start: usize, end: usize) -> bool {
     !preceded_by_closing && followed_by_opening
 }
 
+/// Haskell 2010 §2.2 `symbol`: `! # $ % & * + . / < = > ? @ \ ^ | - ~ :`.
 /// ASCII only. Generated names rely on it: `ast::MINT` (`·`) must be a
 /// character no identifier and no operator can contain.
 fn is_operator_char(c: char) -> bool {
     matches!(c, '!' | '#' | '$' | '%' | '&' | '*' | '+' | '.' | '/' |
-                '<' | '=' | '>' | '?' | '@' | '^' | '|' | '-' | '~' | ':')
+                '<' | '=' | '>' | '?' | '@' | '\\' | '^' | '|' | '-' | '~' | ':')
 }
 
 /// A character that continues an identifier (Haskell 2010 §2.4: letters,
@@ -1264,6 +1272,31 @@ mod tests {
     fn op(s: &str) -> Token { Token::Operator(s.to_string()) }
     fn up(s: &str) -> Token { Token::UpperIdent(s.to_string()) }
     fn id(s: &str) -> Token { Token::Ident(s.to_string()) }
+
+    /// `\` is a symbol character (Haskell 2010 §2.2): an operator is the
+    /// maximal run of symbol characters, and the lambda backslash is the
+    /// run that is exactly `\`.
+    #[test]
+    fn backslash_is_a_symbol_character() {
+        assert_eq!(tokens_of("a \\\\ b"), vec![id("a"), op("\\\\"), id("b")]);
+        assert_eq!(tokens_of("a /\\ b \\/ c"), vec![id("a"), op("/\\"), id("b"), op("\\/"), id("c")]);
+        assert_eq!(tokens_of("(<\\>)"), vec![Token::LeftParen, op("<\\>"), Token::RightParen]);
+        // The next character is no symbol: the run is the reserved `\`.
+        assert_eq!(tokens_of("\\x"), vec![Token::Backslash, id("x")]);
+        assert_eq!(tokens_of("(\\_"), vec![Token::LeftParen, Token::Backslash, Token::Underscore]);
+        assert_eq!(tokens_of("\\(a"), vec![Token::Backslash, Token::LeftParen, id("a")]);
+        assert_eq!(tokens_of("\\ ~x"), vec![Token::Backslash, Token::Tilde, id("x")]);
+        // Glued to a symbol it is part of an operator, as in GHC.
+        assert_eq!(tokens_of("\\~x"), vec![op("\\~"), id("x")]);
+        assert_eq!(tokens_of("f $\\x"), vec![id("f"), op("$\\"), id("x")]);
+        // Qualified: `M.\\\\` is one lexeme, `M.\\` is not (`\` is reserved).
+        assert_eq!(tokens_of("M.\\\\"), vec![Token::QualOperator("M.\\\\".to_string())]);
+        assert_eq!(tokens_of("M.\\x"), vec![up("M"), op(".\\"), id("x")]);
+        // A string's escapes are another production.
+        assert_eq!(tokens_of("\"\\\\\""), vec![Token::StrLit(b"\\".to_vec())]);
+        // `--` followed by a symbol character is an operator, not a comment.
+        assert_eq!(tokens_of("a --\\ b"), vec![id("a"), op("--\\"), id("b")]);
+    }
     fn qid(s: &str) -> Token { Token::QualIdent(s.to_string()) }
     fn qup(s: &str) -> Token { Token::QualUpperIdent(s.to_string()) }
     fn qop(s: &str) -> Token { Token::QualOperator(s.to_string()) }

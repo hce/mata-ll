@@ -1472,3 +1472,29 @@ fn record_patterns_evaluate_like_their_positional_patterns() {
     let cases: Vec<(&str, &str)> = cases.iter().map(|(s, m)| (s.as_str(), *m)).collect();
     expect_raise_after_before(&cases);
 }
+
+// A case without alternatives evaluates its scrutinee (GHC's EmptyCase is
+// strict: `case undefined :: Void of {}` raises the scrutinee's error, not
+// a match failure), wherever it stands, and so do the derived methods that
+// consume a value of a type without constructors (`showsPrec _ z = case z
+// of {}`, `fmap _ z = case z of {}`). The accepting side — and the derived
+// `==`/`compare`, which evaluate nothing — is empty_data_types.mll. (F12n)
+#[test]
+fn empty_case_evaluates_its_scrutinee() {
+    let decl = "data Void\ndata V deriving (Show, Eq, Ord)\ndata P a deriving (Show, Functor)\n\nabsurd :: Void -> a\nabsurd v = case v of {}\n\nlayout :: Void -> Int\nlayout v = case v of\n\n";
+    let main = "main :: IO ()\nmain = do\n  putStrLn \"before\"\n";
+    let cases: Vec<String> = vec![
+        format!("{decl}{main}  print (absurd (error \"was evaluated\") :: Int)\n"),
+        format!("{decl}{main}  print (layout (error \"was evaluated\"))\n"),
+        format!("{decl}{main}  print (case (error \"was evaluated\" :: Void) of {{}} :: Int)\n"),
+        format!("{decl}{main}  print (sum (map (\\v -> case v of {{}}) [error \"was evaluated\" :: Void]) :: Int)\n"),
+        format!("{decl}pick :: Either Void Int -> Int\npick e = case e of {{ Right n -> n; Left v -> case v of {{}} }}\n\n{main}  print (pick (Left (error \"was evaluated\")))\n"),
+        format!("{decl}{main}  let n = case (error \"was evaluated\" :: Void) of {{}} :: Int\n  print (n + 1)\n"),
+        format!("{decl}{main}  putStrLn (show (error \"was evaluated\" :: V))\n"),
+        format!("{decl}{main}  putStrLn (show [Just (error \"was evaluated\" :: V)])\n"),
+        format!("{decl}{main}  putStrLn (show (fmap (+ 1) (error \"was evaluated\" :: P Int)))\n"),
+        format!("{decl}n :: P Int -> Int\nn p = case fmap (+ 1) p of {{}}\n\n{main}  print (n (error \"was evaluated\"))\n"),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|c| (c.as_str(), "was evaluated")).collect();
+    expect_raise_after_before(&cases);
+}

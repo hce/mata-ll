@@ -1069,3 +1069,35 @@ fn linear_rejects_record_update_over_a_linear_record() {
         assert!(msg.contains("discards"), "{}", msg);
     }
 }
+
+/// A case without alternatives consumes its `%1` scrutinee (GHC accepts
+/// `absurd :: Void %1 -> a; absurd v = case v of {}`): the alternative the
+/// checker lowers it to is written after the usage check, so its `_` is not
+/// read as discarding the value. Another `%1` variable in scope is still
+/// owed on that path — GHC's rule is vacuous there, the checker's count is
+/// not (HASKDIFF, "Types without constructors"). (F12n)
+#[test]
+fn linear_empty_case_consumes_its_scrutinee() {
+    let source = "data Void\n\
+                  absurdL :: Void %1 -> Int\n\
+                  absurdL v = case v of {}\n\
+                  both :: Either Void Int %1 -> Int\n\
+                  both e = case e of { Left v -> case v of {}; Right n -> n }\n\
+                  main :: IO ()\n\
+                  main = print (both (Right 3), length [absurdL])\n";
+    let lua_code = compile(source, Path::new("."), &[])
+        .unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"))
+        .lua_code;
+    let lua = mlua::Lua::new();
+    lua.load(&lua_code).set_name("linear_empty_case").exec().expect("runs");
+
+    let msg = expect_linear_reject(
+        "data Void\n\
+         dropL :: Int %1 -> Void -> Int\n\
+         dropL n v = case v of {}\n\
+         main :: IO ()\n\
+         main = print (length [dropL])\n",
+    );
+    assert!(msg.contains("'n' must be consumed exactly once"), "{}", msg);
+    assert!(msg.contains("consumed zero times"), "{}", msg);
+}

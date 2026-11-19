@@ -853,6 +853,52 @@ selectors when each iteration passes the lazily matched parts on (`go
 stack sooner than GHC's growable one ("Deep thunk chains crash sooner",
 above).
 
+## Types without constructors and the empty case: as in GHC, with four gaps
+
+`data Void`, `data Proxy a` and phantom indices (`data Open; data
+Closed; newtype Door s = Door Int`) are declared, exported, used as
+type arguments and given instances as in GHC, and `case v of {}`
+(GHC's EmptyCase, in its default language; with layout, a `case v of`
+whose next line is not indented past the enclosing block) eliminates a
+value of such a type at any result type, evaluating it. The derived
+`Show`, `Eq`, `Ord` and `Functor` of such a type are GHC's
+(EmptyDataDeriving): `show` and `fmap` evaluate the value, `==` is
+`True` and `compare` is `EQ` without looking at either operand, and
+`Enum`/`Bounded` are rejected. Four things differ:
+
+- A case without alternatives on a type that HAS values is a compile
+  error ("Non-exhaustive patterns in case expression … missing patterns
+  for Just _, Nothing"), where GHC warns (`-Wincomplete-patterns`) and
+  the program fails at run time. This is the posture of every
+  incomplete match here (CAVEATS.md, "Non-exhaustive patterns are
+  rejected at compile time").
+- Whether the empty alternative list covers a type is decided by the
+  type's OWN constructors: a type declared without any, or a GADT index
+  no constructor returns (`case (g :: G Int) of {}` when `G`'s only
+  constructor is `GB :: G Bool`). GHC's checker also looks through
+  strictness — `newtype N = N Void` and `data S = S !Void` have no
+  defined value either, and GHC accepts `case n of {}` at them silently;
+  mata-ll reports the constructor as missing ("missing patterns for N
+  _"). Match the constructor and eliminate its field: `case n of N v ->
+  case v of {}`.
+- `deriving (Generic)` is rejected for a type without constructors (the
+  representation has no `V1`; "Generics", below), and so are `deriving
+  (ToJSON)` and `deriving (FromJSON)` ("a type with no constructors has
+  no JSON form"): a derived codec maps each constructor to a JSON value.
+  Write the instance by hand where such a type must be a field of a
+  derived codec.
+- Under linear arrows the empty case consumes its scrutinee, as in GHC
+  (`absurd :: Void %1 -> a`), but every OTHER `%1` variable in scope
+  must still be consumed on that path: `drop :: Int %1 -> Void -> Int;
+  drop n v = case v of {}` is rejected ("'n' … is consumed zero times").
+  GHC accepts it — a case with no alternative has no branch that could
+  fail to consume `n`. The usage checker counts consumptions per path
+  and has no notion of a path that cannot be taken (CAVEATS.md, "Linear
+  (`%1`) checking rejects conservatively").
+
+`\case` (GHC's LambdaCase, not in its default language) is not part of
+the language, so there is no `\case {}`.
+
 ## Operators cannot begin with `@`; `do`/`where` have no explicit-brace layout
 
 Two small syntactic gaps against Haskell 2010's grammar:
@@ -867,12 +913,24 @@ Two small syntactic gaps against Haskell 2010's grammar:
   in GHC code.
 
 - Explicit brace-and-semicolon layout is supported for `case … of
-  { p1 -> e1; p2 -> e2 }` but not for `do { a; b }` or `where { … }`;
-  those use the indentation rule only. A `;` separates the bindings of
-  a `let` or `where` group written on one line (`let a = 1; b = 2 in
-  …`); elsewhere outside a braced case it is not consumed.
+  { p1 -> e1; p2 | g -> e2 }` (guards, empty alternatives and the
+  alternative-less `{}` included) but not for `do { a; b }` or `where
+  { … }` — the `where` of a function, and the body of a class or
+  instance (`instance C T where {}` is `instance C T`); those use the
+  indentation rule only. A `;` separates the bindings of a `let` or
+  `where` group written on one line (`let a = 1; b = 2 in …`);
+  elsewhere outside a braced case it is not consumed.
 
 Both are loud (a parse error at the exact token), not silent deviations.
+
+Every other symbol character heads an operator as in GHC, the
+backslash included: `\\`, `/\`, `\/` are operator names, and a lambda's
+backslash is the symbol run that is exactly `\` — so `\~(a, b) -> a`,
+`\!x -> x`, `\-1 -> 0` and `f $\x -> x` are parse errors here as in
+GHC (`\~`, `\!`, `\-`, `$\` are operators); write the space. The one
+spelling this leaves different is the tight as-pattern over a lazy or
+bang pattern, `xs@~(a, b)` / `xs@!p`: GHC reads the operators `@~` /
+`@!` and rejects it, mata-ll cuts the `@` out and accepts it.
 
 ## Kinds are inferred; there are no kind annotations
 

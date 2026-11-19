@@ -1,0 +1,11 @@
+(0,3,0,Door 2,4)
+(Tagged 1,True,[None,Some 5])
+(0,True,"[]",Left 3,EQ)
+(True,False,EQ)
+(False,True,False,True)
+(0,"phantom",[],[],"[]")
+([],2,1,1)
+(1,1,2)
+(0,1)
+nothing
+done

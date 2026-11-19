@@ -123,6 +123,42 @@ impl Checker {
         );
     }
 
+    /// What a case WITHOUT alternatives (`case v of {}`, GHC's EmptyCase)
+    /// fails to match at scrutinee type `ty`: nothing exactly when `ty` is
+    /// a data type none of whose constructors can build a value of it — a
+    /// type declared without constructors (`data Void`), or a GADT index
+    /// no constructor returns. Otherwise one witness per constructor, or
+    /// `_` for a type that is not a data type (a number, a function, a
+    /// type variable: any value at all). The scrutinee is evaluated before
+    /// anything is matched, so the question is only about the type's OWN
+    /// constructor set: a type whose constructors exist but can never be
+    /// applied to defined arguments (a strict field or a newtype over an
+    /// empty type) counts as inhabited here, where GHC's checker looks
+    /// through the strictness (HASKDIFF, "Types without constructors").
+    pub(super) fn empty_case_witnesses(&self, ty: &Ty) -> Vec<String> {
+        let Ty::Con(type_name) = type_head(ty) else {
+            return vec!["_".to_string()];
+        };
+        // The constructors of the type, in declaration order. A built-in
+        // data type (`Maybe`, `Ordering`) is in the constructor table
+        // only; a declared one is in `type_cons` even when it has none.
+        let mut cons: Vec<(&String, &ConInfo)> = self.constructors.iter()
+            .filter(|(_, info)| info.type_name == *type_name)
+            .collect();
+        if cons.is_empty() && !self.type_cons.contains_key(type_name) {
+            return vec!["_".to_string()];
+        }
+        cons.sort_by_key(|(key, info)| (info.variant_index, key.as_str()));
+        cons.into_iter()
+            .filter(|(_, info)| self.gadt_reachable(&info.result_type, ty))
+            .take(WITNESS_CAP)
+            .map(|(key, info)| {
+                let args = vec![Witness::atomic("_"); info.field_types.len()];
+                Witness::of_con(key, &args).text
+            })
+            .collect()
+    }
+
     /// Maranget-style usefulness of the all-wildcard row against `rows`:
     /// the returned witnesses (capped at `cap`) are value shapes no row
     /// matches — i.e. the match is NOT exhaustive. An empty result means
@@ -651,6 +687,54 @@ fn has_open_literal(p: &Pattern) -> bool {
     }
 }
 
+/// Give every case without alternatives in `e` the one alternative `!_ ->
+/// error "…"`. A `case v of {}` (GHC's EmptyCase) evaluates its scrutinee
+/// and has nothing to continue with: GHC compiles it to a case that forces
+/// the scrutinee and then fails, so `case undefined :: Void of {}` raises
+/// the scrutinee's error, not a match failure. That is this alternative,
+/// which every later stage already knows how to analyse and emit — the
+/// tree that leaves the checker holds no case without a branch, and demand
+/// analysis, the WHNF mirrors and the match compiler have no new shape to
+/// agree on. It is written only after the usage check has run: a `%1`
+/// scrutinee is consumed by the case, and the `_` of this alternative
+/// would read as discarding it.
+fn lower_empty_cases(e: &mut TExpr) {
+    e.visit_children_mut(&mut lower_empty_cases);
+    let ty = e.ty.clone();
+    if let TExprKind::Case { branches, .. } = &mut e.kind
+        && branches.is_empty()
+    {
+        let string = Ty::Con("String".into());
+        branches.push(TCaseBranch {
+            pattern: TPattern::Bang(Box::new(TPattern::Wildcard)),
+            guards: Vec::new(),
+            body: Some(TExpr::new(
+                TExprKind::App(
+                    Box::new(TExpr::new(
+                        TExprKind::Var(crate::ast::WiredIn::Error.name().to_string()),
+                        Ty::arrow(string.clone(), ty.clone()),
+                    )),
+                    Box::new(TExpr::new(
+                        TExprKind::Lit(TLiteral::Str(b"Non-exhaustive patterns in case".to_vec())),
+                        string,
+                    )),
+                ),
+                ty,
+            )),
+        });
+    }
+}
+
+/// The head of a type application: `T` of `T a b`, the type itself when it
+/// is no application.
+fn type_head(ty: &Ty) -> &Ty {
+    let mut head = ty;
+    while let Ty::App(f, _) = head {
+        head = f.as_ref();
+    }
+    head
+}
+
 impl Checker {
 
     // --- Function checking ---
@@ -658,6 +742,7 @@ impl Checker {
     pub(super) fn check_function(&mut self, name: &str, clauses: &[Clause], declared_ty: &Ty) -> Option<TFunction> {
         self.current_fn = Some(name.to_string());
         self.wanted.clear();
+        self.empty_cases.clear();
         self.lit_pat_eq_wanted.clear();
         self.binder_types.clear();
         self.pattern_skolems.clear();
@@ -828,6 +913,7 @@ impl Checker {
             // and once it is fixed the constraints are checked for real.
             let wanted_before = self.wanted.len();
             let lit_pat_before = self.lit_pat_eq_wanted.len();
+            let empty_cases_before = self.empty_cases.len();
             match self.check_clause(clause, &fresh_ty, &sig_skolems, &clause_ctx) {
                 Ok((tc, clause_subst)) => {
                     tclauses.push(tc);
@@ -849,6 +935,7 @@ impl Checker {
                 Err(e) => {
                     self.wanted.truncate(wanted_before);
                     self.lit_pat_eq_wanted.truncate(lit_pat_before);
+                    self.empty_cases.truncate(empty_cases_before);
                     // Locate the error at the offending statement captured while
                     // checking the body, falling back to the clause head for a
                     // shape error that crossed no statement marker (e.g. an
@@ -1008,6 +1095,16 @@ impl Checker {
         // no-op walk for ordinary code.
         self.check_function_usage(&tfun);
 
+        // The usage check is the last reader of the cases as written; every
+        // later stage gets an alternative to evaluate.
+        let mut tfun = tfun;
+        for clause in &mut tfun.clauses {
+            clause.map_exprs(&mut |mut e| {
+                lower_empty_cases(&mut e);
+                e
+            });
+        }
+
         Some(tfun)
     }
 
@@ -1067,6 +1164,24 @@ impl Checker {
         // reached the type-erased runtime show, printing `()`.) A variable
         // a use DOES fix has been substituted away and is not free here.
         let determined: HashSet<TyVar> = type_vars.iter().cloned().collect();
+        // The empty cases whose scrutinee type was still open where they
+        // stood (`check_case`): the binding is solved now, so the type is
+        // either known or one nothing will ever fix — and a value of an
+        // unknown type may be any value.
+        for (sty, use_span) in std::mem::take(&mut self.empty_cases) {
+            let rty = sty.apply_subst(&overall_subst).demote_skolems(&demote);
+            let missing = self.empty_case_witnesses(&rty);
+            if !missing.is_empty() {
+                self.push_error_span(
+                    DiagnosticKind::NonExhaustive(format!(
+                        "case expression in '{}': missing patterns for {}",
+                        name, missing.join(", ")
+                    )),
+                    format!("definition of '{}'", name),
+                    use_span.unwrap_or(span),
+                );
+            }
+        }
         for (class, cty, use_span) in std::mem::take(&mut self.wanted) {
             let rty = cty.apply_subst(&overall_subst).demote_skolems(&demote);
             // The statement the constraint arose in, when one is known; the
@@ -1601,9 +1716,11 @@ impl Checker {
         let mut binding_errored = false;
         let wanted_before = self.wanted.len();
         let lit_pat_before = self.lit_pat_eq_wanted.len();
+        let empty_cases_before = self.empty_cases.len();
         let (texpr, body_ty, bs) = self.infer_expr(&ld.body, &env).unwrap_or_else(|e| {
             self.wanted.truncate(wanted_before);
             self.lit_pat_eq_wanted.truncate(lit_pat_before);
+            self.empty_cases.truncate(empty_cases_before);
             self.push_error_span(
                 e,
                 where_binding_context(&ld.name, ctx),
@@ -2992,6 +3109,13 @@ impl Checker {
         expected: Option<&Ty>,
         env: &TypeEnv,
     ) -> Result<(TExpr, Ty, Subst), DiagnosticKind> {
+        // A case without alternatives (`case v of {}`, GHC's EmptyCase) is
+        // checked as written — a scrutinee, no branch, any result type —
+        // and whether the EMPTY alternative list covers the scrutinee's
+        // type is judged below. The typed tree keeps it that way only
+        // until the binding's usage check has read it
+        // (`lower_empty_cases`).
+        let written_empty = branches.is_empty();
         let (ts, scrut_ty, s1) = self.infer_expr(scrutinee, env)?;
         let checking = expected.is_some();
         let result_ty = match expected {
@@ -3072,7 +3196,18 @@ impl Checker {
             .map(|b| &b.pattern)
             .collect();
         let resolved_scrut_ty = scrut_ty.apply_subst(&subst);
-        let missing = self.check_exhaustiveness(&case_patterns, Some(&resolved_scrut_ty));
+        // A case without alternatives has no pattern to read a constructor
+        // set from: its coverage is a property of the scrutinee's TYPE
+        // alone (`empty_case_witnesses`). A type inference has not fixed
+        // yet is judged once the enclosing binding is solved.
+        let missing = if !written_empty {
+            self.check_exhaustiveness(&case_patterns, Some(&resolved_scrut_ty))
+        } else if matches!(type_head(&resolved_scrut_ty), Ty::Var(_)) {
+            self.empty_cases.push((resolved_scrut_ty.clone(), self.stmt_span));
+            Vec::new()
+        } else {
+            self.empty_case_witnesses(&resolved_scrut_ty)
+        };
         if !missing.is_empty() {
             let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
             self.push_error_ctx(

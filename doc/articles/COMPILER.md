@@ -102,6 +102,41 @@ Two ordering facts that are easy to get wrong and matter:
   one operator), which cost `O.<+>`, `` `O.plus` `` and the alias that
   shares a constructor's name.
 
+- **A block may be empty, and a body may be absent.** `open_block`
+  returns no column when the token after a layout keyword is not
+  indented past the enclosing block — §10.3's `{}` — and every block
+  construct takes that as "no items". Three productions rest on it
+  (2026-11): the body of a class or instance is the block after `where`
+  *if there is one* (`Parser::open_body_block`; `instance C T`,
+  `instance C T where` and `where` on its own line are one declaration,
+  and a token that continues a `where`-less head is reported there with
+  the reason); a data declaration reads constructors only after an `=`
+  (`data Void` has an empty `constructors` list, which `data V where`
+  already produced); and a `case` keeps whatever alternatives its block
+  holds, none included. The alternatives of a layout block and of an
+  explicit `{ … }` are read by one function (`parse_case_alt`) — they
+  were two loops, and the braced one knew no guards. A syntax error on a
+  line that follows a line-ending `case … of` gets a note saying that
+  the case is empty and why (`empty_case_note`), since the token GHC and
+  mata-ll both stop at (`->`) says nothing about indentation.
+
+- **`\` is a symbol character.** An operator lexeme is the maximal run
+  of `is_operator_char` (Haskell 2010 §2.2's `symbol`, backslash
+  included), and a reserved operator is a run spelled exactly like it:
+  the one operator arm of `lexer::lex_with_pragmas` maps the run `\` to
+  `Token::Backslash` the way it maps `->` to `Token::Arrow`. So `\\`,
+  `/\`, `$\` are `Token::Operator`, `M.\\` is a `QualOperator`
+  (`lex_qualifier_tail` shares the predicate; `\` alone is in
+  `is_reserved_op`), `--\` is no comment (`is_line_comment_start`), and
+  `\x`, `\(`, `\_` start lambdas only because their next character is no
+  symbol. A lambda backslash glued to a symbol (`\~p`, `$\x`) is GHC's
+  parse error too; `glued_backslash_note` names the operator the run
+  became. A leading `@` is still cut out of a run before the operator
+  arm (HASKDIFF). The emitter needs nothing: `names::operator_word` has
+  a word for the character (`bslash`), so `\\` is
+  `_usr_bslash__bslash_` under the same injective scheme as every
+  operator.
+
 - **A declaration has one grammar, wherever it stands.** Haskell 2010
   §4.4.3 gives every declaration group the same `decl → gendecl |
   (funlhs | pat) rhs`, and `parser.rs` has one reader for its head,
@@ -433,6 +468,32 @@ Order matters because later passes depend on earlier registrations:
 - **Exhaustiveness checking** (`check_exhaustiveness`, `typechecker/infer.rs`)
   — warns/errors on non-exhaustive pattern matches (see §6 for the algorithm
   family).
+- **The case without alternatives** (`case v of {}`) is checked as
+  written (`check_case`: a scrutinee, no branch, any result type) and
+  lowered before it leaves the checker: at the end of `check_function`,
+  `lower_empty_cases` gives it the single alternative `!_ -> error
+  "Non-exhaustive patterns in case"` — evaluate the scrutinee, then fail,
+  which is the Core GHC compiles an EmptyCase to — so the typed tree
+  that later stages read never holds a `Case` without branches and none
+  of them (demand, the WHNF mirrors, the match compiler) has a new shape
+  to agree on. The lowering runs after `check_function_usage`, the one
+  reader that needs the case as written: a `%1` scrutinee is consumed by
+  the case, and the `_` of the lowered alternative would read as
+  discarding it. Every checked body leaves through `check_function`
+  (functions, instance methods, class defaults, selectors), so this is
+  the one place. The
+  matrix checker reads constructor sets from patterns and has none to
+  read here, so coverage is decided from the scrutinee's type
+  (`empty_case_witnesses`): covered exactly when no constructor of the
+  type's own declaration can return that type (`type_cons` has an entry,
+  with no constructors, for `data Void`; `gadt_reachable` filters a GADT's
+  by index). A scrutinee whose type is still a unification variable where
+  the case stands is recorded (`Checker::empty_cases`) and judged at the
+  end of `check_function` under the binding's final substitution, next
+  to the wanted constraints. The derives of a type without constructors
+  use the same clause (`derive.rs::empty_type_clause`: `show`, `fmap`);
+  its `==`/`compare` are `_ _ = True` / `_ _ = EQ` with `derived_strict`
+  off for every method of the instance, since GHC's evaluate no operand.
 - **Typeclass handling** (`typechecker/solve.rs`) — resolves which instance
   satisfies each constraint; this feeds monomorphization. Every class
   method carries its class's constraint on the class variable and the

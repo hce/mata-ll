@@ -44,6 +44,97 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A class or instance declaration needs no `where`** (wrong rejection).
+  GHC accepts `instance Tag Bool` (every method is the class's default),
+  `class Mark a` (a class without methods, used as a constraint or a
+  superclass) and `instance Mark Bool where` directly before the next
+  declaration; mata-ll demanded the keyword — "parse error on input
+  'instance' … ('where' expected)". Haskell 2010 §4.3.1 and §4.3.2 make
+  the `where` part optional (`class [scontext =>] tycls tyvar [where
+  cdecls]`, `instance [scontext =>] qtycls inst [where idecls]`), and
+  §10.3 makes a `where` whose next line is not indented past the
+  enclosing block an empty block. The body is now "the block after
+  `where`, if there is one" (`Parser::open_body_block`, over the
+  `open_block` every other block uses), so the head alone, the head with
+  an empty `where`, and `where` on a line of its own are one declaration,
+  as the last declaration of the file too. An instance that leaves out a
+  method without a default is the same instance in both spellings: the
+  `-Wmissing-methods` warning at the declaration, and the existing error
+  at a use of that method. Still rejected, as in GHC, with a note that
+  says why: a member line indented under a head that has no `where`
+  ("parse error on input 'tag'": the line continues the head). The
+  explicit-brace body `where { … }` stays unsupported like every other
+  braced declaration block, now with the note the braced `do` has.
+  (Fresh-eyes F12m; GHC-goldened cases `class_instance_no_body`,
+  `empty_types_import`.)
+
+- **A data declaration needs no constructors, and a case needs no
+  alternatives** (wrong rejection; a crash and invalid output behind it).
+  GHC accepts `data Void`, `data Proxy a`, the phantom indices of `data
+  Open; data Closed; newtype Door s = Door Int`, and eliminates such a
+  value with `absurd v = case v of {}`; mata-ll rejected the declaration
+  ("parse error … ('=' expected)") and the case — at every type, the
+  GADT-syntax `data V where` included ("Non-exhaustive patterns in case
+  expression … missing patterns for _"; in the layout form "case
+  alternative expected"). Haskell 2010 §4.2.1 makes the constructor list optional
+  (`data [context =>] simpletype [= constrs] [deriving]`), and GHC's
+  default language has EmptyCase and EmptyDataDeriving.
+  A type without constructors is an ordinary type with an empty
+  constructor set: a signature, a type argument, a parameterised type, an
+  export (`Void`, `Void()`, `Void(..)`), an instance head. The case
+  without alternatives — `case v of {}`, or with layout a `case v of`
+  whose next line is not indented past the enclosing block — is
+  exhaustive exactly when no constructor can build a value of the
+  scrutinee's type (a type declared without constructors, a GADT index no
+  constructor returns), at any result type; at every other type it is the
+  compile error an incomplete match is in mata-ll ("missing patterns for
+  Just _, Nothing"; GHC warns and fails at run time). It evaluates its
+  scrutinee, as GHC's does: `case (error "boom" :: Void) of {}` raises
+  "boom". The checker lowers it to the one alternative `!_ -> error …`
+  once the binding's usage check has read it (`lower_empty_cases`), so no
+  later stage meets a case without branches, and under a `%1` arrow the
+  case consumes its scrutinee (`absurd :: Void %1 -> a`). The
+  derives of a type without constructors are GHC's: `Show` and `Functor`
+  evaluate the value (`showsPrec _ z = case z of {}`), `==` is `True` and
+  `compare` is `EQ` without evaluating either operand (the instances
+  claim no strictness). For `data V where`, which the parser already
+  read, they were methods without clauses (`(undefined :: V) ==
+  undefined` raised "attempt to call a nil value"), and `deriving
+  (FromJSON)` was a compiler panic (index out of bounds). `Enum` and `Bounded` are rejected
+  as in GHC; `Generic`, `ToJSON` and `FromJSON` are rejected with the
+  reason (the representation has no `V1`; HASKDIFF). The alternatives of
+  an explicit `case … of { … }` are now read by the reader of a layout
+  block's: a guarded alternative inside braces (`case () of { () | True
+  -> 1 }`) was "Expected '->', found '|'", and empty alternatives (`;;`,
+  a trailing `;`) are accepted as §3.13 has them. Behaviour change: a
+  `case … of` whose alternatives are not indented past the enclosing
+  block's items used to be reported at the `of` ("case alternative
+  expected"); the case is now empty, as in GHC, and the error is the one
+  GHC gives — on the stray alternative line — with a note that names the
+  indentation. (Fresh-eyes F12n; GHC-goldened cases `empty_data_types`,
+  `empty_types_import`, `case_braces_guards`.)
+
+- **`\` is a symbol character: `\\`, `/\`, `\/`, `<\>` are operators**
+  (wrong rejection). GHC accepts `infix 5 \\`, `xs \\ ys = …`, `a /\ b = a
+  && b` and the section `(\\ [1])`; mata-ll cut every backslash out as the
+  lambda's ("Expected operator after fixity precedence", "Expected
+  pattern, found '\'"). Haskell 2010 §2.2 lists `\` among the symbol
+  characters and §2.4 makes an operator the maximal run of them, with the
+  lambda backslash the run that is exactly `\`. The lexer now reads it so
+  (`is_operator_char`, one operator arm): `\x`, `\(a, b)`, `\_`, `\[x]`
+  and `\"s"` start lambdas because the next character is no symbol;
+  `M.\\` is the qualified operator; a string's escapes are another
+  production and unchanged. The operator's Lua name has its own escape
+  word (`bslash`), distinct from every other spelling. Behaviour change,
+  each one GHC's reading: a backslash glued to another symbol character is
+  part of an operator, so `\~(a, b) -> a`, `\!x -> x`, `\-1 -> 0`, `f $\x
+  -> x` and `m >>=\x -> …` — accepted before — are parse errors (GHC:
+  "parse error on input '->'"); write `\ ~(a, b)`, `f $ \x`. The error
+  carries a note that names the operator the run became. `--\` no longer
+  opens a comment (`--` followed by a symbol character is an operator,
+  §2.3). (Fresh-eyes F12o; GHC-goldened cases `backslash_operators`,
+  `backslash_operators_import`.)
+
 - **Records by constructor: record patterns `C { f = p }` / `C {}`, fields
   declared under one signature `C { a, b :: T }`, and selectors and
   updates that find a field where the value's constructor has it** (wrong

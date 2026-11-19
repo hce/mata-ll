@@ -200,6 +200,40 @@ impl Checker {
         )
     }
 
+    /// The one clause of a derived method that CONSUMES a value of a type
+    /// without constructors (`data Void deriving Show`), after the
+    /// `leading` argument patterns: `m … !_ = error "…"`. GHC derives such
+    /// a method as `m … z = case z of {}` — the argument is evaluated and
+    /// there is nothing to continue with — so the method raises whatever
+    /// its argument raises, and the failure spelled here is never reached
+    /// by a defined value, since the type has none.
+    fn empty_type_clause(leading: Vec<TPattern>, result_ty: Ty) -> TClause {
+        let mut patterns = leading;
+        patterns.push(TPattern::Bang(Box::new(TPattern::Wildcard)));
+        TClause {
+            span: None,
+            patterns,
+            guards: vec![],
+            body: Some(TExpr::new(
+                TExprKind::App(
+                    Box::new(TExpr::new(TExprKind::Var("error".into()), Ty::Unit)),
+                    Box::new(TExpr::new(
+                        TExprKind::Lit(TLiteral::Str(b"Non-exhaustive patterns in case".to_vec())),
+                        Ty::Con("String".into()),
+                    )),
+                ),
+                result_ty,
+            )),
+            where_binds: vec![],
+        }
+    }
+
+    /// The one-clause function `name _a _b = body` over two values of
+    /// `value_ty`, with the caller's `derived_strict` claim.
+    fn two_arg_fn(name: String, value_ty: &Ty, result_ty: Ty, body: TExpr, derived_strict: bool) -> TFunction {
+        TFunction { derived_strict, ..Self::two_arg_clause_fn(name, value_ty, result_ty, body) }
+    }
+
     /// The one-clause function `name _a _b = body` over two values of
     /// `value_ty` — the shape of every derived `Eq`/`Ord` method whose body
     /// is decided by the constructor index (`con_tag_expr`) or by the
@@ -421,6 +455,10 @@ impl Checker {
         let fn_ty = Ty::arrow(result_type.clone(), Ty::Con("String".into()));
 
         let mut clauses = Vec::new();
+        if constructors.is_empty() {
+            // `data Void deriving Show`: GHC's `showsPrec _ z = case z of {}`.
+            clauses.push(Self::empty_type_clause(vec![], Ty::Con("String".into())));
+        }
         for con in constructors {
             // TIR references use the constructor's canonical name; the
             // *displayed* name is the source name the user wrote.
@@ -820,6 +858,20 @@ impl Checker {
             });
         }
 
+        // A type without constructors: GHC derives `_ == _ = True`, which
+        // evaluates neither operand (`(undefined :: Void) == undefined` is
+        // True) — so the methods of this instance claim no strictness.
+        let inhabited = !constructors.is_empty();
+        if !inhabited {
+            clauses.push(TClause {
+                span: None,
+                patterns: vec![TPattern::Wildcard, TPattern::Wildcard],
+                guards: vec![],
+                body: Some(TExpr::new(TExprKind::Lit(TLiteral::Bool(true)), Ty::Con("Bool".into()))),
+                where_binds: vec![],
+            });
+        }
+
         // Add catch-all clause for different constructors: _ _ = False
         if structural.len() > 1 {
             clauses.push(TClause {
@@ -874,8 +926,8 @@ impl Checker {
             spec_origin: None,
             dict_params: vec![],
             // `not` forces its argument, and the derived `==` is strict in
-            // both operands (below).
-            derived_strict: true,
+            // both operands (below) — of a type that has constructors.
+            derived_strict: inhabited,
         };
 
         // Register the instance
@@ -899,8 +951,9 @@ impl Checker {
             // inspected by clause 1, and whichever constructor it is, that
             // constructor's own clause then inspects the second argument).
             // The enum form reads both constructor indices (`conTag` forces
-            // its operand) before it compares them.
-            derived_strict: true,
+            // its operand) before it compares them. The `_ == _ = True` of a
+            // type without constructors inspects nothing.
+            derived_strict: inhabited,
         }, ne_fn]
     }
 
@@ -967,6 +1020,18 @@ impl Checker {
             }]
         } else {
             let mut clauses = Vec::new();
+            if n == 0 {
+                // A type without constructors: GHC derives `compare _ _ =
+                // EQ`, which evaluates neither operand; the other methods
+                // are the class defaults over it, as below.
+                clauses.push(TClause {
+                    span: None,
+                    patterns: vec![TPattern::Wildcard, TPattern::Wildcard],
+                    guards: vec![],
+                    body: Some(TExpr::new(TExprKind::Con("EQ".into()), ordering_ty.clone())),
+                    where_binds: vec![],
+                });
+            }
             for con in constructors {
                 // Bind the fields with their real types (as derive_eq does)
                 // so the monomorphizer can resolve `compare` per field type.
@@ -1077,8 +1142,10 @@ impl Checker {
             // same-constructor clause matches a constructor pattern on BOTH
             // positions, so the fall-through is reached only after both
             // scrutinees were forced — and its body (like the whole enum
-            // form) reads both constructor indices, which forces both.
-            derived_strict: true,
+            // form) reads both constructor indices, which forces both. The
+            // `compare _ _ = EQ` of a type without constructors forces
+            // neither, and no method built on it does.
+            derived_strict: n > 0,
         });
 
         // The class method `compare` at this type, as GHC's default
@@ -1149,7 +1216,7 @@ impl Checker {
             // both constructor indices, and the non-enum body immediately
             // scrutinizes `compare _a _b`, whose derived implementation
             // (above) forces both.
-            functions.push(Self::two_arg_clause_fn(mangled, &result_type, bool_ty.clone(), body));
+            functions.push(Self::two_arg_fn(mangled, &result_type, bool_ty.clone(), body, n > 0));
         }
 
         // max/min. GHC's default bodies are
@@ -1198,7 +1265,7 @@ impl Checker {
             // Strict in both operands: the body's test reads both indices
             // or scrutinizes `compare _a _b`, whose derived implementation
             // forces both — exactly GHC's `if x <= y then ...` strictness.
-            functions.push(Self::two_arg_clause_fn(mangled, &result_type, result_type.clone(), body));
+            functions.push(Self::two_arg_fn(mangled, &result_type, result_type.clone(), body, n > 0));
         }
 
         // Register the Ord instance
@@ -2079,6 +2146,13 @@ impl Checker {
         let mangled = minted("fmap", type_name);
 
         let mut clauses = Vec::new();
+        if constructors.is_empty() {
+            // `data Proxy a deriving Functor`: GHC's `fmap _ z = case z of {}`.
+            clauses.push(Self::empty_type_clause(
+                vec![TPattern::Var("_f".to_string(), f_ty.clone())],
+                output_type.clone(),
+            ));
+        }
         for con in constructors {
             let con_key = con.name.clone();
             let field_tys = self.derived_field_tys(con);
@@ -3113,6 +3187,17 @@ impl Checker {
                 &format!("constructor '{}' {}", con_name, why),
                 &format!("{} must name every field's type to choose how to {} it, which existential and result-refining constructors do not allow.",
                     dir.a_noun(), dir.verb()));
+            return None;
+        }
+        // A codec is a convention for writing each constructor as JSON; a
+        // type without constructors has no value to encode and no JSON
+        // text that decodes to one. Rejected like its `Generic` derive
+        // (the representation has no `V1`), not given an invented form.
+        if constructors.is_empty() {
+            self.reject_derive(class, type_name,
+                "a type with no constructors has no JSON form",
+                &format!("a derived codec maps each constructor to a JSON value, and '{}' has none. Write the {} instance by hand if the type must be a field of a derived codec.",
+                    self.source_name(type_name), class));
             return None;
         }
         let single_nullary = constructors.len() == 1 && self.derived_is_nullary(&constructors[0]);

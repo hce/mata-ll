@@ -163,6 +163,13 @@ participates, tuples are checked component-wise, constructor arguments are
 checked recursively, and `True`/`False` count as the two constructors of
 `Bool` (GHC merely warns in all of these positions; mata-ll rejects).
 
+A case without alternatives (`case v of {}`) is the same check with
+nothing matched: it compiles exactly when the scrutinee's type has no
+constructor that could build a value of it (`data Void`, a GADT index no
+constructor returns), and at any other type it is rejected, naming the
+constructors — or `_` for a type that is not a data type (a number, a
+function, a type variable).
+
 Gaps the checker deliberately does NOT reject — they compile to a runtime
 fallthrough:
 
