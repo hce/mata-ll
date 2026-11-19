@@ -262,6 +262,7 @@ impl Desugar<'_> {
                 self.pattern_irrefutable(inner)
             }
             Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
+            Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
             Pattern::Tuple(ps) => ps.iter().all(|q| self.pattern_irrefutable(q)),
             Pattern::Constructor { name, args } => {
                 self.irrefutable_cons.contains(name)

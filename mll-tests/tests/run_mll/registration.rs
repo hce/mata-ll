@@ -582,6 +582,16 @@ mll_test!(local_operator_scope, "local_operator_scope.mll");
 mll_test!(lazy_patterns, "lazy_patterns.mll");
 mll_test!(strict_fields, "strict_fields.mll");
 mll_test!(bang_patterns, "bang_patterns.mll");
+// Constructor operators: infix and backtick constructors declared, applied
+// and matched with their fixities, shown by the derived Show's showsPrec,
+// across modules, in the JSON/Generic derives; infix type constructors in
+// declaration heads; operator-named pattern variables (F12c, Q12, Q84).
+mll_test!(constructor_operators, "constructor_operators.mll");
+mll_test!(constructor_operators_import, "constructor_operators_import.mll");
+mll_test!(constructor_operators_qualified, "constructor_operators_qualified.mll");
+mll_lib_test!(constructor_operators_derives, "constructor_operators_derives.mll");
+mll_test!(infix_type_heads, "infix_type_heads.mll");
+mll_test!(operator_pattern_variables, "operator_pattern_variables.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");
@@ -1189,6 +1199,7 @@ fn mll_case_registry_is_complete() {
         "FixityByName.mll",
         "FixityPow.mll",
         "FixityTypeOps.mll",
+        "ConOpDefs.mll",
     ];
 
     let source = std::fs::read_to_string("tests/run_mll/registration.rs")

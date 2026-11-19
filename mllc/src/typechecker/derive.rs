@@ -380,6 +380,33 @@ impl Checker {
         }
     }
 
+    /// How a derived `Show` writes constructor `con` (Haskell 2010 §11.4):
+    /// between its two fields when the DECLARATION wrote it there — `a :+:
+    /// b`, ``Int `Tag` String`` — and in front of them otherwise, a
+    /// symbolic name in parentheses (`(:+:) 1 2`, `(:+) {re = 1, im = 2}`).
+    /// A constructor of a GADT-style declaration has no infix declaration
+    /// form; GHC counts it as declared infix when it is an operator of two
+    /// arguments with a fixity declaration, and so does this.
+    fn show_form(&self, con: &Constructor) -> ShowForm {
+        let name = self.source_name(&con.name);
+        let symbolic = name.starts_with(':');
+        let positional = matches!(con.fields, ConstructorFields::Positional(_));
+        let infix = con.declared_infix
+            || (con.gadt_type.is_some()
+                && symbolic
+                && con.fixity.is_some()
+                && self.derived_field_tys(con).len() == 2);
+        if infix && positional {
+            let (_, prec) = con.operator_fixity();
+            let op = if symbolic { name.to_string() } else { format!("`{name}`") };
+            ShowForm::Infix { op, prec: prec as i64 }
+        } else if symbolic {
+            ShowForm::Prefix { name: format!("({name})"), symbolic: true }
+        } else {
+            ShowForm::Prefix { name: name.to_string(), symbolic: false }
+        }
+    }
+
     /// Generate `show` for a data type.
     /// For each constructor, generates a clause that produces "Constructor field1 field2 ...".
     pub(super) fn derive_show(
@@ -427,9 +454,9 @@ impl Checker {
                 Ty::Con("String".into()),
             );
             // show field_i — precedence depends on the syntax (see below).
-            let show_field = |i: usize, pname: &String, arg_prec: bool| {
+            let show_field = |i: usize, pname: &String, prec: Option<i64>| {
                 let field_ty = field_tys.get(i).cloned().unwrap_or(Ty::Unit);
-                if !arg_prec {
+                let Some(prec) = prec else {
                     // A record field's value is shown at precedence 0:
                     // `show`, which every lawful instance's `showsPrec 0`
                     // equals (GHC's derived code calls showsPrec 0 there).
@@ -443,9 +470,11 @@ impl Checker {
                         ),
                         Ty::Con("String".into()),
                     );
-                }
-                // showsPrec 11 field_i "" — GHC's derived Show shows a
-                // positional field at argument precedence through the
+                };
+                // showsPrec p field_i "" — GHC's derived Show shows a
+                // positional field at argument precedence (11), and each
+                // operand of an infix constructor one above the
+                // constructor's own precedence, through the
                 // field type's OWN showsPrec: a builtin/derived instance
                 // parenthesizes a constructor application or a negative
                 // number, a hand-written showsPrec decides for itself, and
@@ -465,7 +494,7 @@ impl Checker {
                                             ),
                                         )),
                                         Box::new(TExpr::new(
-                                            TExprKind::Lit(TLiteral::Integer(11)),
+                                            TExprKind::Lit(TLiteral::Integer(prec)),
                                             Ty::Con("Int".into()),
                                         )),
                                     ),
@@ -487,12 +516,13 @@ impl Checker {
                 _ => None,
             };
 
-            let body = match named_fields {
+            let form = self.show_form(con);
+            let body = match (named_fields, &form) {
                 // Record syntax shows as GHC does: `Con {f1 = v1, f2 = v2}`,
                 // with ", " between fields and each value at precedence 0
                 // (never parenthesized — `P {px = -1}` has no inner parens).
-                Some(fnames) => {
-                    let mut body = lit(&format!("{} {{", self.source_name(&con.name)));
+                (Some(fnames), ShowForm::Prefix { name, .. }) => {
+                    let mut body = lit(&format!("{name} {{"));
                     for (i, (pname, fname)) in
                         param_names.iter().zip(fnames.iter()).enumerate()
                     {
@@ -500,17 +530,27 @@ impl Checker {
                             body = concat(body, lit(", "));
                         }
                         body = concat(body, lit(&format!("{} = ", fname)));
-                        body = concat(body, show_field(i, pname, false));
+                        body = concat(body, show_field(i, pname, None));
                     }
                     concat(body, lit("}"))
                 }
+                // Infix: `showsPrec (p+1) l . showString " :+: " . showsPrec
+                // (p+1) r` — BOTH operands one above the constructor's
+                // precedence, whatever its associativity (H2010 §11.4:
+                // "associativity is not used"), so an `infixr 5 :&` chain
+                // prints `1 :& ("x" :& True)`.
+                (_, ShowForm::Infix { op, prec }) => {
+                    let lhs = show_field(0, &param_names[0], Some(prec + 1));
+                    let rhs = show_field(1, &param_names[1], Some(prec + 1));
+                    concat(concat(lhs, lit(&format!(" {op} "))), rhs)
+                }
                 // Positional: "ConName" ++ " " ++ show p0 ++ " " ++ show p1 …
                 // with each field at argument precedence (showsPrec 11).
-                None => {
-                    let mut body = lit(self.source_name(&con.name));
+                (_, ShowForm::Prefix { name, .. }) => {
+                    let mut body = lit(name);
                     for (i, pname) in param_names.iter().enumerate() {
                         body = concat(body, lit(" "));
-                        body = concat(body, show_field(i, pname, true));
+                        body = concat(body, show_field(i, pname, Some(11)));
                     }
                     body
                 }
@@ -532,6 +572,31 @@ impl Checker {
         // "Con …"/"Con {…}" otherwise, which is exactly what the rule
         // reads. `show x` resolves to this type's own show at the concrete
         // argument types (mono specializes the instance method per use).
+        //
+        // The rule reads a constructor application off a leading capital
+        // letter, so it cannot read what a constructor OPERATOR shows as —
+        // `1 :& True`, ``3 `Tag` "t"``, `(:+) 1 2` — and the precedence an
+        // infix constructor is parenthesized above is its own fixity's, not
+        // 10. A type with such constructors decides those by constructor:
+        //
+        //   showsPrec d x s = case x of
+        //     _ :+: _ -> if d > p then "(" <> show x <> ")" <> s else show x <> s
+        //     …
+        //     _       -> __mll_shows_prec d (show x) s
+        //
+        // with `p` the constructor's precedence for one shown infix (GHC:
+        // `showParen (d > p)`) and 10 for a symbolic one shown prefix
+        // (`showParen (d >= 11)`); the constructors the rule does read
+        // keep it, in the last alternative.
+        let operator_cons: Vec<(&Constructor, i64)> = constructors.iter()
+            .filter_map(|con| match self.show_form(con) {
+                ShowForm::Infix { prec, .. } => Some((con, prec)),
+                ShowForm::Prefix { symbolic: true, .. } if !self.derived_is_nullary(con) => {
+                    Some((con, 10))
+                }
+                ShowForm::Prefix { .. } => None,
+            })
+            .collect();
         let str_ty = Ty::Con("String".into());
         let int_ty = Ty::Con("Int".into());
         let shows_prec_mangled = minted("showsPrec", type_name);
@@ -542,7 +607,7 @@ impl Checker {
             TExpr::new(TExprKind::Var("_x".into()), result_type.clone()),
             str_ty.clone(),
         );
-        let shows_prec_body = app(
+        let by_rule = app(
             app(
                 app(
                     TExpr::new(
@@ -552,12 +617,70 @@ impl Checker {
                     TExpr::new(TExprKind::Var("_d".into()), int_ty.clone()),
                     Ty::fun(&[str_ty.clone(), str_ty.clone()], str_ty.clone()),
                 ),
-                shown,
+                shown.clone(),
                 Ty::arrow(str_ty.clone(), str_ty.clone()),
             ),
             TExpr::new(TExprKind::Var("_s".into()), str_ty.clone()),
             str_ty.clone(),
         );
+        let shows_prec_body = if operator_cons.is_empty() {
+            by_rule
+        } else {
+            let lit = |s: &str| TExpr::new(
+                TExprKind::Lit(TLiteral::Str(s.as_bytes().to_vec())),
+                str_ty.clone(),
+            );
+            let concat = |lhs: TExpr, rhs: TExpr| TExpr::new(
+                TExprKind::InfixApp { op: "<>".into(), lhs: Box::new(lhs), rhs: Box::new(rhs) },
+                str_ty.clone(),
+            );
+            let tail = || TExpr::new(TExprKind::Var("_s".into()), str_ty.clone());
+            let mut branches: Vec<TCaseBranch> = operator_cons.iter().map(|(con, prec)| {
+                let above = TExpr::new(
+                    TExprKind::InfixApp {
+                        op: ">".into(),
+                        lhs: Box::new(TExpr::new(TExprKind::Var("_d".into()), int_ty.clone())),
+                        rhs: Box::new(TExpr::new(
+                            TExprKind::Lit(TLiteral::Integer(*prec)),
+                            int_ty.clone(),
+                        )),
+                    },
+                    Ty::Con("Bool".into()),
+                );
+                let parenthesized =
+                    concat(concat(concat(lit("("), shown.clone()), lit(")")), tail());
+                let bare = concat(shown.clone(), tail());
+                TCaseBranch {
+                    pattern: TPattern::ctor(
+                        con.name.clone(),
+                        self.derived_field_tys(con).iter().map(|_| TPattern::Wildcard).collect(),
+                    ),
+                    guards: vec![],
+                    body: Some(TExpr::new(
+                        TExprKind::If {
+                            cond: Box::new(above),
+                            then_branch: Box::new(parenthesized),
+                            else_branch: Box::new(bare),
+                        },
+                        str_ty.clone(),
+                    )),
+                }
+            }).collect();
+            if operator_cons.len() < constructors.len() {
+                branches.push(TCaseBranch {
+                    pattern: TPattern::Wildcard,
+                    guards: vec![],
+                    body: Some(by_rule),
+                });
+            }
+            TExpr::new(
+                TExprKind::Case {
+                    scrutinee: Box::new(TExpr::new(TExprKind::Var("_x".into()), result_type.clone())),
+                    branches,
+                },
+                str_ty.clone(),
+            )
+        };
         let shows_prec_fn = TFunction {
             name: shows_prec_mangled.clone(),
             ty: shows_prec_ty,
@@ -3543,4 +3666,17 @@ impl JsonDir {
             JsonDir::Encode => "encodes tuples as fixed-length arrays",
         }
     }
+}
+
+/// How a derived `Show` writes one constructor (`Checker::show_form`).
+enum ShowForm {
+    /// Between its two fields: `l op r`, with `op` as it is written in
+    /// infix position (`:+:`, `` `Tag` ``) and `prec` the constructor's
+    /// precedence — the operands are shown one above it, and the whole is
+    /// parenthesized above it.
+    Infix { op: String, prec: i64 },
+    /// In front of its fields, under `name` as it is written in prefix
+    /// position: the identifier, or the operator in parentheses
+    /// (`symbolic`).
+    Prefix { name: String, symbolic: bool },
 }

@@ -7,18 +7,20 @@
 //! and every occurrence groups under the fixity of the one entity it
 //! denotes in its own scope. That is why the parser does not group infix
 //! expressions: it produces flat chains (`Expr::OpChain`, `Expr::Section`,
-//! `Type::OpChain`), and module resolution — the one place where a name is
+//! `Pattern::OpChain`, `Type::OpChain`), and module resolution — the one place where a name is
 //! bound to its entity (`modules::Rename`) — hands each chain to this
 //! module together with the fixity of every operator in it.
 //!
 //! The grouping itself is the Haskell 2010 fixity resolution (section
 //! 10.6), including its treatment of prefix minus, with GHC's rule for
-//! section operands (section 3.5).
+//! section operands (section 3.5). There is ONE grouping (`group`) for the
+//! three kinds of chain — expressions, patterns and types differ in what
+//! an application of an operator IS (`Chain`), not in how operators bind.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::ast::{Assoc, Decl, Expr, SectionSide, Span, Type};
+use crate::ast::{Assoc, Decl, Expr, Pattern, SectionSide, Span, Type};
 use crate::types::Diagnostic;
 
 /// The invariant the passes after module resolution rely on, as the message
@@ -82,13 +84,26 @@ pub struct Op {
     /// `<+>` of a `where` or `let` group. Its application is written as
     /// the plain application it is (`Op::apply`).
     pub local_symbol: bool,
+    /// The occurrence denotes a DATA CONSTRUCTOR (`:+:`, a backticked
+    /// `Node`): its application is the constructor application
+    /// (`Op::apply`).
+    pub constructor: bool,
 }
 
 impl Op {
     /// The application `lhs op rhs` in the grouped tree. An operator of
     /// the module scope is an `InfixApp` under its canonical name, and so
     /// is a local function used in backticks, whose name is an ordinary
-    /// identifier. A local SYMBOLIC operator is the application `(op) lhs
+    /// identifier. A CONSTRUCTOR operator is the application `C lhs rhs`
+    /// of the constructor — a constructor operator is a constructor whose
+    /// name is symbolic or which is written infix, and nothing else about
+    /// it differs (Haskell 2010 §4.2.1), so its application is the node
+    /// every stage downstream already knows as construction: saturation,
+    /// strict fields, the WHNF claim and the newtype erasure are read off
+    /// `App(Con …)` and need no second, infix, form of it. The list's `:`
+    /// alone stays an `InfixApp`: it is the one constructor those stages
+    /// know as an operator (native cons cells, the list fusion's shapes).
+    /// A local SYMBOLIC operator is the application `(op) lhs
     /// rhs` of the variable instead: every stage downstream reads an
     /// `InfixApp` with a symbolic name as an operator of the module scope
     /// or the Prelude — its spelling selects native arithmetic, strictness
@@ -97,9 +112,14 @@ impl Op {
     /// shadows a top-level one of the same name in every stage by
     /// construction.
     pub fn apply(&self, lhs: Expr, rhs: Expr) -> Expr {
-        if self.local_symbol {
+        if self.local_symbol || (self.constructor && self.name != ":") {
+            let head = if self.constructor {
+                Expr::Con(self.name.clone())
+            } else {
+                Expr::Var(self.name.clone())
+            };
             Expr::App(
-                Box::new(Expr::App(Box::new(Expr::Var(self.name.clone())), Box::new(lhs))),
+                Box::new(Expr::App(Box::new(head), Box::new(lhs))),
                 Box::new(rhs),
             )
         } else {
@@ -117,9 +137,68 @@ pub enum Top {
     Negation,
 }
 
-/// One operand of a chain, already resolved: the expression and the
-/// position of its prefix minus, if it has one.
-pub type Operand = (Option<Span>, Expr);
+/// One operand of a chain, already resolved: the expression (pattern,
+/// type) and the position of its prefix minus, if it has one.
+pub type Operand<T = Expr> = (Option<Span>, T);
+
+/// What a chain is a chain OF: expressions, patterns or types. The
+/// grouping (`group`) decides how the operators nest; this says what the
+/// nodes of the grouped tree are.
+pub trait Chain: Sized {
+    /// The construct's name in the "nested too deeply" message.
+    const WHAT: &'static str;
+
+    /// The application `lhs op rhs`.
+    fn apply(op: &Op, lhs: Self, rhs: Self) -> Self;
+
+    /// Prefix minus over `operand`, the `-` standing at `minus_at`.
+    fn negate(operand: Self, minus_at: Span) -> Result<Self, Box<Diagnostic>>;
+}
+
+impl Chain for Expr {
+    const WHAT: &'static str = "expression";
+
+    fn apply(op: &Op, lhs: Expr, rhs: Expr) -> Expr {
+        op.apply(lhs, rhs)
+    }
+
+    fn negate(operand: Expr, _minus_at: Span) -> Result<Expr, Box<Diagnostic>> {
+        Ok(Expr::Negate(Box::new(operand)))
+    }
+}
+
+/// A pattern chain's operators are constructors (the pattern parser takes
+/// no other operator into a chain), and `p1 conop p2` is the constructor
+/// pattern `conop p1 p2`. A pattern chain has no prefix minus: a negative
+/// literal is an operand of its own (`ast::PatChain`).
+impl Chain for Pattern {
+    const WHAT: &'static str = "pattern";
+
+    fn apply(op: &Op, lhs: Pattern, rhs: Pattern) -> Pattern {
+        Pattern::Constructor { name: op.name.clone(), args: vec![lhs, rhs] }
+    }
+
+    fn negate(_operand: Pattern, _minus_at: Span) -> Result<Pattern, Box<Diagnostic>> {
+        unreachable!("the pattern parser reads a negative literal as one operand")
+    }
+}
+
+/// `F a :+: G b` is the type application `(:+:) (F a) (G b)`, each
+/// operator named by its type's canonical name. A type has no prefix minus.
+impl Chain for Type {
+    const WHAT: &'static str = "type";
+
+    fn apply(op: &Op, lhs: Type, rhs: Type) -> Type {
+        Type::App(
+            Box::new(Type::App(Box::new(Type::Con(op.name.clone())), Box::new(lhs))),
+            Box::new(rhs),
+        )
+    }
+
+    fn negate(_operand: Type, _minus_at: Span) -> Result<Type, Box<Diagnostic>> {
+        unreachable!("the type parser reads no prefix minus")
+    }
+}
 
 /// Minimum binding power for the operand of prefix minus: Haskell's
 /// `lexp6 -> - exp7` takes everything binding tighter than precedence 6, so
@@ -144,11 +223,13 @@ fn binding(assoc: Assoc, prec: u8) -> (u8, u8) {
 
 /// Group the chain `first (op operand)*` under the operators' fixities.
 /// `rest` pairs each operator with the operand to its right. Returns the
-/// grouped expression — `InfixApp` nodes named by the operators' canonical
-/// names (plain applications for local symbolic operators, `Op::apply`),
-/// `Negate` for prefix minus — and what stands at its root, or the
+/// grouped tree — for an expression chain `InfixApp` nodes named by the
+/// operators' canonical names (plain applications for local symbolic
+/// operators and for constructor operators, `Op::apply`) and `Negate` for
+/// prefix minus; for a pattern chain constructor patterns; for a type chain
+/// type applications (`Chain`) — and what stands at its root, or the
 /// error for a chain the fixities define no grouping for.
-pub fn group(first: Operand, rest: Vec<(Op, Operand)>) -> Result<(Expr, Top), Box<Diagnostic>> {
+pub fn group<T: Chain>(first: Operand<T>, rest: Vec<(Op, Operand<T>)>) -> Result<(T, Top), Box<Diagnostic>> {
     let mut ops = Vec::with_capacity(rest.len());
     let mut operands = Vec::with_capacity(rest.len() + 1);
     operands.push(first);
@@ -175,24 +256,24 @@ pub fn group(first: Operand, rest: Vec<(Op, Operand)>) -> Result<(Expr, Top), Bo
 
 /// The state of one chain's grouping: a precedence-climbing parse over the
 /// chain's operands and operators instead of over tokens.
-struct Grouper {
+struct Grouper<T> {
     ops: Vec<Op>,
     /// Index of the next operator not yet taken by any level.
     next_op: usize,
     /// The operands not yet read, in order: operator `i` stands between
     /// operand `i` and operand `i + 1`.
-    operands: std::vec::IntoIter<Operand>,
+    operands: std::vec::IntoIter<Operand<T>>,
     /// Recursion depth of `infix`, bounded like the parser's productions
     /// so a pathological right-nested chain is reported, not overflowed on.
     depth: usize,
 }
 
-impl Grouper {
+impl<T: Chain> Grouper<T> {
     /// One operand and everything that binds to it at `min_prec` or
     /// tighter. `parent` is the operator whose right-hand side this is.
-    fn infix(&mut self, min_prec: u8, parent: usize) -> Result<Expr, Box<Diagnostic>> {
+    fn infix(&mut self, min_prec: u8, parent: usize) -> Result<T, Box<Diagnostic>> {
         if self.depth >= crate::MAX_NESTING_DEPTH {
-            return Err(crate::parser::nesting_error("expression", self.ops[parent].span));
+            return Err(crate::parser::nesting_error(T::WHAT, self.ops[parent].span));
         }
         self.depth += 1;
         let result = self.prefix(Some(parent)).and_then(|(lhs, negated)| {
@@ -212,7 +293,7 @@ impl Grouper {
     ///     is `negate (a * b)`, while `-a + b` is `negate a + b` (the `+`
     ///     stops the operand).
     /// The flag says whether the result is a prefix-minus expression.
-    fn prefix(&mut self, parent: Option<usize>) -> Result<(Expr, bool), Box<Diagnostic>> {
+    fn prefix(&mut self, parent: Option<usize>) -> Result<(T, bool), Box<Diagnostic>> {
         let (neg, expr) = self.operands.next().expect("an operand follows every operator");
         let Some(minus_at) = neg else { return Ok((expr, false)) };
         if let Some(par) = parent
@@ -221,7 +302,7 @@ impl Grouper {
             return Err(prefix_minus_rhs_err(&self.ops[par], minus_at));
         }
         let (operand, _) = self.continue_infix(expr, false, NEGATION_OPERAND_MIN_PREC, None)?;
-        Ok((Expr::Negate(Box::new(operand)), true))
+        Ok((T::negate(operand, minus_at)?, true))
     }
 
     /// Decide what to do with the next operator, given the operator whose
@@ -259,11 +340,11 @@ impl Grouper {
     /// nested inside an `InfixApp` from then on.
     fn continue_infix(
         &mut self,
-        mut lhs: Expr,
+        mut lhs: T,
         mut lhs_is_negation: bool,
         min_prec: u8,
         parent: Option<usize>,
-    ) -> Result<(Expr, Option<usize>), Box<Diagnostic>> {
+    ) -> Result<(T, Option<usize>), Box<Diagnostic>> {
         let mut last = None;
         while self.next_op < self.ops.len() {
             let i = self.next_op;
@@ -277,36 +358,12 @@ impl Grouper {
             self.next_op += 1;
             let (_, rp) = binding(assoc, prec);
             let rhs = self.infix(rp, i)?;
-            lhs = self.ops[i].apply(lhs, rhs);
+            lhs = T::apply(&self.ops[i], lhs, rhs);
             lhs_is_negation = false;
             last = Some(i);
         }
         Ok((lhs, last))
     }
-}
-
-/// Group the type chain `first (op operand)*`: `F a :+: G b` becomes
-/// `(:+:) (F a) (G b)`, each operator named by its type's canonical name.
-/// A left-associative operator takes only tighter operators on its right;
-/// any other re-enters at its own precedence and nests rightward.
-pub fn group_types(first: Type, rest: Vec<(Op, Type)>) -> Type {
-    fn climb(
-        lhs: Type,
-        ops: &mut std::iter::Peekable<std::vec::IntoIter<(Op, Type)>>,
-        min_prec: u8,
-    ) -> Type {
-        let mut lhs = lhs;
-        while let Some((op, rhs)) = ops.next_if(|(op, _)| op.prec >= min_prec) {
-            let next_min = if op.assoc == Assoc::Left { op.prec + 1 } else { op.prec };
-            let rhs = climb(rhs, ops, next_min);
-            lhs = Type::App(
-                Box::new(Type::App(Box::new(Type::Con(op.name)), Box::new(lhs))),
-                Box::new(rhs),
-            );
-        }
-        lhs
-    }
-    climb(first, &mut rest.into_iter().peekable(), 0)
 }
 
 /// The error for two same-precedence operators whose fixities do not

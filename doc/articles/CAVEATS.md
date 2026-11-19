@@ -478,7 +478,7 @@ one function separated by another binding — is a compile error
 GHC.
 
 A group also takes PATTERN BINDINGS over any pattern (`let Just k = m`,
-`(a, b) = pair`, `x : xs = list`) and operator definitions with their
+`(a, b) = pair`, `x : xs = list`, `a :+: b = e`) and operator definitions with their
 own signature and fixity declaration (`infixl 6 <+>` / `(<+>) :: Int ->
 Int -> Int` / `a <+> b = …`), scoped to the group. A pattern binding is
 lazy: `let Just k = Nothing in 5` is `5`, and a use of `k` raises

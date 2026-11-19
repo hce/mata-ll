@@ -1,0 +1,12 @@
+Lit 1 :+ Lit 2 :* Lit 3
+(7,7)
+Lit 1 :* Lit 2 :+ Lit 3
+(Just (Lit 1 :+ Lit (-2)),[Lit 1 :* (Lit 2 :+ Lit 3)])
+(1 :& ("x" :& True),"x" :& 1)
+((Leaf `Node` Leaf) `Node` Leaf,2)
+(Leaf `Node` Leaf,2)
+(1 :+: 2,7,9)
+(3 :? 3,Just (4 :? 4))
+([Lit 1 :+ Lit 0],[Lit 9 :* Lit 2],[1 :& 2])
+(1 :+++ 2,True,True)
+(1 :& 2,Leaf `Node` Leaf)

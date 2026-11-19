@@ -8536,16 +8536,50 @@ fn cons_operand_of_an_infix_head_must_bind_tighter_than_the_operator() {
 }
 
 /// What a function head cannot be: an equation for a constructor operator
-/// (GHC reads `(:) a b = e` as a pattern binding and fails its types), a
+/// (GHC reads `(:) a b = e` and `a :+ b = e` as pattern bindings), a
 /// head with two operators (GHC: "Parse error in pattern: a +++ b"), and
 /// a parenthesised head without a further argument (GHC: "Parse error in
 /// pattern: x `op` y").
 #[test]
 fn heads_that_define_nothing_are_rejected() {
+    // A head whose operator is a CONSTRUCTOR is GHC's pattern binding:
+    // `(:) a b = 1` fails its types there ("No instance for 'Num [a0]'"),
+    // `(:+) a b = e` without a constructor `:+` is "Not in scope: data
+    // constructor ':+'". mata-ll asks for the signatures of a top-level
+    // pattern binding's variables first, and says what the head is.
     expect_compile_error(
         "(:) a b = 1\nmain :: IO ()\nmain = print 1\n",
         &[],
-        &["':' cannot be defined by an equation", "data constructor", "at 1:2"],
+        &[
+            "Missing type signature for 'a'",
+            "the pattern binding '(:) a b = …'",
+            "':' begins with a colon, so it names a data constructor",
+            "at 1:1",
+        ],
+    );
+    expect_compile_error(
+        "a :: Int\nb :: [Int]\n(:) a b = 1\nmain :: IO ()\nmain = print a\n",
+        &[],
+        &["No instance for 'Num [Int]'"],
+    );
+    expect_compile_error(
+        "(:+) a b = a + b\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &[
+            "Missing type signature for 'a'",
+            "':+' begins with a colon, so it names a data constructor",
+            "it does not define an operator ':+'",
+        ],
+    );
+    expect_compile_error(
+        "a, b :: Int\n(:+) a b = 3\nmain :: IO ()\nmain = print a\n",
+        &[],
+        &["Unknown constructor: :+", "2:1"],
+    );
+    expect_compile_error(
+        "x, y :: Int\nx :+ y = 3\nmain :: IO ()\nmain = print x\n",
+        &[],
+        &["Unknown constructor: :+", "2:1"],
     );
     expect_compile_error(
         "(+++) :: Int -> Int -> Int\na +++ b +++ c = a\nmain :: IO ()\nmain = print 1\n",
@@ -8775,4 +8809,203 @@ fn lazy_and_bang_patterns_keep_the_pattern_rules() {
         &["'~' must be consumed exactly once", "a lazy pattern ('~p') on this argument"],
     );
     assert!(!diags.contains("__"), "a compiler-generated name leaked into: {diags}");
+}
+
+// --- Constructor operators (F12c) ---
+// constructor_operators.mll, constructor_operators_import.mll,
+// constructor_operators_qualified.mll and infix_type_heads.mll are the
+// accepting side; every program below is one GHC 9.14 rejects, with the
+// GHC message in the test's comment.
+
+/// Two constructor operators of one precedence that do not chain have no
+/// grouping, in a pattern exactly as in an expression (GHC-88747:
+/// "Precedence parsing error: cannot mix ':+' [infixl 5] and ':*' [infixr
+/// 5] in the same infix expression", for both), and so have two type
+/// operators (Q12: the type chain used to nest rightward).
+#[test]
+fn constructor_operator_chains_without_a_grouping_are_rejected() {
+    let decls = "infixl 5 :+\ninfixr 5 :*\ndata E = L Int | E :+ E | E :* E deriving Show\n";
+    expect_compile_error(
+        &format!("{decls}f :: E -> Int\nf (a :+ b :* c) = 1\nf _ = 0\nmain :: IO ()\nmain = print (f (L 1))\n"),
+        &[],
+        &["Cannot mix ':+' (infixl 5) and ':*' (infixr 5) in one chain", "at 5:11"],
+    );
+    expect_compile_error(
+        &format!("{decls}main :: IO ()\nmain = print (L 1 :+ L 2 :* L 3)\n"),
+        &[],
+        &["Cannot mix ':+' (infixl 5) and ':*' (infixr 5) in one chain", "at 5:26"],
+    );
+    // A non-associative constructor does not chain with itself.
+    expect_compile_error(
+        "infix 4 :=\ndata K = Int := Int\nf :: K -> Int\nf (a := b := c) = 1\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot chain ':=': it is non-associative (infix 4)", "at 4:11"],
+    );
+    // The same rule over a type chain.
+    expect_compile_error(
+        "infix 5 :+:\ndata a :+: b = L a | R b\nf :: Int :+: Bool :+: Int -> Int\nf _ = 1\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot chain ':+:': it is non-associative (infix 5)", "at 3:19"],
+    );
+    expect_compile_error(
+        "infixl 5 :+:\ninfixr 5 :*:\ndata a :+: b = L a | R b\ndata a :*: b = P a b\nf :: Int :+: Bool :*: Int -> Int\nf _ = 1\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot mix ':+:' (infixl 5) and ':*:' (infixr 5) in one chain", "at 5:19"],
+    );
+    // In an EXPRESSION a prefix minus is grouped with the chain (GHC:
+    // "cannot mix ':#' [infixl 9] and prefix `-' [infixl 6]"); the
+    // pattern `n :# -1` is accepted (constructor_operators.mll).
+    expect_compile_error(
+        "data N = Int :# Int deriving Show\nmain :: IO ()\nmain = print (5 :# -1)\n",
+        &[],
+        &["Prefix minus cannot be the right operand of ':#' (infixl 9)", "at 3:20"],
+    );
+    // The head of an infix definition: a constructor operator in an
+    // unparenthesised operand has to bind tighter than the operator
+    // being defined (GHC: "cannot mix ':+' [infixl 6] and '+++' [infixl
+    // 9]"). Under `infixl 5 +++` the head is accepted
+    // (constructor_operators.mll, `<+>`).
+    expect_compile_error(
+        "infixl 6 :+\ndata E = L Int | E :+ E\n(+++) :: E -> E -> E\nx :+ y +++ z = x\n_ +++ z = z\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Precedence parsing error: cannot mix ':+' [infixl 6] and '+++' [infixl 9]", "at 4:3"],
+    );
+}
+
+/// A constructor operator is a constructor: applied to the number of
+/// patterns it has fields (GHC-27346: "The data constructor ':+' should
+/// have 2 arguments, but has been given 1"), in scope where it is used
+/// (GHC-76037: "Not in scope: data constructor 'Foo'"), declared once
+/// (GHC-29916: "Multiple declarations of ':+'"), and typed like one.
+#[test]
+fn constructor_operators_keep_the_constructor_rules() {
+    expect_compile_error(
+        "data E = L Int | E :+ E\nf :: E -> Int\nf ((:+) a) = 1\nf _ = 0\nmain :: IO ()\nmain = print (f (L 1))\n",
+        &[],
+        &["Constructor :+ expects 2 args, got 1"],
+    );
+    // A one-field constructor written infix in backticks.
+    expect_compile_error(
+        "data E = L Int | E :+ E\nf :: E -> Int\nf (a `L` b) = 1\nf _ = 0\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Constructor L expects 1 args, got 2"],
+    );
+    expect_compile_error(
+        "data N = Int :# Int\nf :: N -> Int\nf (a `Foo` b) = a\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Unknown constructor: Foo"],
+    );
+    expect_compile_error(
+        "data A = Int :+ Int\ndata B = B | Int :+ Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Multiple declarations of data constructor ':+'", "already declared by 'A'"],
+    );
+    expect_compile_error(
+        "data N = Int :# Int\nf :: Int -> Int\nf x = x :# 1\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot unify 'N' with 'Int'"],
+    );
+    // A missing alternative is named as it is written.
+    expect_compile_error(
+        "data E = L Int | E :+ E\nf :: E -> Int\nf (L n) = n\nmain :: IO ()\nmain = print (f (L 1))\n",
+        &[],
+        &["Non-exhaustive patterns in 'f'", "missing patterns for (_ :+ _)"],
+    );
+    expect_compile_error(
+        "f :: [Maybe Int] -> Int\nf [] = 0\nf (Nothing : _) = 1\nmain :: IO ()\nmain = print (f [])\n",
+        &[],
+        &["missing patterns for (Just _ : _)"],
+    );
+}
+
+/// What an infix constructor DECLARATION cannot be: an operator that does
+/// not begin with a colon, or a function name in backticks, between the
+/// two types (GHC-25742: "Not a data constructor: '+++'" / "'tag'"), a
+/// qualified name (GHC-28329: "Qualified name in binding position:
+/// M.:+"), and the list's `:`.
+#[test]
+fn infix_constructor_declarations_name_a_constructor() {
+    expect_compile_error(
+        "data T = Int +++ Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Not a data constructor: '+++'", "at 1:14", "note:", "begins with a colon"],
+    );
+    expect_compile_error(
+        "data T = Int `tag` Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Not a data constructor: 'tag'", "at 1:14", "note:"],
+    );
+    expect_compile_error(
+        "data T = Int M.:+ Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Qualified name in binding position: M.:+", "at 1:14"],
+    );
+    // The list constructor is built-in syntax (GHC-58805: "Illegal binding
+    // of an existing name: :"), infix and prefix.
+    expect_compile_error(
+        "data T = Int : Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Illegal binding of an existing name: :", "at 1:14", "note:"],
+    );
+    expect_compile_error(
+        "data T = (:) Int Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Illegal binding of an existing name: :", "at 1:11"],
+    );
+}
+
+/// A fixity declaration names a constructor operator its own module
+/// declares (GHC-44432: "The fixity signature for ':+' lacks an
+/// accompanying binding").
+#[test]
+fn fixity_declaration_for_an_undeclared_constructor_operator_is_rejected() {
+    expect_compile_error(
+        "infixl 5 :+\ndata A = A Int\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["The fixity declaration for ':+' has no accompanying definition", "at 1:10"],
+    );
+    expect_compile_error(
+        "infixl 5 `Node`\ndata T = Leaf\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["The fixity declaration for `Node` has no accompanying definition", "at 1:11"],
+    );
+}
+
+/// A constructor operator is imported through its type: an import item's
+/// member list names members the module exports of that type (GHC-10237:
+/// "a data type called 'Expr' is exported, but it does not export any
+/// constructors called 'Nope'"), and a constructor the list leaves out is
+/// not in scope (GHC-88464).
+#[test]
+fn import_item_member_lists_name_exported_members() {
+    let cases_dir = Path::new("tests/cases");
+    expect_compile_error_in(
+        "import ConOpDefs (Expr(Lit, Nope))\nmain :: IO ()\nmain = print (Lit 1)\n",
+        cases_dir,
+        &[],
+        &["module 'ConOpDefs' does not export 'Nope' as part of 'Expr'"],
+    );
+    expect_compile_error_in(
+        "import ConOpDefs (Tree(Leaf))\nmain :: IO ()\nmain = print (Leaf `Node` Leaf)\n",
+        cases_dir,
+        &[],
+        &["'Node' is not exported by its module"],
+    );
+    expect_compile_error_in(
+        "import ConOpDefs (Hidden, mk)\nmain :: IO ()\nmain = print (1 :? 2)\n",
+        cases_dir,
+        &[],
+        &["':?' is not exported by its module"],
+    );
+}
+
+/// An operator-named pattern variable is a variable: the patterns bound
+/// together name it once (GHC-10498: "Conflicting definitions for '+'").
+#[test]
+fn operator_pattern_variables_are_linear() {
+    expect_compile_error(
+        "f :: (Int -> Int -> Int) -> (Int -> Int -> Int) -> Int\nf (+) (+) = 1 + 2\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Conflicting definitions for '+' in an equation for 'f'", "at 2:8"],
+    );
 }

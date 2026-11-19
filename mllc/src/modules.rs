@@ -606,30 +606,7 @@ impl ModuleLoader {
                 self.shapes.entry(own.val[name].clone()).or_insert_with(|| type_shape(ty));
             }
         }
-        // A fixity declaration belongs to the operator THIS module declares
-        // under that name, and is recorded under that entity's canonical
-        // name — never under the spelling: another module's operator of
-        // the same spelling, a local binder, or the Prelude's are different
-        // entities with fixities of their own. A declaration for a name
-        // the module does not declare has no entity to attach to and is
-        // rejected, as in GHC.
         let mut syntax_errors: Vec<Diagnostic> = Vec::new();
-        for d in &module.decls {
-            let Decl::FixityDecl { assoc, prec, op, span } = d else { continue };
-            let fix = (*assoc, *prec);
-            let mut attached = false;
-            if let Some(canon) = own.val.get(op).or_else(|| own.con.get(op)) {
-                self.fixities.vals.insert(canon.clone(), fix);
-                attached = true;
-            }
-            if let Some(canon) = own.ty.get(op) {
-                self.fixities.tys.insert(canon.clone(), fix);
-                attached = true;
-            }
-            if !attached {
-                syntax_errors.push(fixity_without_definition(op, *span));
-            }
-        }
 
         // Phase 3: the import scope. Each unqualified edge contributes the
         // child's surface, minus what the edge's forms leave out. A name
@@ -663,6 +640,34 @@ impl ModuleLoader {
             // or class. Only a list-carrying child is checked: a list-less
             // module offers its whole import closure, mata-ll's
             // long-standing behavior.
+            for form in &e.unqual {
+                // (A `hiding` list that names a member the type does not
+                // have hides nothing, as for a whole name below.)
+                let ImportItems::Specific(items) = form else { continue };
+                // `T(A, (:+:), f)`: each listed name is a constructor,
+                // field or method of `T` that the child exports (GHC:
+                // "‘T’ is a data type … but ‘A’ is not one of them").
+                for item in items {
+                    let ImportItem::TypeSome(t, subs) = item else { continue };
+                    for sub in subs {
+                        let belongs = [Ns::Con, Ns::Val].into_iter().any(|ns| {
+                            e.surface.names.get(ns).get(sub).is_some_and(|ents| {
+                                ents.iter().any(|ent| ent.parent.as_deref() == Some(t.as_str()))
+                            })
+                        });
+                        if !belongs && e.surface.names.ty.contains_key(t) {
+                            let key = &e.key;
+                            return Err(format!(
+                                "module '{key}' does not export '{sub}' as part of '{t}'\n\
+                                 The import item '{t}({sub})' asks for the constructor, \
+                                 field or method '{sub}' of '{t}', and '{key}' exports no \
+                                 such member of '{t}'. Write '{t}(..)' for everything \
+                                 '{key}' exports of '{t}', or list its exported members \
+                                 (GHC rejects the import the same way).").into());
+                        }
+                    }
+                }
+            }
             if e.listed {
                 for form in &e.unqual {
                     let (items, hiding) = match form {
@@ -672,7 +677,8 @@ impl ModuleLoader {
                     };
                     let mut names: Vec<(Ns, String)> = items.iter().map(|item| match item {
                         ImportItem::Value(n) => (Ns::Val, n.clone()),
-                        ImportItem::TypeAll(n) | ImportItem::TypeOnly(n) => (Ns::Ty, n.clone()),
+                        ImportItem::TypeAll(n) | ImportItem::TypeOnly(n)
+                        | ImportItem::TypeSome(n, _) => (Ns::Ty, n.clone()),
                     }).collect();
                     names.sort();
                     names.dedup();
@@ -794,6 +800,34 @@ impl ModuleLoader {
                 own.con.insert(con.to_string(), self.canon(Ns::Con, own_key, con));
             }
         }
+        // A fixity declaration belongs to the operator THIS module declares
+        // under that name, and is recorded under that entity's canonical
+        // name — never under the spelling: another module's operator of
+        // the same spelling, a local binder, or the Prelude's are different
+        // entities with fixities of their own. A declaration for a name
+        // the module does not declare has no entity to attach to and is
+        // rejected, as in GHC. One declaration reaches every entity of the
+        // spelling the module declares: a constructor operator and the type
+        // operator of the same name (`data f :*: g = f :*: g` under one
+        // `infixr 6 :*:`) share it, as in GHC. (Read here, once the
+        // constructors of the module's newtypes are settled above.)
+        for d in &module.decls {
+            let Decl::FixityDecl { assoc, prec, op, span } = d else { continue };
+            let fix = (*assoc, *prec);
+            let mut attached = false;
+            if let Some(canon) = own.val.get(op).or_else(|| own.con.get(op)) {
+                self.fixities.vals.insert(canon.clone(), fix);
+                attached = true;
+            }
+            if let Some(canon) = own.ty.get(op) {
+                self.fixities.tys.insert(canon.clone(), fix);
+                attached = true;
+            }
+            if !attached {
+                syntax_errors.push(fixity_without_definition(op, *span));
+            }
+        }
+
         for ns in NAMESPACES {
             for (n, canon) in own.get(ns) {
                 if canon != n {
@@ -1699,6 +1733,9 @@ fn item_names(item: &ImportItem, ns: Ns, n: &str, parent: Option<&str>, hiding: 
         ImportItem::TypeAll(t) => (ns == Ns::Ty && t == n)
             || (ns != Ns::Ty && parent == Some(t.as_str()))
             || (hiding && ns == Ns::Con && t == n),
+        ImportItem::TypeSome(t, subs) => (ns == Ns::Ty && t == n)
+            || (ns != Ns::Ty && parent == Some(t.as_str()) && subs.iter().any(|s| s == n))
+            || (hiding && ns == Ns::Con && t == n),
     }
 }
 
@@ -2090,6 +2127,43 @@ impl Rename<'_> {
             Pattern::As(n, inner) => Pattern::As(self.local(n), Box::new(self.pattern(inner))),
             Pattern::Bang(inner) => Pattern::Bang(Box::new(self.pattern(inner))),
             Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
+            // An infix pattern is grouped here, under the fixities of the
+            // constructors its operators denote — the grouping of an
+            // expression chain (`chain`), with constructor patterns for
+            // nodes. An operator that denotes nothing in scope leaves
+            // nothing to group by: the chain becomes a pattern of that
+            // operator's placeholder constructor over all the operands, so
+            // the type checker reports the scope error where the pattern
+            // stands (and every variable of the chain stays bound).
+            Pattern::OpChain(chain) => {
+                let scope = Scope::default();
+                let operand = |p: &Pattern| (None, self.pattern(p));
+                let mut ops = Vec::with_capacity(chain.rest.len());
+                for (op, _) in &chain.rest {
+                    match self.operator(op, &scope) {
+                        Ok(op) => ops.push(op),
+                        Err(placeholder) => {
+                            return Pattern::Constructor {
+                                name: placeholder,
+                                args: std::iter::once(&chain.first)
+                                    .chain(chain.rest.iter().map(|(_, o)| o))
+                                    .map(|p| self.pattern(p))
+                                    .collect(),
+                            };
+                        }
+                    }
+                }
+                let rest = ops.into_iter()
+                    .zip(chain.rest.iter().map(|(_, o)| operand(o)))
+                    .collect();
+                match fixity::group(operand(&chain.first), rest) {
+                    Ok((p, _)) => p,
+                    Err(diag) => {
+                        self.errors.borrow_mut().push(*diag);
+                        Pattern::Wildcard
+                    }
+                }
+            }
             Pattern::Var(n) => Pattern::Var(self.local(n)),
             Pattern::Wildcard | Pattern::LitPat(_) => p.clone(),
         }
@@ -2217,6 +2291,11 @@ impl Rename<'_> {
             existential_constraints: c.existential_constraints.iter()
                 .map(|c| self.constraint(c)).collect(),
             strict: c.strict.clone(),
+            declared_infix: c.declared_infix,
+            // The fixity infix uses of the constructor are grouped by
+            // (`operator`): its module's declaration, recorded under the
+            // constructor's canonical name before any source is rewritten.
+            fixity: self.fixities.vals.get(&self.dc(&c.name)).copied(),
         }
     }
 
@@ -2353,6 +2432,17 @@ impl Rename<'_> {
             // A local symbolic operator as a value, `(<+>)`, is a reference
             // to the variable (see `fixity::Op::apply`).
             Expr::OpFunc(n) if bound.contains(n) && Self::is_symbolic(n) => Expr::Var(self.local(n)),
+            // A constructor operator as a value, `(:+:)`, is the
+            // constructor (see `fixity::Op::apply`; the list's `(:)` stays
+            // the operator the later stages know).
+            Expr::OpFunc(n) if Self::is_con_spelling(n) => {
+                let name = self.c(n);
+                match Self::boolean(&name) {
+                    Some(b) => Expr::Lit(Literal::Bool(b)),
+                    None if name == ":" => Expr::OpFunc(name),
+                    None => Expr::Con(name),
+                }
+            }
             Expr::OpFunc(n) => Expr::OpFunc(self.op_ref(n, bound)),
             // An InfixApp's op is a NAME too — a sibling operator (`a <+> b`)
             // or a sibling function used backtick-infix (`a `combine` b`).
@@ -2433,7 +2523,10 @@ impl Rename<'_> {
             self.fixities.vals.get(&name).copied().unwrap_or(fixity::DEFAULT_FIXITY)
         };
         let local_symbol = bound.contains(&op.name) && Self::is_symbolic(&op.name);
-        Ok(fixity::Op { written: op.name.clone(), name, span: op.span, assoc, prec, local_symbol })
+        let constructor = Self::is_con_spelling(&op.name);
+        Ok(fixity::Op {
+            written: op.name.clone(), name, span: op.span, assoc, prec, local_symbol, constructor,
+        })
     }
 
     /// Group an infix chain. Returns the grouped expression and what
@@ -2565,9 +2658,13 @@ impl Rename<'_> {
             Type::Var(_) | Type::Unit => t.clone(),
             Type::Promoted(n) => Type::Promoted(self.c(n)),
             // An infix type is grouped under the fixities of the types its
-            // operators name in this module's scope. An operator that names
-            // no type in scope leaves nothing to group by: the chain becomes
-            // that operator's placeholder, which the type checker reports.
+            // operators name in this module's scope, by the grouping of an
+            // expression chain: two operators of one precedence that do not
+            // chain (`infix 5 :+:` twice, or an `infixl` next to an `infixr`)
+            // are GHC's precedence parsing error here as there. An operator
+            // that names no type in scope leaves nothing to group by: the
+            // chain becomes that operator's placeholder, which the type
+            // checker reports.
             Type::OpChain { first, rest } => {
                 let mut ops = Vec::with_capacity(rest.len());
                 for (op, operand) in rest {
@@ -2578,11 +2675,18 @@ impl Rename<'_> {
                     let (assoc, prec) = self.fixities.tys.get(&name).copied()
                         .unwrap_or(fixity::DEFAULT_FIXITY);
                     let op = fixity::Op {
-                        written: op.name.clone(), name, span: op.span, assoc, prec, local_symbol: false,
+                        written: op.name.clone(), name, span: op.span, assoc, prec,
+                        local_symbol: false, constructor: false,
                     };
-                    ops.push((op, self.ty(operand)));
+                    ops.push((op, (None, self.ty(operand))));
                 }
-                fixity::group_types(self.ty(first), ops)
+                match fixity::group((None, self.ty(first)), ops) {
+                    Ok((t, _)) => t,
+                    Err(diag) => {
+                        self.errors.borrow_mut().push(*diag);
+                        Type::Unit
+                    }
+                }
             }
             Type::App(a, b) => Type::App(Box::new(self.ty(a)), Box::new(self.ty(b))),
             Type::Arrow(a, b, m) => Type::Arrow(Box::new(self.ty(a)), Box::new(self.ty(b)), m.clone()),

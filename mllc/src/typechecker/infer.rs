@@ -429,6 +429,7 @@ impl Checker {
                     p = inner.as_ref()
                 }
                 Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
+                Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
                 Pattern::Var(_) | Pattern::Wildcard => return Head::Wild,
                 Pattern::Constructor { name, args } => {
                     // An unregistered name is an error reported
@@ -543,6 +544,21 @@ impl Witness {
         if args.is_empty() {
             return Witness::atomic(name);
         }
+        // A constructor operator between its two arguments, as it is
+        // written and as GHC prints a missing pattern: `(_ :+: _)`, `(_ :
+        // _)`. The name is canonical here (`Shapes.:+:`), and its last
+        // part says whether it is an operator.
+        if let [lhs, rhs] = args
+            && crate::lexer::unqualified(name).starts_with(':')
+        {
+            // An operand that is a prefix application binds tighter
+            // than any operator (`Just _ : _`); a negative literal keeps
+            // its parentheses.
+            let operand = |w: &Witness| {
+                if w.text.starts_with('-') { format!("({})", w.text) } else { w.text.clone() }
+            };
+            return Witness::atomic(format!("({} {} {})", operand(lhs), name, operand(rhs)));
+        }
         let mut text = String::from(name);
         for a in args {
             text.push(' ');
@@ -622,6 +638,7 @@ fn has_open_literal(p: &Pattern) -> bool {
             has_open_literal(inner)
         }
         Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
+        Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
         Pattern::Constructor { args, .. } => args.iter().any(has_open_literal),
         Pattern::Tuple(ps) => ps.iter().any(has_open_literal),
         Pattern::Var(_) | Pattern::Wildcard => false,
@@ -2207,6 +2224,7 @@ impl Checker {
                 Ok((TPattern::Bang(Box::new(tinner)), s, g))
             }
             Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
+            Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
             Pattern::Tuple(pats) => {
                 // Expect a Tuple type with matching arity
                 let elem_types: Vec<Ty> = pats.iter().map(|_| self.fresh_var("_t")).collect();

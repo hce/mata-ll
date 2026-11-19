@@ -44,6 +44,90 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **Constructor operators: infix constructors `a :+: b` and backtick
+  constructors ``a `C` b``, in declarations, expressions and patterns**
+  (wrong rejection). GHC accepts all of it and mata-ll knew one infix
+  constructor, the list's `:`: `data E = Lit Int | E :+: E` was a parse
+  error at `:+:`, and so were `data Pair a b = a :& b`, ``data T = Int
+  `Tag` String``, the patterns `eval (a :+: b)`, `firsts (a :& b :& _)`
+  and ``a `P` b ->``, and the application ``1 `P` 2``. A constructor
+  operator is a constructor whose name is symbolic or which is written
+  infix, and nothing else about it differs (Haskell 2010 §4.2.1), so the
+  fix removes the assumption "a constructor name is a capitalised
+  identifier, and the only infix constructor is `:`" where it was made,
+  instead of adding a second kind of constructor.
+  *Declaration.* `constr → btype conop btype`: `E :+: E`, ``Int `Tag`
+  String``, with `!` on either operand (`!Int :! !Int` — strict fields,
+  evaluated by every application), next to prefix, record and
+  existential alternatives; the prefix spellings `(:+:) E E`, `(:+) {
+  re :: Int, im :: Int }`, GADT-style `(:+:) :: E -> E -> E`, and
+  `newtype W = (:!) Int`. `data T = Int +++ Int` and ``data T = Int
+  `tag` Int`` are GHC's "Not a data constructor".
+  *Expression.* A constructor operator is an operator of the chain like
+  any other, grouped by its fixity (`infixl 9` without a declaration),
+  in sections (`(:+: x)`, `(x :+:)`, ``(`P` 1)``), as a value (`zipWith
+  (:&) xs ys`), qualified (`M.:+:`, `` `M.Node` ``), and with record
+  braces (`(:+) { re = 1, im = 2 }`). Module resolution writes its
+  application as the constructor application `App(App(Con c, a), b)` —
+  the node saturated, partial and first-class construction already go
+  through, strict fields included — so no later stage has an infix form
+  of construction to classify (`fixity::Op::apply`).
+  *Pattern.* `pat → lpat qconop pat`: the pattern parser returns a flat
+  chain (`Pattern::OpChain`) and module resolution groups it by the
+  fixities of the constructors it names, with the algorithm expression
+  chains are grouped by (`fixity::group`, now generic over expressions,
+  patterns and types). `a :& b :& _` under `infixr 5 :&` is `a :& (b :&
+  _)`, `n :> x : rest` groups by the fixities of `:>` and `:`, and two
+  constructors of one precedence that do not chain are the precedence
+  error of the expression. The list's `:` is the Prelude's `infixr 5`
+  constructor in that chain, no longer right-nested by the parser. The
+  prefix forms `(:+:) a b` and `(:) x xs` are patterns; a negative
+  literal is an operand under any fixity (`n := -1`), as in GHC, which
+  resolves the fixity of a pattern's constructor operators only.
+  *Declaration heads.* `a :+ b = e` and `(:+) a b = e` are GHC's pattern
+  bindings (they used to be rejected with "cannot be defined by an
+  equation … no infix constructor but ':'"), and an infix definition's
+  operand may be a chain of constructor operators, each checked against
+  the fixity of the operator being defined.
+  *Fixity.* `infixl 6 :+:` and ``infixl 5 `Node` `` name the module's
+  constructor; one declaration covers the constructor and the type
+  operator of the same spelling (`data f :*: g = f :*: g`); an imported
+  constructor operator keeps its defining module's fixity. Import items
+  take a member list (`T((:+:))`, `T(A, B)`, checked against what the
+  module exports of `T`), and `(:+:)(..)` in an import list names the
+  type with its constructors, as in an export list.
+  *Derived Show.* `showsPrec` as Haskell 2010 §11.4 defines it: a
+  constructor DECLARED infix shows infix, both operands one above its
+  precedence whatever its associativity (`1 :& ("x" :& True)` under
+  `infixr 5 :&`), in parentheses above that precedence (`Neg (Lit 1 :+:
+  Lit 2)`, `Just (1 :& 2)`); a backtick-declared constructor shows in
+  backticks (``3 `Tag` "t"``), a prefix-declared one used infix shows
+  prefix (`P 1 2`), a symbolic constructor declared prefix or as a
+  record shows `(:%) 1 2` and `(:@) {re = 1, im = 2}`, and a GADT-style
+  operator constructor shows infix when it has two fields and a fixity
+  declaration (GHC's rule). The constructor carries its declared fixity
+  from the table the chains are grouped by (`Constructor::fixity`,
+  `Rename::constructor`), so a value shown from another module is
+  parenthesised by the defining module's fixity. Derived `Eq`, `Ord`,
+  `Enum`, `Bounded`, `Functor`, `ToJSON`/`FromJSON` and `Generic` work
+  over such types; the JSON tag and `conName` are the symbolic name
+  (`":+:"`), as aeson and GHC.Generics have it. A missing alternative is
+  reported as it is written: `(_ :+: _)`, `(Just _ : _)`.
+  *Type level.* The same production one level up: `data a :+: b = …`,
+  `data (f :*: g) p = …`, `type a :-> b = …` and `newtype a :~> b = …`
+  declare a type operator between its parameters, and a chain of type
+  operators goes through the one grouping — an `infix` type operator
+  chained with itself, or an `infixl` next to an `infixr` of one
+  precedence, is now GHC's precedence error instead of nesting rightward
+  (Q12).
+  *Operator-named variables.* An operator in parentheses that is no
+  constructor is a variable pattern: `apply (<+>) a b = a <+> b` binds
+  the parameter `<+>` (Q84).
+  GHC-goldened cases `constructor_operators`,
+  `constructor_operators_import`, `constructor_operators_qualified`,
+  `infix_type_heads`, `operator_pattern_variables`; case
+  `constructor_operators_derives`. (F12c)
+
 - **Strictness annotations: lazy patterns `~p`, strict constructor
   fields `!T`, and bang patterns `!p`** (wrong rejection). GHC accepts
   all three in its default language and mata-ll had none of them: `g

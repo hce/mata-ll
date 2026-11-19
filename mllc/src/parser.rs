@@ -86,6 +86,19 @@ struct TopPattern {
     /// The pattern as written, and where.
     text: String,
     span: Span,
+    /// The constructor operator at the pattern's root, when it has one
+    /// (`a :+ b = e`, `(:+) a b = e`): the declaration may have been meant
+    /// as the definition of an operator, and the message says what it is.
+    con_operator: Option<String>,
+}
+
+/// An infix constructor declaration as read (`a :+: b`, ``Int `Tag`
+/// String``): the constructor, its two field types and their strictness
+/// flags.
+struct InfixConstructor {
+    name: String,
+    fields: Vec<Type>,
+    strict: Vec<bool>,
 }
 
 struct LocalEquation {
@@ -388,9 +401,14 @@ impl Parser {
         let start = self.pattern_binders.partition_point(|&tok| tok < from);
         let list = self.pattern_binders.split_off(start);
         for (i, &tok) in list.iter().enumerate() {
-            let Token::Ident(name) = &self.tokens[tok].token else { continue };
+            // A pattern variable is an identifier or an operator in
+            // parentheses (`var → varid | ( varsym )`).
+            let (Token::Ident(name) | Token::Operator(name)) = &self.tokens[tok].token else {
+                continue;
+            };
             let first = list[..i].iter().copied().find(|&earlier| {
-                matches!(&self.tokens[earlier].token, Token::Ident(n) if n == name)
+                matches!(&self.tokens[earlier].token,
+                    Token::Ident(n) | Token::Operator(n) if n == name)
             });
             if let Some(first) = first {
                 let mut diag = Diagnostic::parse_at(
@@ -1158,11 +1176,9 @@ impl Parser {
         // declared in prefix parenthesised form — `data (:+:) a b = …` — just
         // like an operator value binding (`(<>) a b = …`). Both spellings then
         // take the same type-variable list.
-        let name_tok = self.cur();
-        let name = self.parse_type_con_name()?;
+        let (name, name_tok, mut type_vars) = self.parse_type_decl_head()?;
         self.declare(&name, DeclaredAs::Data, name_tok);
 
-        let mut type_vars = Vec::new();
         while let Token::Ident(v) = self.peek() {
             type_vars.push(v.clone());
             self.advance();
@@ -1186,10 +1202,22 @@ impl Parser {
                         // A line at the constructors' column that is not a
                         // constructor signature closes the block (GHC's
                         // parse-error(t) rule) — a `deriving` clause, say.
-                        if !matches!(p.peek(), Token::UpperIdent(_)) {
-                            break;
-                        }
-                        let con_name = p.expect_upper_ident()?;
+                        // A constructor is named by an identifier or by
+                        // an operator in parentheses (`(:+:) :: E -> E ->
+                        // E`), as in every prefix use of one.
+                        let con_name = match p.bare_paren_conop() {
+                            Some(op) => {
+                                p.advance();
+                                p.declares_no_cons(&op)?;
+                                p.advance();
+                                p.advance();
+                                op
+                            }
+                            None if matches!(p.peek(), Token::UpperIdent(_)) => {
+                                p.expect_upper_ident()?
+                            }
+                            None => break,
+                        };
                         p.expect(&Token::DblColon)?;
                         // The arguments of a constructor signature may
                         // carry strictness flags (`MkT :: !Int -> T`);
@@ -1207,6 +1235,8 @@ impl Parser {
                             existential_vars: vec![],
                             existential_constraints: vec![],
                             strict,
+                            declared_infix: false,
+                            fixity: None,
                         });
                     }
                     Ok(())
@@ -1239,6 +1269,166 @@ impl Parser {
             constructors,
             deriving,
         })
+    }
+
+    /// The head of a `data`, `newtype` or `type` declaration up to the type
+    /// variables that follow it: the type constructor's name, the token that names it,
+    /// and the type variables the head has already bound. The name is an
+    /// `UpperIdent`, a type operator in prefix form (`data (:+:) a b`), or
+    /// a type operator written between its two parameters — `data a :+: b`,
+    /// `data (f :*: g) p` (GHC's TypeOperators, on in its default
+    /// language) — which is the same declaration as the prefix form.
+    fn parse_type_decl_head(&mut self) -> PResult<(String, usize, Vec<String>)> {
+        let infix_at = |p: &Self, k: usize| -> Option<(String, String, String)> {
+            match (&p.nth(k).token, &p.nth(k + 1).token, &p.nth(k + 2).token) {
+                (Token::Ident(a), Token::Operator(op), Token::Ident(b))
+                    if Self::is_type_operator(op) =>
+                {
+                    Some((a.clone(), op.clone(), b.clone()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((a, op, b)) = infix_at(self, 0) {
+            self.advance();
+            let name_tok = self.cur();
+            self.advance();
+            self.advance();
+            return Ok((op, name_tok, vec![a, b]));
+        }
+        if self.at(&Token::LeftParen)
+            && let Some((a, op, b)) = infix_at(self, 1)
+            && self.nth(4).token == Token::RightParen
+        {
+            self.advance();
+            self.advance();
+            let name_tok = self.cur();
+            self.advance();
+            self.advance();
+            self.advance();
+            return Ok((op, name_tok, vec![a, b]));
+        }
+        let name_tok = self.cur();
+        let name = self.parse_type_con_name()?;
+        Ok((name, name_tok, Vec::new()))
+    }
+
+    /// `paren_conop_here` for a name being DECLARED, which is unqualified.
+    fn bare_paren_conop(&self) -> Option<String> {
+        self.paren_conop_here().filter(|op| crate::lexer::qualifier(op).is_none())
+    }
+
+    /// The list constructor `:` is built-in syntax (Haskell 2010 §2.4: a
+    /// `reservedop`), so no declaration can introduce a constructor of
+    /// that name (GHC: "Illegal binding of an existing name: :"). Called
+    /// with the declared constructor operator still unread.
+    fn declares_no_cons(&self, name: &str) -> PResult<()> {
+        if name != ":" {
+            return Ok(());
+        }
+        let mut diag = self.err_here("Illegal binding of an existing name: :".to_string());
+        diag.notes.push(
+            "':' is the list constructor, which is built-in syntax like '[]' and '(,)': a \
+             'data' declaration cannot declare a constructor of that name. Any other \
+             operator that begins with a colon is free (':|', ':+:')."
+                .to_string(),
+        );
+        Err(diag)
+    }
+
+    /// One operand of an infix constructor declaration, or the fields of a
+    /// prefix one, as far as a `btype` goes: type atoms applied to each
+    /// other. A bare `as` ends it — it can only start the constructor's
+    /// external-name rename (`Int :+ Int as "plus"`).
+    fn parse_constr_btype(&mut self) -> PResult<Type> {
+        let mut ty = self.parse_type_atom()?;
+        while self.is_type_atom_start() && !matches!(self.peek(), Token::Ident(s) if s == "as") {
+            let arg = self.parse_type_atom()?;
+            ty = Type::App(Box::new(ty), Box::new(arg));
+        }
+        Ok(ty)
+    }
+
+    /// One operand of an infix constructor declaration: `btype | ! atype`
+    /// (Haskell 2010 §4.2.1), with its strictness flag.
+    fn parse_constr_operand(&mut self) -> PResult<(Type, bool)> {
+        if self.strictness_flag()? {
+            Ok((self.parse_type_atom()?, true))
+        } else {
+            Ok((self.parse_constr_btype()?, false))
+        }
+    }
+
+    /// The infix form of a constructor declaration, if one starts here:
+    /// `(btype | ! atype) conop (btype | ! atype)` — `a :+: b`, ``Int `Tag`
+    /// String``, `!Int :+ !Int`. `None`, with nothing consumed, when what
+    /// starts here is not followed by a constructor operator: it is the
+    /// prefix form (`Lit Int`, whose `Lit Int` reads as a type application
+    /// up to that point) or no constructor at all, which the prefix reader
+    /// reports.
+    fn parse_infix_constructor(&mut self) -> PResult<Option<InfixConstructor>> {
+        let save = self.checkpoint();
+        let Ok((left, left_strict)) = self.parse_constr_operand() else {
+            self.rewind(save);
+            return Ok(None);
+        };
+        let name = match self.conop_here() {
+            // `data T = Int M.:+ Int`: a declaration introduces a name of
+            // this module.
+            Some((name, _)) if crate::lexer::qualifier(&name).is_some() => {
+                return Err(self.qualified_binder_error(&name));
+            }
+            Some((name, len)) => {
+                self.declares_no_cons(&name)?;
+                for _ in 0..len {
+                    self.advance();
+                }
+                name
+            }
+            None => {
+                // `data T = Int +++ Int`: an operator stands where the
+                // constructor of an infix declaration would, and it is a
+                // variable operator (GHC: "Not a data constructor: '+++'").
+                // The `!` operator has its own explanation
+                // (`strictness_flag`).
+                if let Token::Operator(op) = self.peek().clone()
+                    && op != "!"
+                    && op != ".."
+                {
+                    let mut diag = self.err_here(format!("Not a data constructor: '{op}'"));
+                    diag.notes.push(format!(
+                        "between two types in a data declaration stands the constructor \
+                         being declared, and a constructor operator begins with a colon: \
+                         ':{op}' would be one. '{op}' is a variable operator — the name of a \
+                         function — which a 'data' declaration cannot introduce."
+                    ));
+                    return Err(diag);
+                }
+                // ``data T = Int `tag` Int``: likewise for a function name
+                // in backticks.
+                if self.at(&Token::Backtick)
+                    && let Token::Ident(name) = self.nth(1).token.clone()
+                    && self.nth(2).token == Token::Backtick
+                {
+                    let mut diag = self.err_here(format!("Not a data constructor: '{name}'"));
+                    diag.notes.push(format!(
+                        "between two types in a data declaration stands the constructor \
+                         being declared, and a constructor's name begins with a capital \
+                         letter. '{name}' is the name of a function, which a 'data' \
+                         declaration cannot introduce."
+                    ));
+                    return Err(diag);
+                }
+                self.rewind(save);
+                return Ok(None);
+            }
+        };
+        let (right, right_strict) = self.parse_constr_operand()?;
+        Ok(Some(InfixConstructor {
+            name,
+            fields: vec![left, right],
+            strict: vec![left_strict, right_strict],
+        }))
     }
 
     /// A type constructor's declared name: an ordinary `UpperIdent`, or a type
@@ -1287,7 +1477,34 @@ impl Parser {
                 }
             }
 
-        let name = self.expect_upper_ident()?;
+        // The infix form: the constructor stands between its two fields.
+        if let Some(InfixConstructor { name, fields, strict }) = self.parse_infix_constructor()? {
+            let external_name = self.parse_constructor_external_name(&name)?;
+            return Ok(Constructor {
+                name,
+                external_name,
+                fields: ConstructorFields::Positional(fields),
+                gadt_type: None,
+                existential_vars,
+                existential_constraints,
+                strict,
+                declared_infix: true,
+                fixity: None,
+            });
+        }
+
+        // The prefix form: `con` is an identifier or an operator in
+        // parentheses (`(:+:) Int Int`, `(:+) { re :: Int, im :: Int }`).
+        let name = match self.bare_paren_conop() {
+            Some(op) => {
+                self.advance();
+                self.declares_no_cons(&op)?;
+                self.advance();
+                self.advance();
+                op
+            }
+            None => self.expect_upper_ident()?,
+        };
 
         // Record syntax; the brace may open on a continuation line.
         if self.at(&Token::LeftBrace) {
@@ -1387,6 +1604,8 @@ impl Parser {
                 existential_vars,
                 existential_constraints,
                 strict,
+                declared_infix: false,
+                fixity: None,
             });
         }
 
@@ -1420,6 +1639,8 @@ impl Parser {
             existential_vars,
             existential_constraints,
             strict,
+            declared_infix: false,
+            fixity: None,
         })
     }
 
@@ -1528,11 +1749,9 @@ impl Parser {
 
     fn parse_newtype_decl(&mut self) -> PResult<Decl> {
         self.expect(&Token::Newtype)?;
-        let name_tok = self.cur();
-        let name = self.expect_upper_ident()?;
+        let (name, name_tok, mut type_vars) = self.parse_type_decl_head()?;
         self.declare(&name, DeclaredAs::Newtype, name_tok);
 
-        let mut type_vars = Vec::new();
         while let Token::Ident(v) = self.peek() {
             type_vars.push(v.clone());
             self.advance();
@@ -1555,10 +1774,16 @@ impl Parser {
         // past the line start like every other lookahead.
         let braced_con = matches!(self.peek(), Token::UpperIdent(_))
             && self.nth(1).token == Token::LeftBrace;
-        if let Token::UpperIdent(con) = self.peek().clone()
-            && (con == name || braced_con)
-        {
-            self.advance();
+        // An operator in parentheses is a constructor name and no type
+        // (`newtype Wrap = (:!) Int`), so it is settled here as well.
+        let settled = match self.peek().clone() {
+            Token::UpperIdent(con) if con == name || braced_con => Some((con, 1)),
+            _ => self.bare_paren_conop().filter(|op| op != ":").map(|op| (op, 3)),
+        };
+        if let Some((con, len)) = settled {
+            for _ in 0..len {
+                self.advance();
+            }
             con_name = Some(con);
             if self.at(&Token::LeftBrace) {
                 // Record form: exactly one selector (a newtype has exactly
@@ -1699,14 +1924,7 @@ impl Parser {
                 }
                 if let Token::UpperIdent(name) = self.peek().clone() {
                     self.advance();
-                    if self.at(&Token::LeftParen) {
-                        self.advance();
-                        self.expect(&Token::Operator("..".to_string()))?;
-                        self.expect(&Token::RightParen)?;
-                        items.push(ImportItem::TypeAll(name));
-                    } else {
-                        items.push(ImportItem::TypeOnly(name));
-                    }
+                    items.push(self.parse_import_type_item(name)?);
                 } else if self.at(&Token::LeftParen) {
                     // An operator item, `(&)` — the export list accepts
                     // this spelling, and the import (and hiding) lists
@@ -1726,7 +1944,16 @@ impl Parser {
                         }
                     };
                     self.expect(&Token::RightParen)?;
-                    items.push(ImportItem::Value(op));
+                    // An operator that begins with a colon names a TYPE
+                    // here — `(:+:)`, `(:+:)(..)`, `(:+:)((:*:))` — as a
+                    // capitalized name does: a constructor is imported
+                    // through its type, never by itself (Haskell 2010
+                    // §5.3.1; GHC reads the item the same way).
+                    if Self::is_type_operator(&op) {
+                        items.push(self.parse_import_type_item(op)?);
+                    } else {
+                        items.push(ImportItem::Value(op));
+                    }
                 } else {
                     let name = self.expect_ident()?;
                     items.push(ImportItem::Value(name));
@@ -1748,6 +1975,55 @@ impl Parser {
             module_path,
             items: ImportItems::All,
         })
+    }
+
+    /// The import item of the type or class `name`, whose name has just
+    /// been read: `T` (the type alone), `T(..)` (with everything that
+    /// belongs to it) or `T(A, (:+:), field)` (with the constructors,
+    /// fields or methods listed — an operator in parentheses).
+    fn parse_import_type_item(&mut self, name: String) -> PResult<ImportItem> {
+        if !self.at(&Token::LeftParen) {
+            return Ok(ImportItem::TypeOnly(name));
+        }
+        self.advance();
+        if matches!(self.peek(), Token::Operator(op) if op == "..") {
+            self.advance();
+            self.expect(&Token::RightParen)?;
+            return Ok(ImportItem::TypeAll(name));
+        }
+        let mut subs = Vec::new();
+        while !self.at(&Token::RightParen) {
+            match self.peek().clone() {
+                Token::Ident(n) | Token::UpperIdent(n) => {
+                    self.advance();
+                    subs.push(n);
+                }
+                Token::LeftParen => {
+                    self.advance();
+                    let Token::Operator(op) = self.peek().clone() else {
+                        return Err(self.err_expected("operator"));
+                    };
+                    self.advance();
+                    self.expect(&Token::RightParen)?;
+                    subs.push(op);
+                }
+                _ => {
+                    return Err(self.err_here(format!(
+                        "Expected '..' or the names of constructors, fields or methods of \
+                         '{name}' in its import item (e.g. '{name}(..)', '{name}(A, B)'), \
+                         found {}",
+                        self.peek()
+                    )));
+                }
+            }
+            if self.at(&Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&Token::RightParen)?;
+        Ok(ImportItem::TypeSome(name, subs))
     }
 
     /// The left-hand side of one declaration of a binding group, Haskell
@@ -1823,12 +2099,14 @@ impl Parser {
     /// ```
     ///
     /// and anything else that is a pattern is the left-hand side of a
-    /// pattern binding (`(lo, hi)`, `Just k`, `x : xs`). The operands of an
-    /// infix head are read by THE pattern parser (`parse_pattern`), so
-    /// they are whatever a pattern is — a constructor application groups
-    /// before the operator, a `:` chain belongs to the operand — and the
-    /// one operator the pattern parser does not take is the name being
-    /// defined. GHC decides the same way (`isFunLhs`): the head is a
+    /// pattern binding (`(lo, hi)`, `Just k`, `x : xs`, `a :+ b`, `(:+) a
+    /// b`). The operands of an infix head are read by THE pattern parser
+    /// (`parse_pattern`), so they are whatever a pattern is — a constructor
+    /// application groups before the operator, a chain of constructor
+    /// operators belongs to the operand — and the one operator the pattern
+    /// parser does not take is the name being defined: a VARIABLE operator
+    /// (a constructor operator defines nothing; a head whose only operators
+    /// are constructors is a pattern). GHC decides the same way (`isFunLhs`): the head is a
     /// function binding when a variable operator stands at its root, and a
     /// pattern otherwise.
     fn parse_lhs_inner(&mut self) -> PResult<DeclHead> {
@@ -1849,9 +2127,12 @@ impl Parser {
             }
             Token::LeftParen => {
                 // `(op) apat {apat}`: a `var` is an identifier or an
-                // operator in parentheses.
+                // operator in parentheses. A constructor operator in
+                // parentheses is no `var`: `(:+) a b = e` is the pattern
+                // binding of the constructor pattern, read below.
                 if let Token::Operator(op) = self.nth(1).token.clone()
                     && self.nth(2).token == Token::RightParen
+                    && self.paren_conop_here().is_none()
                 {
                     self.advance();
                     Self::definable_operator(&op).map_err(|msg| self.err_here(msg))?;
@@ -1951,20 +2232,15 @@ impl Parser {
             diag.notes.push(format!(
                 "the head of an infix definition is 'pattern operator pattern': ONE \
                  operator is being defined — here {} — and its operands are patterns, \
-                 whose only operators are constructor operators (':'). The further \
+                 whose only operators are constructor operators (':', ':+:'). The further \
                  operator {} leaves this head no reading.",
                 crate::fixity::op_display(&name),
                 self.peek(),
             ));
             return Err(Box::new(diag));
         }
-        let operand_cons = [
-            self.root_con_operator(start_tok, op_tok, false),
-            self.root_con_operator(right_tok, self.pos, true),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut operand_cons = self.con_operators(start_tok, op_tok, false);
+        operand_cons.extend(self.con_operators(right_tok, self.pos, true));
         Ok(DeclHead::Function(FunLhs {
             name,
             span: self.span_of(start_tok),
@@ -1985,36 +2261,29 @@ impl Parser {
     }
 
     /// Can a definition bind the operator `op`? Haskell 2010 §4.4.3 defines
-    /// a `varop`; an operator that starts with a colon is a constructor
-    /// (`:` itself, and every `:+`), which a `data` declaration introduces
-    /// and a pattern matches — never a function a binding defines. (GHC
-    /// reads `(:) a b = e` and `a :+ b = e` as pattern bindings; mata-ll's
-    /// patterns have no prefix `(:)` and no infix constructor but `:`,
-    /// which the pattern parser has taken before this is asked.) `..` is
-    /// reserved syntax (§2.4 `reservedop`).
+    /// a `varop`, and `..` is reserved syntax (§2.4 `reservedop`). (An
+    /// operator that starts with a colon is a constructor and never
+    /// arrives here: the pattern parser takes it as part of a pattern, so
+    /// `a :+ b = e` and `(:+) a b = e` are pattern bindings, as in GHC.)
     fn definable_operator(op: &str) -> Result<(), String> {
-        if op.starts_with(':') {
-            return Err(format!(
-                "'{op}' cannot be defined by an equation: an operator that starts with \
-                 ':' is a data constructor — a 'data' declaration introduces it and a \
-                 pattern matches it (GHC reads this head as a pattern). A function \
-                 operator starts with any other symbol character."
-            ));
-        }
         if op == ".." {
             return Err("'..' is reserved syntax and cannot be defined as an operator".to_string());
         }
         Ok(())
     }
 
-    /// The constructor operator at the root of the head operand spelled by
-    /// the tokens `from..to`, if the operand is an infix-constructor
-    /// pattern written WITHOUT parentheses (see `ast::HeadOperand`). The
-    /// pattern parser has taken exactly these tokens as one pattern, so an
-    /// operator among them outside every bracket is a constructor
-    /// operator of that pattern, and the first such is its root: pattern
-    /// operators nest to the right.
-    fn root_con_operator(&self, from: usize, to: usize, right: bool) -> Option<HeadOperand> {
+    /// The constructor operators of the head operand spelled by the tokens
+    /// `from..to` that stand outside every bracket: the operators of an
+    /// infix-constructor pattern written WITHOUT parentheses (see
+    /// `ast::HeadOperand`). The pattern parser has taken exactly these
+    /// tokens as one pattern, so an operator among them outside every
+    /// bracket is a constructor operator of that pattern's chain — and
+    /// EVERY one of them has to bind tighter than the operator being
+    /// defined for that operator to stand at the head's root (in `a :+ b
+    /// :* c +++ d` a loose `:+` takes `b :* c +++ d` for its right
+    /// operand, however tight `:*` is).
+    fn con_operators(&self, from: usize, to: usize, right: bool) -> Vec<HeadOperand> {
+        let mut out = Vec::new();
         let mut depth = 0usize;
         for i in from..to {
             match &self.tokens[i].token {
@@ -2022,13 +2291,25 @@ impl Parser {
                 Token::RightParen | Token::RightBracket | Token::RightBrace => {
                     depth = depth.saturating_sub(1)
                 }
-                Token::Operator(op) if depth == 0 && op.starts_with(':') => {
-                    return Some(HeadOperand { con: op.clone(), span: self.span_of(i), right });
+                Token::Operator(op) | Token::QualOperator(op)
+                    if depth == 0 && crate::lexer::unqualified(op).starts_with(':') =>
+                {
+                    out.push(HeadOperand { con: op.clone(), span: self.span_of(i), right });
+                }
+                // `` `Node` ``: the name between two backticks.
+                Token::UpperIdent(name) | Token::QualUpperIdent(name)
+                    if depth == 0
+                        && i > from
+                        && i + 1 < to
+                        && self.tokens[i - 1].token == Token::Backtick
+                        && self.tokens[i + 1].token == Token::Backtick =>
+                {
+                    out.push(HeadOperand { con: name.clone(), span: self.span_of(i - 1), right });
                 }
                 _ => {}
             }
         }
-        None
+        out
     }
 
     /// The source text of the tokens `from..to`, spaced as GHC prints a
@@ -2482,10 +2763,8 @@ impl Parser {
 
         // Plain type alias: `type Name a b = ...`
         if !self.at(&Token::Family) {
-            let name_tok = self.cur();
-            let name = self.expect_upper_ident()?;
+            let (name, name_tok, mut params) = self.parse_type_decl_head()?;
             self.declare(&name, DeclaredAs::Synonym, name_tok);
-            let mut params = Vec::new();
             while matches!(self.peek(), Token::Ident(_)) {
                 if let Token::Ident(p) = self.peek().clone() {
                     params.push(p);
@@ -2624,7 +2903,12 @@ impl Parser {
                 Token::Backtick => {
                     self.advance();
                     op_tok = self.cur();
-                    let s = self.expect_ident()?;
+                    // `op → varop | conop`: a function or a constructor
+                    // (``infixl 5 `Node` ``) in backticks.
+                    let s = match self.peek().clone() {
+                        Token::UpperIdent(s) => { self.advance(); s }
+                        _ => self.expect_ident()?,
+                    };
                     self.expect(&Token::Backtick)?;
                     s
                 }
@@ -2767,6 +3051,12 @@ impl Parser {
                 return Ok(vec![value(name.clone(), rhs)]);
             }
         }
+        let con_operator = match &pattern {
+            Pattern::OpChain(chain) => chain.rest.first().map(|(op, _)| op.name.clone()),
+            Pattern::Constructor { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+        .filter(|name| crate::lexer::unqualified(name).starts_with(':'));
         // The variables of a lazy sub-pattern are selected inside the
         // match's alternative, over the variable that stands for the
         // sub-pattern there, and leave it in the tuple like the others.
@@ -2820,7 +3110,7 @@ impl Parser {
             };
             decls.push(value(v.clone(), select));
         }
-        self.top_patterns.push(TopPattern { scrutinee: fresh, vars, text, span });
+        self.top_patterns.push(TopPattern { scrutinee: fresh, vars, text, span, con_operator });
         Ok(decls)
     }
 
@@ -2857,6 +3147,18 @@ impl Parser {
                          pattern can share a line, 'a, b :: T'.",
                         tp.text,
                     ));
+                    if let Some(op) = &tp.con_operator {
+                        diag.notes.push(format!(
+                            "'{op}' begins with a colon, so it names a data constructor: \
+                             this declaration matches the constructor pattern '{}' against \
+                             its right-hand side and binds the variables in it — it does \
+                             not define an operator '{op}' (GHC reads it the same way, and \
+                             reports 'Not in scope: data constructor' when no '{op}' is \
+                             declared). An operator a definition can bind begins with any \
+                             other symbol character.",
+                            tp.text,
+                        ));
+                    }
                     errors.push(diag);
                     continue;
                 };
@@ -3479,6 +3781,12 @@ impl Parser {
             Pattern::Constructor { args: ps, .. } | Pattern::Tuple(ps) => {
                 for p in ps {
                     self.take_lazy(p, out);
+                }
+            }
+            Pattern::OpChain(chain) => {
+                self.take_lazy(&mut chain.first, out);
+                for (_, operand) in &mut chain.rest {
+                    self.take_lazy(operand, out);
                 }
             }
             Pattern::Lazy { inner, text } => {
@@ -4853,6 +5161,15 @@ impl Parser {
                 if self.at(&Token::RightParen) {
                     // (op) — operator as function
                     self.advance();
+                    // A constructor operator in parentheses is the
+                    // constructor in prefix form, and takes record braces
+                    // like any other: `(:+) { re = 1, im = 2 }`.
+                    if crate::lexer::unqualified(&op).starts_with(':')
+                        && op != ":"
+                        && self.at(&Token::LeftBrace)
+                    {
+                        return self.parse_con_atom(op);
+                    }
                     return Ok(Expr::OpFunc(op));
                 }
                 // (op expr) — right section: \x -> x op expr. The
@@ -4935,7 +5252,8 @@ impl Parser {
 
         // (expr `name`) — backtick left section: \x -> expr `name` x
         if self.at(&Token::Backtick)
-            && let Token::Ident(_) | Token::QualIdent(_) = &self.nth(1).token
+            && let Token::Ident(_) | Token::QualIdent(_)
+                | Token::UpperIdent(_) | Token::QualUpperIdent(_) = &self.nth(1).token
             && self.nth(2).token == Token::Backtick
             && self.nth(3).token == Token::RightParen
         {
@@ -5515,7 +5833,7 @@ impl Parser {
                 Self::pg_irrefutable(inner)
             }
             Pattern::Tuple(ps) => ps.iter().all(Self::pg_irrefutable),
-            Pattern::Constructor { .. } | Pattern::LitPat(_) => false,
+            Pattern::Constructor { .. } | Pattern::LitPat(_) | Pattern::OpChain(_) => false,
             Pattern::Lazy { .. } => true,
         }
     }
@@ -5887,43 +6205,105 @@ impl Parser {
         self.guarded("pattern", Self::parse_pattern_inner)
     }
 
+    /// `pat → lpat qconop pat | lpat` (Haskell 2010 §3.17.1), read as the
+    /// flat chain it is written as: `lpat (qconop lpat)*`. How the chain
+    /// nests is a matter of the constructors' fixities — `a :+ b : rest`
+    /// groups by the fixities of `:+` and `:` — which module resolution
+    /// decides, exactly as for an expression chain (`Pattern::OpChain`).
+    /// The operators taken are the constructor operators (`conop_here`);
+    /// any other operator is left to the caller (it is the operator an
+    /// infix definition's head defines, or an error there).
     fn parse_pattern_inner(&mut self) -> PResult<Pattern> {
-        let lhs = if let Token::UpperIdent(name) | Token::QualUpperIdent(name) = self.peek().clone() {
-            self.advance();
+        let first = self.parse_pattern_operand()?;
+        let mut rest: Vec<(ChainOp, Pattern)> = Vec::new();
+        while let Some((name, len)) = self.conop_here() {
+            let span = self.span_of(self.cur());
+            for _ in 0..len {
+                self.advance();
+            }
+            let operand = self.parse_pattern_operand()?;
+            rest.push((ChainOp { name, span }, operand));
+        }
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        Ok(Pattern::OpChain(Box::new(PatChain { first, rest })))
+    }
+
+    /// The constructor operator at the current token, if one stands here:
+    /// its name as written and the number of tokens it spans. `conop →
+    /// consym | \`conid\`` (Haskell 2010 §3.2), bare or module-qualified: a
+    /// symbolic operator that begins with a colon (`:`, `:+:`, `M.:|`) or a
+    /// constructor name in backticks (`` `Node` ``, `` `M.Node` ``).
+    fn conop_here(&self) -> Option<(String, usize)> {
+        match self.peek() {
+            Token::Operator(op) | Token::QualOperator(op)
+                if crate::lexer::unqualified(op).starts_with(':') =>
+            {
+                Some((op.clone(), 1))
+            }
+            Token::Backtick => match (&self.nth(1).token, &self.nth(2).token) {
+                (Token::UpperIdent(name) | Token::QualUpperIdent(name), Token::Backtick) => {
+                    Some((name.clone(), 3))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The constructor operator of a parenthesised prefix use — `(:+:)`,
+    /// `(M.:|)` — when the next three tokens are one (`gcon → ( consym )`).
+    fn paren_conop_here(&self) -> Option<String> {
+        if self.at(&Token::LeftParen)
+            && let Token::Operator(op) | Token::QualOperator(op) = &self.nth(1).token
+            && crate::lexer::unqualified(op).starts_with(':')
+            && self.nth(2).token == Token::RightParen
+        {
+            return Some(op.clone());
+        }
+        None
+    }
+
+    /// One operand of a pattern chain: `lpat → apat | - (integer | float)
+    /// | gcon apat1 … apatk` — a constructor applied to atoms (the
+    /// constructor an identifier, or an operator in parentheses: `(:+:) a
+    /// b`), a negative literal (which `parse_pattern_atom` reads as the
+    /// literal it is), or an atom.
+    fn parse_pattern_operand(&mut self) -> PResult<Pattern> {
+        let con = match self.peek().clone() {
+            Token::UpperIdent(name) | Token::QualUpperIdent(name) => {
+                self.advance();
+                Some(name)
+            }
+            _ => match self.paren_conop_here() {
+                Some(op) => {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    Some(op)
+                }
+                None => None,
+            },
+        };
+        let pat = match con {
             // `True` and `False` take no arguments here (as they always
             // have): a following atom is the next pattern. Which entity
             // they denote is decided by import resolution, which turns the
             // Prelude's into Boolean literal patterns.
-            match name.as_str() {
-                "True" | "False" => Pattern::Constructor { name, args: vec![] },
-                _ => {
-                    let mut args = Vec::new();
-                    while self.is_pattern_atom_start() {
-                        args.push(self.parse_pattern_atom()?);
-                    }
-                    if args.is_empty() {
-                        Pattern::Constructor { name, args: vec![] }
-                    } else {
-                        Pattern::Constructor { name, args }
-                    }
+            Some(name) if name == "True" || name == "False" => {
+                Pattern::Constructor { name, args: vec![] }
+            }
+            Some(name) => {
+                let mut args = Vec::new();
+                while self.is_pattern_atom_start() {
+                    args.push(self.parse_pattern_atom()?);
                 }
+                Pattern::Constructor { name, args }
             }
-        } else {
-            self.parse_pattern_atom()?
+            None => self.parse_pattern_atom()?,
         };
-
-        // Check for infix cons pattern: x : xs
-        if let Token::Operator(ref op) = self.peek().clone()
-            && op == ":" {
-                self.advance();
-                let rhs = self.parse_pattern()?;
-                return Ok(Pattern::Constructor {
-                    name: ":".to_string(),
-                    args: vec![lhs, rhs],
-                });
-            }
-
-        Ok(lhs)
+        Ok(pat)
     }
 
     fn is_pattern_start(&self) -> bool {
@@ -6044,6 +6424,31 @@ impl Parser {
                 self.advance();
                 Ok(Pattern::LitPat(Literal::Str(s)))
             }
+            // A constructor operator in parentheses is the constructor
+            // (`gcon → ( consym )`); as an atom it takes no arguments.
+            Token::LeftParen if self.paren_conop_here().is_some() => {
+                let name = self.paren_conop_here().expect("checked by the guard");
+                self.advance();
+                self.advance();
+                self.advance();
+                Ok(Pattern::Constructor { name, args: vec![] })
+            }
+            // A variable operator in parentheses is a variable (`var → (
+            // varsym )`): `apply (<+>) a b = a <+> b` binds the parameter
+            // `<+>`, which the body uses as the operator it is.
+            Token::LeftParen
+                if matches!(&self.nth(1).token, Token::Operator(op) if op != "..")
+                    && self.nth(2).token == Token::RightParen =>
+            {
+                self.advance();
+                let Token::Operator(op) = self.peek().clone() else {
+                    unreachable!("checked by the guard")
+                };
+                self.bind_pattern_var(self.cur());
+                self.advance();
+                self.advance();
+                Ok(Pattern::Var(op))
+            }
             Token::LeftParen => {
                 self.advance();
                 if self.at(&Token::RightParen) {
@@ -6139,11 +6544,13 @@ impl Parser {
         }
     }
 
-    /// A name in operator position between backticks: a variable, bare or
-    /// qualified (``x `O.plus` y``, Haskell 2010 §3: `qop → qvarop`).
+    /// A name in operator position between backticks: a variable or a
+    /// constructor, bare or qualified (``x `O.plus` y``, ``l `Node` r``;
+    /// Haskell 2010 §3.2: `qop → qvarop | qconop`).
     fn expect_backtick_name(&mut self) -> PResult<String> {
         match self.peek().clone() {
-            Token::Ident(name) | Token::QualIdent(name) => {
+            Token::Ident(name) | Token::QualIdent(name)
+            | Token::UpperIdent(name) | Token::QualUpperIdent(name) => {
                 self.advance();
                 Ok(name)
             }

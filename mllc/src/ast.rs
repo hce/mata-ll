@@ -438,6 +438,9 @@ pub enum ImportItem {
     Value(String),
     TypeAll(String),
     TypeOnly(String),
+    /// `T(A, (:+:), field)`: the type or class with the listed
+    /// constructors, fields or methods (Haskell 2010 §5.3.1).
+    TypeSome(String, Vec<String>),
 }
 
 /// A single clause of a function definition (pattern matching).
@@ -471,8 +474,9 @@ pub struct Clause {
     pub operand_cons: Vec<HeadOperand>,
 }
 
-/// An operand of an infix definition head that is itself an
-/// UNPARENTHESISED infix-constructor pattern: the `x : xs` of
+/// A constructor operator of an operand of an infix definition head that
+/// is an UNPARENTHESISED infix-constructor pattern (one entry per operator
+/// of the operand's chain): the `x : xs` of
 /// `x : xs +++ ys = …`. Haskell 2010 §4.4.3 writes the head `pat varop
 /// pat`, and which of the head's operators is the `varop` at its root is
 /// a question of fixity: GHC reads the head as one infix expression and
@@ -486,7 +490,7 @@ pub struct Clause {
 /// another module), runs the check (`Rename::check_head_operands`).
 #[derive(Debug, Clone)]
 pub struct HeadOperand {
-    /// The constructor operator at the operand's root, as written.
+    /// A constructor operator of the operand's chain, as written.
     pub con: String,
     /// Where that operator stands.
     pub span: Span,
@@ -685,6 +689,28 @@ pub enum Pattern {
     /// pattern binding has (`Parser::take_lazy_patterns`). No stage after
     /// the parser sees one.
     Lazy { inner: Box<Pattern>, text: String },
+    /// An infix pattern as the source wrote it: `p (conop p)*` with at
+    /// least one constructor operator (`x : xs`, `a :+: b :*: c`, ``l `Node`
+    /// r``) — operands and operators in order, NOT yet grouped. Haskell 2010 §3.17.1 gives a pattern the
+    /// same infix grammar as an expression (`lpat qconop pat`, resolved by
+    /// fixity, §10.6), and how `a :+ b : rest` nests depends on the fixity
+    /// of the constructor each operator denotes — which, as for
+    /// `Expr::OpChain`, only module resolution knows. Resolution groups
+    /// every chain into `Constructor` nodes (`fixity::group`, the grouping
+    /// expression chains go through); no chain reaches the type checker.
+    OpChain(Box<PatChain>),
+}
+
+/// The body of `Pattern::OpChain`, shaped like `OpChain`. An operand
+/// carries no prefix minus: a negative literal (`lpat → - (integer |
+/// float)`) is a literal pattern, whatever stands next to it — GHC resolves
+/// the fixity of a pattern's constructor operators only, so `n :+ -1` is a
+/// pattern under any fixity of `:+`, where the expression `n :+ -1` is a
+/// precedence error.
+#[derive(Debug, Clone)]
+pub struct PatChain {
+    pub first: Pattern,
+    pub rest: Vec<(ChainOp, Pattern)>,
 }
 
 impl Pattern {
@@ -712,6 +738,12 @@ impl Pattern {
             Pattern::As(n, inner) => {
                 f(n);
                 inner.for_each_var(f);
+            }
+            Pattern::OpChain(chain) => {
+                chain.first.for_each_var(f);
+                for (_, operand) in &chain.rest {
+                    operand.for_each_var(f);
+                }
             }
         }
     }
@@ -1145,7 +1177,7 @@ pub enum Type {
     /// An infix type as the source wrote it (`f :+: g :*: h`): operands and
     /// type operators in order, not yet grouped. Like `Expr::OpChain`, it
     /// is grouped by module resolution, which knows the type each operator
-    /// names in the module's scope (`fixity::group_types`); no chain reaches
+    /// names in the module's scope (`fixity::group`); no chain reaches
     /// the type checker.
     OpChain {
         first: Box<Type>,
@@ -1201,6 +1233,29 @@ pub struct Constructor {
     /// before the value exists. Empty for a constructor without strict
     /// fields.
     pub strict: Vec<bool>,
+    /// The declaration wrote the constructor between its two fields —
+    /// `a :+: b`, ``Int `Tag` String`` (Haskell 2010 §4.2.1 `btype conop
+    /// btype`) — instead of in front of them (`(:+:) a b`, `Tag Int
+    /// String`). The two forms declare the same constructor; the one thing
+    /// that reads the difference is derived `Show` (§11.4: a constructor
+    /// DECLARED infix is shown infix).
+    pub declared_infix: bool,
+    /// The constructor's declared fixity as an operator: what its module's
+    /// fixity declaration for the name says, `None` without one (the
+    /// constructor is then `infixl 9`, `operator_fixity`). Filled in by
+    /// import resolution from the table infix chains are grouped by
+    /// (`modules::Rename::constructor`), so a derived `Show` parenthesises
+    /// by the fixity expressions and patterns are read with — the defining
+    /// module's, wherever the value is shown.
+    pub fixity: Option<(Assoc, u8)>,
+}
+
+impl Constructor {
+    /// The fixity of the constructor used as an operator (Haskell 2010
+    /// §4.4.2: `infixl 9` without a declaration).
+    pub fn operator_fixity(&self) -> (Assoc, u8) {
+        self.fixity.unwrap_or((Assoc::Left, 9))
+    }
 }
 
 impl Constructor {

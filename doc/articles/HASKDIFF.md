@@ -420,7 +420,7 @@ never replaces, or is replaced by, the compiler's; names that differ
 only in a prime and the text `_prime` (`y'`, `y_prime`), or operators
 that differ in any character (`<.>`, `<->`), stay apart.
 
-## Fixity belongs to the operator, as in GHC; where it can be declared is narrower
+## Fixity belongs to the operator, as in GHC
 
 An operator occurrence groups by the fixity of what it denotes in the
 module that wrote it: a local binder — a parameter used in backticks, an
@@ -431,17 +431,40 @@ imported operator has the fixity its defining module declared, and an
 operator another module keeps private, or that an import leaves out,
 has no influence on an operator of the same spelling. A fixity
 declaration for an operator the module does not define is rejected.
-All of this is GHC's behaviour. What differs is where a declaration
-may stand and what can carry one:
+A fixity declaration stands where GHC lets it stand — at the top
+level, in a class body for the class's methods, in a `where` or `let`
+group for the group's own bindings — and names what GHC lets it name: a
+function or operator, a constructor operator (`infixl 6 :+:`, ``infixl
+5 `Node` ``) or a type operator, and one declaration covers the
+constructor and the type of the same spelling the module declares
+(`data f :*: g = f :*: g` under one `infixr 6 :*:`). Expression chains,
+pattern chains (`a :+ b : rest`) and type chains (`f :+: g :*: h`) are
+grouped by one algorithm, and two operators of one precedence that do
+not chain are the same precedence error in all three. All of this is
+GHC's behaviour.
 
-- A fixity declaration stands where GHC lets it stand — at the top
-  level, in a class body for the class's methods, in a `where` or `let`
-  group for the group's own bindings — with one exception: it names
-  variables only. Constructor operators other than `:` do not exist, so
-  there is none to declare a fixity for.
-- A chain of infix type operators is grouped without the conflict
-  check value operators get: an `infix` type operator nests rightward
-  where GHC rejects the chain.
+## Constructor operators: as in GHC, with two gaps in what reads them
+
+A constructor operator — a constructor with a symbolic name (`:+:`,
+which begins with a colon) or an alphanumeric one written in backticks
+(`` `Node` ``) — is an ordinary constructor: it is declared between its
+two fields (`data E = E :+: E`, ``data T = Int `Tag` String``, with
+`!` on either operand) or in prefix form (`(:+:) E E`, `(:+) { re ::
+Int, im :: Int }`, `(:+:) :: E -> E -> E` in GADT syntax), applied and
+matched infix and prefix, used in sections and as a value, imported
+and exported through its type (`T(..)`, `T((:+:))`), and written
+qualified (`M.:+:`, `` `M.Node` ``). A derived `Show` writes it as GHC's
+does (Haskell 2010 §11.4): infix when the declaration is infix, both
+operands one above the constructor's precedence whatever its
+associativity, the whole in parentheses above that precedence
+(`showsPrec`); a symbolic constructor declared in prefix or record form
+is shown as `(:+) 1 2` and `(:+) {re = 1, im = 2}`. What differs:
+
+- The Generics substrate reflects a constructor's name (`conName` is
+  `":+:"`), arity and record flag; it has no `conFixity`.
+- A signature for a constructor (`(:+) :: Int -> Int -> T` at the top
+  level) is reported as a signature without a definition, where GHC
+  says "Invalid data constructor in type signature".
 
 ## HashMap, Data.Map, and Data.Set
 
@@ -749,11 +772,15 @@ in the program's own module.
 ## Type operators
 
 Infix type operators whose names begin with `:` are supported, both in
-declarations (`data (:+:) a b = L1 a | R1 b`) and in use (`f :+: g`, or
+declarations — prefix (`data (:+:) a b = L1 a | R1 b`) or infix (`data
+a :+: b = L1 a | R1 b`, `data (f :*: g) p = …`, `type a :-> b = a ->
+b`, `newtype a :~> b = Nat (a -> b)`) — and in use (`f :+: g`, or
 the prefix `(:+:) f g`), grouping by the fixity declared for the type the operator names in the
-using module's scope (as for value operators). This exists chiefly for the generic
+using module's scope (as for value operators, with the same error for
+two operators of one precedence that do not chain). This exists chiefly for the generic
 representation combinators (`:+:`, `:*:`). Non-`:` type operators (a
-`TypeOperators`-style `data a + b`) are not supported.
+`TypeOperators`-style `data a + b`) are not supported, and a class is
+declared in prefix form.
 
 ## Strictness annotations: `~p`, `!p` and `!T` as in GHC; `UNPACK` and `StrictData` are not
 

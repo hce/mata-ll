@@ -18,7 +18,7 @@ Everything is orchestrated by `mllc/src/lib.rs:compile`. The stages, in order:
 | # | Stage | Entry point | Input → Output |
 |---|-------|-------------|----------------|
 | 1 | Lex | `lexer::lex` | source text → `Vec<Token>` |
-| 2 | Parse | `parser::parse` | tokens → `ast::Module` (infix expressions still flat: `Expr::OpChain`, `Expr::Section`, `Type::OpChain`) |
+| 2 | Parse | `parser::parse` | tokens → `ast::Module` (infix expressions, patterns and types still flat: `Expr::OpChain`, `Expr::Section`, `Pattern::OpChain`, `Type::OpChain`) |
 | 3 | Resolve imports | `modules::ModuleLoader::resolve_imports` | module → module (imported decls merged, every reference bound to a canonical name — the program's in its module's scope, the compiler's own to their Prelude entities —, operator chains grouped; see §9) |
 | 4 | Prepend prelude | `parse_prelude` + merge in `compile` | → single `ast::Module` |
 | 5 | Desugar do-notation | `desugar::desugar_module` | AST → AST |
@@ -468,6 +468,21 @@ Order matters because later passes depend on earlier registrations:
   other). The skolems are demoted back to the flexible variables once
   all clauses are checked (`demote_skolems`), so generalization, the
   dictionary convention and the monomorphizer see ordinary variables.
+- **Derived `Show` and constructor fixity.** A `Constructor` carries
+  how it was declared (`declared_infix`: `a :+: b`, ``Int `Tag` String``)
+  and its declared fixity (`fixity`, filled in by `Rename::constructor`
+  from `ModuleLoader::fixities` — the table chains are grouped by, under
+  the constructor's canonical name, so it is the defining module's
+  wherever the type is shown). `derive.rs::show_form` turns the two into
+  the form §11.4 prescribes: infix with both operands at `prec + 1`, or
+  prefix with a symbolic name in parentheses. The derived `showsPrec`
+  is the runtime string rule (`__mll_shows_prec d (show x) s`) for every
+  constructor that rule can read — one shown as a capitalised name — and
+  for a type with operator constructors a `case` on the constructor in
+  front of it: `if d > p then "(" <> show x <> ")" <> s else show x <>
+  s`, `p` the constructor's precedence (10 for a symbolic one shown
+  prefix). A type without operator constructors gets the code it always
+  got.
 - **Deriving** (`typechecker/derive.rs`) — auto-generates `Show`/`Eq`/etc.
   A derived instance is registered like a written one: with GHC's derived
   context (`derived_context` — the class at each type parameter that
@@ -1443,7 +1458,8 @@ apart is done entirely in `modules.rs`, before the merge
   operator, an imported one and the Prelude's can share a spelling. So
   `parser.rs` returns every infix expression as a flat chain
   (`Expr::OpChain`: operands, operators and prefix minuses in source
-  order; `Expr::Section`; `Type::OpChain` for `:`-operators in types).
+  order; `Expr::Section`; `Pattern::OpChain` for the constructor
+  operators of a pattern; `Type::OpChain` for `:`-operators in types).
   A `-` is read only there, as a chain operand's prefix minus
   (`parse_chain_operand`): Haskell has no negative literal, so `-N` is
   never an argument atom — `f -1` is `f - 1`, `x -3` is `x - 3`, and a
@@ -1471,6 +1487,30 @@ apart is done entirely in `modules.rs`, before the merge
   strictness rows, the top-level definition of that name), while a
   variable reference is resolved by scope in every stage — so a local
   `<+>` or a local `+` shadows the outer one everywhere by construction.
+  A CONSTRUCTOR operator — `:+:`, a backticked `Node`; `Rename::op_ref`
+  binds an operator-position name in the constructor namespace when its
+  name part is spelled like a constructor — is written into the grouped
+  tree as the application `App(App(Con c, a), b)` as well
+  (`fixity::Op::constructor`), and `(:+:)` as a value as `Con c`: a
+  constructor operator is a constructor whose name is symbolic or which
+  is written infix, so its uses are the node every later stage already
+  reads as construction (saturation, partial application, strict fields
+  in `strict_fields.rs`, the WHNF claim, newtype erasure). No stage
+  after resolution has an infix form of constructor application to
+  classify, and none classifies a constructor by the shape of its name;
+  the list's `:` alone stays `InfixApp`/`OpFunc`, the operator those
+  stages know natively. `fixity::group` is generic over what a chain is
+  a chain of (`fixity::Chain`: `Expr`, `Pattern`, `Type`), so the three
+  kinds of chain share the grouping and its conflict diagnostics: a
+  pattern chain's nodes are `Pattern::Constructor`, a type chain's type
+  applications. The pattern parser (`parse_pattern_inner`) takes the
+  constructor operators (`conop_here`) into the chain and leaves every
+  other operator to its caller — at a declaration head that operator is
+  the one being defined (`parse_lhs_inner`), and each constructor
+  operator of an unparenthesised operand is checked against its fixity
+  (`ast::HeadOperand`, `Rename::check_head_operands`). A negative
+  literal is one pattern operand (GHC resolves the fixity of a
+  pattern's constructor operators only).
   A chain with an operator bound to a scope-error placeholder is replaced
   by that placeholder, so no grouping is chosen for a name that denotes
   nothing. `fixity.rs` holds the grouping itself (Haskell 2010 §10.6,

@@ -1363,3 +1363,36 @@ fn lazy_pattern_failure_is_raised_where_a_variable_is_demanded() {
         ),
     ]);
 }
+
+// A strict operand of an infix constructor declaration (`!Int :! Int`) is
+// a strict field: every way the constructor operator is applied — infix,
+// in a section, prefix, first-class — evaluates it. The accepting side is
+// constructor_operators.mll.
+#[test]
+fn strict_operand_of_an_infix_constructor_is_evaluated_by_every_construction() {
+    let decl = "data S = !Int :! Int\nsndS :: S -> Int\nsndS (_ :! b) = b\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n";
+    let cases: Vec<String> = [
+        "  print (sndS (error \"was evaluated\" :! 2))\n",
+        "  print (map sndS (map (error \"was evaluated\" :!) [1]))\n",
+        "  print (sndS ((:!) (error \"was evaluated\") 2))\n",
+        "  print (map sndS (zipWith (:!) [error \"was evaluated\"] [1]))\n",
+        "  print (sndS ((:! 2) (error \"was evaluated\")))\n",
+    ]
+    .iter()
+    .map(|stmt| format!("{decl}{stmt}"))
+    .collect();
+    let cases: Vec<(&str, &str)> = cases.iter().map(|c| (c.as_str(), "was evaluated")).collect();
+    expect_raise_after_before(&cases);
+}
+
+// The lazy operand of the same constructor is not evaluated, and a failed
+// lazy infix pattern names the pattern as it is written.
+#[test]
+fn lazy_operand_and_lazy_infix_pattern_of_a_constructor_operator() {
+    expect_raise_after_before(&[
+        (
+            "data S = !Int :! Int\nfstS :: S -> Int\nfstS (a :! _) = a\ndata P = Int :& Int | PNil\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  print (fstS (1 :! error \"lazy operand\"))\n  print ((\\ ~(a :& _) -> a) PNil)\n",
+            "Non-exhaustive patterns in a :& _",
+        ),
+    ]);
+}

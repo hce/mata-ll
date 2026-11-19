@@ -65,6 +65,7 @@ excluded_reason() {
         cases/constructor_shadowing_json) echo "JSON FFI library";;
         cases/derive_fromjson)           echo "JSON FFI library";;
         cases/derive_generic)            echo "mata-ll Generics substrate (Data.Generics is not GHC's)";;
+        cases/constructor_operators_derives) echo "Generics substrate + JSON FFI library";;
         cases/derive_tojson)             echo "JSON FFI library";;
         cases/error_forces_message)      echo "imports LString (Lua string FFI)";;
         cases/exitvalue_prelude)         echo "ExitValue/exit (Lua process control)";;
@@ -206,6 +207,7 @@ excluded_reason() {
         cases/FixityByName)              echo "helper module (twinned for import, no main)";;
         cases/FixityPow)                 echo "helper module (twinned for import, no main)";;
         cases/FixityTypeOps)             echo "helper module (twinned for import, no main)";;
+        cases/ConOpDefs)                 echo "helper module (twinned for import, no main)";;
 
         *) : ;;
     esac
@@ -316,7 +318,7 @@ make_twin() { # $1 = source .mll, $2 = output .hs
 }
 
 # Helper modules must be importable by name from the twin directory.
-for helper in DiamondLeaf DiamondMid DiamondShared DiamondWest DiamondEast ExportHelper FixityOps OpsExports AliasCtor QualOps ReexInner ReexUmbrella ReexSelf ReexOuter ReexAlias PrivateHelperLib ScopeInner ScopeLeak ScopeMid ScopeLeft ScopeRight ScopeTake ScopeCfgA ScopeCfgB ScopeStack DesugarOwn NamesA NamesA_b FixityInner FixityOuter FixityPrivate FixityListed FixityHidden FixityQual FixityClass FixityUmbrella FixityByName FixityPow FixityTypeOps EntConA EntConB EntClassA EntClassB EntFieldA EntFieldB EntListA EntListB; do
+for helper in DiamondLeaf DiamondMid DiamondShared DiamondWest DiamondEast ExportHelper FixityOps OpsExports AliasCtor QualOps ReexInner ReexUmbrella ReexSelf ReexOuter ReexAlias PrivateHelperLib ScopeInner ScopeLeak ScopeMid ScopeLeft ScopeRight ScopeTake ScopeCfgA ScopeCfgB ScopeStack DesugarOwn NamesA NamesA_b FixityInner FixityOuter FixityPrivate FixityListed FixityHidden FixityQual FixityClass FixityUmbrella FixityByName FixityPow FixityTypeOps ConOpDefs EntConA EntConB EntClassA EntClassB EntFieldA EntFieldB EntListA EntListB; do
     make_twin "$tests/cases/$helper.mll" "$gen/$helper.hs"
 done
 

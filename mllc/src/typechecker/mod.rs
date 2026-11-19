@@ -3147,6 +3147,8 @@ impl Checker {
                                 existential_vars: vec![],
                                 existential_constraints: vec![],
                                 strict: vec![],
+                                declared_infix: false,
+                                fixity: None,
                             };
                             let derived = self.derive_instance(
                                 class, name, type_vars, std::slice::from_ref(&con));

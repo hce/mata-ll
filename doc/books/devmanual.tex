@@ -179,15 +179,21 @@ symbol characters.
 %----------------------------------------------------------------------
 \subsection{Parser (\texttt{mllc/src/parser.rs})}
 
-A hand-written recursive-descent parser with operator-precedence climbing for
-infix expressions.  Fixity is tracked in a \texttt{HashMap<String, (Assoc, u8)>}
-seeded before parsing from a token scan of the module's own
-\texttt{infixl}/\texttt{infixr}/\texttt{infix} declarations (a declaration
-governs the whole module, including earlier uses) plus the fixities the module
-loader collects from imports and the implicit Prelude --- fixity travels with
-an import, as in GHC.  Same-precedence chains are rejected when an operator is
-non-associative or the associativities disagree (the GHC precedence-parsing
-rule), so \texttt{a == b == c} is a parse error.
+A hand-written recursive-descent parser.  It does \emph{not} group infix
+chains: an infix expression, an infix pattern (\texttt{x : xs},
+\texttt{a :+: b}) and an infix type are returned flat
+(\texttt{Expr::OpChain}, \texttt{Pattern::OpChain}, \texttt{Type::OpChain}),
+because how a chain nests depends on the fixity of the entity each operator
+denotes, and a name is bound to its entity only by module resolution.
+\texttt{modules.rs} groups every chain where it binds the chain's operators
+(\texttt{fixity::group}, one precedence-climbing pass generic over the three
+kinds of chain), under the fixities recorded per canonical name --- a
+declaration governs its whole module, and fixity travels with an import, as in
+GHC.  Same-precedence chains are rejected when an operator is non-associative
+or the associativities disagree (the GHC precedence-parsing rule), so
+\texttt{a == b == c} is a parse error.  A constructor operator
+(\texttt{:+:}, a constructor in backticks) is grouped like any operator and
+written into the tree as the ordinary constructor application.
 
 Layout handling is Haskell 2010 \S10.3 as one property of the token stream.
 The parser keeps the innermost layout context (\texttt{Layout}): the column of

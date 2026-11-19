@@ -149,6 +149,28 @@ column (the same continuation rule application arguments use):
 Chained updates may also break the line between braces, matching
 GHC's postfix grammar.
 
+A constructor may be an operator (Haskell 2010 §4.2.1 `constr → btype
+conop btype`): a symbolic name that begins with a colon, or an
+alphanumeric name written in backticks, declared between its two fields
+or in prefix form:
+
+    infixl 6 :+:
+    infixr 5 :&
+    data Expr = Lit Int | Expr :+: Expr | Neg Expr
+    data Pair a b = a :& b
+    data T = Int `Tag` String | (:%) Int Int | (:@) { re :: Int, im :: Int }
+    data Strict = !Int :! !Int
+
+It is a constructor like every other — the same runtime
+representation, strict in the operands flagged `!`, declared in GADT
+syntax as `(:+:) :: Expr -> Expr -> Expr` — written infix (`Lit 1 :+:
+Lit 2`, ``3 `Tag` "t"``, in a section `(:+: Lit 0)`) or prefix (`(:+:)
+a b`, `zipWith (:&) xs ys`, `(:@) { re = 1, im = 2 }`), in expressions
+and in patterns, and any two-argument constructor may be written in
+backticks (``1 `P` 2``, ``a `P` b ->``). A constructor operator has
+the fixity its module declares for it (`infixl 9` without a
+declaration); see "Operator fixity declarations".
+
 And also newtype:
 
     newtype A = A Int
@@ -1285,7 +1307,10 @@ bottom with the partial-function fallback past the last.
 A PATTERN BINDING `pat = e` (Haskell 2010 §4.4.3.2) takes any pattern,
 at the top level and in `let`, do-`let` and `where` groups: `(lo, hi) =
 (1, 9)`, `Just k = lookup …`, `[p, q] = …`, `x : xs = …`, `whole@(a, _)
-= …`, with guards and a `where` block like any right-hand side. The
+= …`, `a :+: b = …`, `(:+:) a b = …`, with guards and a `where` block
+like any right-hand side (a declaration whose head has a constructor
+operator and no other is a pattern binding — an operator that begins
+with a colon is never defined by an equation). The
 variables are in scope for the right-hand side itself and for the
 sibling bindings. The binding is lazy: the match happens when one of
 its variables is first demanded — the whole pattern at once — and never
@@ -1295,6 +1320,20 @@ variable of the pattern needs its type signature, like every top-level
 binding (`lo, hi :: Int`), and the signature has no class context (GHC:
 "Overloaded signature conflicts with monomorphism restriction"). Class
 and instance bodies take no pattern bindings.
+
+AN INFIX PATTERN `p1 conop p2` (Haskell 2010 §3.17.1) matches the
+constructor operator `conop` — the list's `:`, a symbolic constructor
+(`a :+: b`, qualified `a M.:+: b`) or a constructor in backticks (``l
+`Node` r``) — and a chain of them groups by the constructors' fixities
+exactly as an expression chain does: under `infixl 6 :+:`, `infixl 7
+:*:` the pattern `a :+: b :*: c` is `a :+: (b :*: c)`, under `infixr 5
+:&` `a :& b :& _` is `a :& (b :& _)`, `n :> x : rest` groups by the
+fixities of `:>` and `:`, and two constructors of one precedence that
+do not chain are the precedence error of the expression. A negative
+literal is an operand of its own under any fixity (`n := -1`). The
+prefix form is a pattern as well (`(:+:) a b`, `(:) x xs`). An operator
+in parentheses that is not a constructor is a VARIABLE pattern: `apply
+(<+>) a b = a <+> b` binds the parameter `<+>`.
 
 A LAZY PATTERN `~p` (Haskell 2010 §3.17.2) matches without looking:
 the match always succeeds, the variables of `p` are bound to what
@@ -1985,7 +2024,10 @@ spelling:
 
 - A declaration governs the whole module, including uses that precede
   it textually. It must name an operator the same module defines — a
-  function, a class method, a record field or a type operator;
+  function, a class method, a record field, a constructor (`infixl 6
+  :+:`, ``infixl 5 `Node` ``) or a type operator, and it covers the
+  constructor and the type of one spelling together (`data f :*: g = f
+  :*: g`);
   a declaration for an imported or Prelude operator, or for a name
   defined nowhere, is rejected, as in GHC.
 - Every occurrence groups by the fixity of what it denotes in the
@@ -2074,7 +2116,16 @@ Lists and tuples separate with `,` and no space (`show [1,2]` is
 `"[1,2]"`, `show (1,2)` is `"(1,2)"`); record constructors show in
 record syntax (`P {px = 1, py = "s"}`, fields at precedence 0);
 positional constructor fields parenthesize at argument precedence
-(`Just (-1)`). `Number` (Double) uses GHC's shortest-identifying-digits
+(`Just (-1)`). A constructor DECLARED infix shows infix, as Haskell
+2010 §11.4 defines it: `showsPrec d (l :+: r)` under `infixl 6 :+:` is
+`showParen (d > 6) (showsPrec 7 l . showString " :+: " . showsPrec 7
+r)` — both operands one above the constructor's precedence, whatever
+its associativity, so an `infixr 5 :&` chain prints `1 :& ("x" :&
+True)`; a constructor declared in backticks prints in backticks (``3
+`Tag` "t"``), a prefix-declared one written infix prints prefix (`P 1
+2`), and a symbolic constructor declared prefix or as a record prints
+`(:%) 1 2` and `(:@) {re = 1, im = 2}`. The fixity is the defining
+module's, wherever the value is shown. `Number` (Double) uses GHC's shortest-identifying-digits
 algorithm (a port of GHC's `floatToDigits`) with GHC's layout:
 positional inside `[0.1, 10^7)` with a mandatory `.0` for integral
 values (`show 3.0` is `"3.0"`), `d.ddde<exp>` outside (`show 0.01` is
