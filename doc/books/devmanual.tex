@@ -318,6 +318,37 @@ Key capabilities:
         \texttt{LuaDict}
 \end{itemize}
 
+\paragraph{Source positions.}
+Every expression of the program can say where it begins, and so can every
+pattern that can refuse a type: that is the \emph{position invariant}. A
+position is the line and column of a first token, kept in the tree as a
+transparent wrapper (\texttt{Expr::Spanned}, \texttt{Pattern::Spanned}).
+The parser marks every expression atom at the one place atoms are read
+(\texttt{parse\_expr\_atom\_dotted}) and every constructor, literal, tuple,
+list, record and infix pattern (\texttt{Pattern::at}; a variable or wildcard
+matches at every type and stays bare).  A compound expression begins where
+its leftmost atom does (\texttt{Expr::start}), so applications and the nodes
+fixity grouping builds need no marker; an operator's own position is
+\texttt{InfixApp::op\_at}, a pattern chain's operands carry theirs through
+grouping (\texttt{PatChain::starts}), and a local binding knows its equation
+and its signature line (\texttt{LocalDef::span}, \texttt{sig\_span}).  A node
+a lowering synthesises wraps marked source nodes or is marked with the
+position of the construct it stands for.
+
+The checker reports an error at the innermost expression or pattern whose
+check failed.  \texttt{Checker::error\_span} holds that position;
+\texttt{blame} sets it only while it is unset, so the deepest node wins.
+\texttt{infer\_expr}, \texttt{check\_expr\_typed} and
+\texttt{check\_pattern} blame the node they were given, and a rule that knows
+which part is at fault --- an application its argument, an \texttt{if} or a
+guard its condition --- blames that part first.  A class constraint is
+reported where it arose (\texttt{arising\_at}: the operator, the literal).
+The markers are taken off without a recursion level
+(\texttt{enter\_marked}) and are absent from the typed tree: generated code
+cannot depend on them.  A pass that inspects an AST shape before the checker
+looks under them with \texttt{Expr::unspanned} /
+\texttt{Pattern::unspanned}.
+
 A case without alternatives (\texttt{case v of \{\}}) never leaves the checker
 as such.  \texttt{check\_case} types it as written, and at the end of
 \texttt{check\_function} --- after the linear usage check, which must see that

@@ -1531,3 +1531,36 @@ the FFI trust boundary:
 Because the only accept-direction difference is the operationally-sound
 lazy-`let` case, there is **no remaining accept-direction gap** where a
 double-use or a leak slips past the checker.
+
+## Diagnostics name GHC's position, with three differences
+
+A type error is reported at the expression or pattern it is in, as `line:col`
+of that node's first token, and where both compilers find the same node
+inconsistent the position is GHC's: the wrong literal of `Just "a" -> …`,
+the guard that is no `Bool`, the argument that does not fit, the operator a
+missing instance arises from ("No instance for 'Num Bool'" at the `+`), the
+`do` statement that is no action of the block's monad. Three things differ:
+
+- **mata-ll reports the argument, GHC what is wrong inside it.** GHC checks
+  an argument against the function's parameter type and descends into it:
+  `not (negate n)` with `n :: Int` is reported at `n`. mata-ll infers the
+  argument's type and compares, so it reports the argument — the `negate
+  n`. (Parentheses are looked through in both: `not (n)` is reported at
+  `n`.) The same holds for a local equation against its signature: GHC
+  reports the pattern or expression that contradicts the signature,
+  mata-ll the equation. Forms that are checked in both compilers agree: a
+  lambda against a known function type (its patterns), the branches of an
+  `if` or `case`, the body of a `let`, a tuple's components, a clause
+  body.
+- **A type has no positions.** An unknown type name or a kind error in a
+  local signature is reported at the signature's line (GHC: at the type
+  name); in a top-level signature or a data declaration it is reported
+  with its context ("in the type signature for 'f'") and no position.
+- **A tab is one column.** The lexer counts a tab as one character and the
+  excerpt prints it as one space, so the position and the caret under it
+  agree; GHC advances to the next multiple of eight and reports a larger
+  column for whatever follows a tab.
+
+One mistake is still reported once per constraint it leaves unsolved: `3 +
+4` as a statement of an `IO` block gives "No instance for 'Num (IO ())'"
+at the `3`, the `+` and the `4`, where GHC reports the first.

@@ -8278,12 +8278,13 @@ main = print (minBound :: Pair)
     ]);
 }
 
-// A "No instance" from a wanted constraint is reported at the statement
-// the constraint arose in — the do-statement, let/where body, case or
-// guard body (`Expr::Spanned`) — not at the enclosing binding's head
-// (review N14: every such error pointed at `main = do`). The wanted
-// carries the statement span it was emitted under; the binding span is
-// the fallback for a constraint outside any statement.
+// A "No instance" from a wanted constraint is reported where the
+// constraint arose — the function or operator whose use asks for the
+// instance, a literal, a negation's `-` — not at the enclosing binding's
+// head (review N14: every such error pointed at `main = do`) and not at the
+// start of the enclosing statement (F13). The wanted carries the position
+// it was emitted under (`Checker::arising_at`). GHC: 7:12 and 5:15 ("arising
+// from a use of 'succ'").
 #[test]
 fn no_instance_is_reported_at_the_offending_statement() {
     let source = r#"
@@ -8297,18 +8298,21 @@ main = do
 "#;
     let msg = expect_compile_error(source, &[], &[
         "No instance for 'Enum T'",
-        "at 7:5,",
-        "7 |     print (succ T)",
+        "at 7:12,",
+        "7 |     print (succ T)\n    |            ^",
     ]);
     assert!(!msg.contains("5 | main = do"), "the clause head is not the location: {msg}");
-    // A constraint arising outside any statement keeps the binding's span.
     let source = r#"
 data T = T deriving (Show)
 
 main :: IO ()
 main = print (succ T)
 "#;
-    expect_compile_error(source, &[], &["No instance for 'Enum T'", "at 5:6,", "5 | main = print (succ T)"]);
+    expect_compile_error(source, &[], &[
+        "No instance for 'Enum T'",
+        "at 5:15,",
+        "5 | main = print (succ T)\n    |               ^",
+    ]);
 }
 
 /// The guarded FFI forms build their `Either` themselves, so their declared
@@ -9668,4 +9672,394 @@ fn semicolon_after_an_inner_layout_block_continues_that_block() {
         &[],
         &["Expected '}', found '_'", "at 2:37", "the ';' at 2:35", note],
     );
+}
+
+// ---------------------------------------------------------------------------
+// F13 — a type error is reported WHERE IT IS.
+//
+// Every expression can say where it begins and every pattern that can refuse
+// a type carries its position (the position invariant, `ast::Expr::Spanned`),
+// and the checker reports an error at the innermost expression or pattern
+// whose check failed. Before, only statement-level bodies were marked, so an
+// error in a guard condition, a pattern, a comprehension qualifier or a
+// do-bind was reported at the head of the enclosing equation.
+//
+// Each test pins the position AND the excerpt with its caret. The position
+// was checked against GHC 9.14.1 on the same program (`-fno-code`); "GHC
+// L:C" in a comment is GHC's. Where the two differ, the comment says which
+// node mata-ll blames and why. The one systematic difference: GHC CHECKS an
+// argument against the parameter type and so descends into it (`not (negate
+// n)` is reported at `n`), where mata-ll infers the argument and reports the
+// argument (the `negate n`).
+// ---------------------------------------------------------------------------
+
+/// The rendered location of an error at `line:col` of `source`: the `at`
+/// line's position, then the source line and the caret under the column.
+fn located(source: &str, line: usize, col: usize) -> (String, String) {
+    let text = source.lines().nth(line - 1).expect("the line exists").replace('\t', " ");
+    let pad = " ".repeat(line.to_string().len());
+    (
+        format!("\n  at {line}:{col}"),
+        format!("\n  {line} | {text}\n  {pad} | {}^", " ".repeat(col - 1)),
+    )
+}
+
+/// `source` is rejected with `message` reported at each of `at` — position,
+/// excerpt and caret — and returns the full diagnostic text.
+#[track_caller]
+fn expect_error_at(source: &str, at: &[(usize, usize)], message: &[&str]) -> String {
+    let msg = expect_compile_error(source, &[], message);
+    for &(line, col) in at {
+        let (position, excerpt) = located(source, line, col);
+        assert!(msg.contains(&position), "expected an error at {line}:{col}, got:\n{msg}");
+        assert!(msg.contains(&excerpt), "expected the caret under {line}:{col}, got:\n{msg}");
+    }
+    msg
+}
+
+const POSITION_MAIN: &str = "\nmain :: IO ()\nmain = print 1\n";
+
+// The seven programs of the review. d01: the second guard's condition.
+// GHC 4:5 AND 4:9 (it checks `x + "a"` against Bool and reports both
+// operands); mata-ll infers the application of `+` first and finds that
+// "a" does not fit it at Int: 4:9, the second of GHC's two.
+#[test]
+fn error_in_a_guard_condition_is_located_there() {
+    let source = format!("f :: Int -> Int\nf x\n  | x > 0 = 1\n  | x + \"a\" = 2\n  | otherwise = 3\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(4, 9)], &["Cannot unify 'Int' with 'String'", "in definition of 'f'"]);
+    // A condition that is no Bool is the condition's fault. GHC 3:5.
+    let source = format!("f :: Int -> Int\nf x\n  | x = 1\n  | otherwise = 2\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(3, 5)], &["Cannot unify 'Int' with 'Bool'"]);
+}
+
+// d03: a wrong literal inside a case alternative's pattern. GHC 5:10.
+// d04: a case alternative's guard. GHC 5:14 and 5:19, as for d01; 5:19.
+#[test]
+fn error_in_a_case_alternative_is_located_in_its_pattern_or_guard() {
+    let source = format!(
+        "f :: Maybe Int -> Int\nf m =\n  case m of\n    Nothing -> 0\n    Just \"a\" -> 1\n    Just n -> n\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 10)], &["Cannot unify 'Int' with 'String'"]);
+    let source = format!(
+        "f :: Maybe Int -> Int\nf m =\n  case m of\n    Nothing -> 0\n    Just n | n <> \"a\" -> 1\n    Just n -> n\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 19)], &["Cannot unify 'Int' with 'String'"]);
+    // A guard that is no Bool. GHC 3:12.
+    let source = format!("f :: Maybe Int -> Int\nf m = case m of\n  Just n | n -> 1\n  _ -> 0\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(3, 12)], &["Cannot unify 'Int' with 'Bool'"]);
+    // The body of an alternative. GHC 4:8 and 4:12; mata-ll 4:12 (the
+    // argument of `not`).
+    let source = format!("f :: Int -> Int\nf x = case x of\n  0 -> 1\n  n -> not n\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(4, 12)], &["Cannot unify 'Bool' with 'Int'"]);
+}
+
+// d06: a where-bound function whose guard makes its parameter a Bool,
+// applied to an Int. Both checkers infer `g :: Bool -> …` from the group
+// and report the USE: GHC 2:9, mata-ll 2:9.
+#[test]
+fn error_between_a_local_function_and_its_use_is_located_at_the_use() {
+    let source = format!(
+        "f :: Int -> Int\nf x = g x\n  where\n    g y\n      | y > 0 = 1\n      | not y = 2\n      | otherwise = 3\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 9)], &["Cannot unify 'Bool' with 'Int'", "in definition of 'f'"]);
+    // With a signature the guard itself is wrong: `+` at Bool. GHC 7:11 (the
+    // operator: "arising from a use of '+'").
+    let source = format!(
+        "f :: Int -> Int\nf x = g True\n  where\n    g :: Bool -> Int\n    g y\n      | y = 1\n      | y + 1 = 2\n      | otherwise = 3\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(7, 11)], &["No instance for 'Num Bool'"]);
+    // An argument that does not fit a local function's signature. GHC 2:12.
+    let source = format!(
+        "f :: Int -> Int\nf x = go x \"a\"\n  where\n    go :: Int -> Int -> Int\n    go a b = a + b\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 12)], &["Cannot unify 'Int' with 'String'"]);
+}
+
+// d07: a pattern guard compares what it bound with a Bool; the table holds
+// numbers. Both checkers report the literal that would have to be a Bool:
+// GHC 6:22 ("arising from the literal '2'"), mata-ll 6:22.
+#[test]
+fn error_in_a_pattern_guard_is_located_at_the_qualifier() {
+    let source = format!(
+        "f :: Int -> Int\nf x\n  | Just y <- lookup x table\n  , y == True = 1\n  | otherwise = 3\n  where table = [(1, 2)]\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(6, 22)], &["No instance for 'Num Bool'"]);
+    // Each qualifier has its own position: the third of three. GHC 5:5 and
+    // 5:10 (both operands, as for a guard condition); mata-ll 5:10.
+    let source = format!(
+        "f :: Int -> Int\nf x\n  | Just y <- lookup x table\n  , y > 0\n  , y <> \"a\" = 1\n  | otherwise = 3\n  where\n    table :: [(Int, Int)]\n    table = [(1, 2)]\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 10)], &["Cannot unify 'Int' with 'String'"]);
+}
+
+// d08: a comprehension's guard qualifier — GHC 2:41 — and a do-bind whose
+// pattern does not fit what the action returns — GHC 8:3. The qualifiers of
+// a comprehension are checked in source order (`Checker::infer_generator`):
+// typed as the `concatMap` application it lowers to, the guard was inferred
+// before the generator's list and the error was found at `xs`.
+#[test]
+fn error_in_a_comprehension_qualifier_or_a_do_bind_is_located_there() {
+    let source = "f :: [Int] -> Int\nf xs = sum [y | x <- xs, let y = x + 1, y && True]\n\n\
+                  g :: Int -> IO ()\ng n = do\n  let k = n + 1\n  m <- return k\n  (a, b) <- return m\n  print a\n\n\
+                  main :: IO ()\nmain = g (f [1])\n";
+    expect_error_at(source, &[(2, 41), (8, 3)], &[
+        "Cannot unify 'Bool' with 'Int'",
+        "Cannot unify 'Int' with '(a, b)'",
+        "in definition of 'g'",
+    ]);
+    // A generator's pattern (GHC 2:13) and a `let` qualifier (GHC 5:9 and
+    // 5:35: both operands of `<>`; mata-ll 5:35).
+    let source = format!(
+        "f :: [Int] -> [Int]\nf xs = [x | (x, True) <- xs]\n\ng :: [Int] -> [Bool]\ng xs = [y | x <- xs, let y = x <> \"a\"]\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 13), (5, 35)], &[
+        "Cannot unify 'Int' with '(a, b)'",
+        "Cannot unify 'Int' with 'String'",
+    ]);
+}
+
+// d09: a wrong literal inside a where pattern binding — GHC 4:9, with the
+// binding's context kept — and a lambda pattern that does not fit the
+// lambda's parameter type — GHC 7:7 (a lambda against a known function type
+// is checked, binder by binder: `Checker::check_lambda`).
+#[test]
+fn error_in_a_pattern_binding_or_a_lambda_pattern_is_located_at_the_pattern() {
+    let source = "f :: (Int, Bool) -> Int\nf p = n\n  where\n    (n, \"s\") = p\n\n\
+                  h :: Int -> Int\nh = \\(Just q) -> q\n\n\
+                  main :: IO ()\nmain = print (f (1, True), h 1)\n";
+    expect_error_at(source, &[(4, 9), (7, 7)], &[
+        "Cannot unify 'Bool' with 'String'",
+        "in the where-binding 'n' (definition of 'f')",
+        "Cannot unify 'Int' with 'Maybe a'",
+        "in definition of 'h'",
+    ]);
+    // A let pattern binding. GHC 3:11.
+    let source = format!("f :: Int -> Int\nf x =\n  let (a, True) = (x, x)\n  in a\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(3, 11)], &["Cannot unify 'Int' with 'Bool'"]);
+    // A lambda applied to an argument its pattern does not fit: the
+    // argument. GHC 2:22.
+    let source = format!("f :: Int -> Int\nf x = (\\(a, b) -> a) x\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 22)], &["Cannot unify '(a, b)' with 'Int'"]);
+}
+
+// A function's argument patterns are located one by one, not per clause.
+// GHC 2:5.
+#[test]
+fn error_in_a_function_argument_pattern_is_located_at_that_argument() {
+    let source = format!("f :: Int -> Bool -> Int\nf 0 \"x\" = 1\nf _ _ = 2\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 5)], &["Cannot unify 'Bool' with 'String'", "in clause 1 of 'f'"]);
+}
+
+// `if`: the condition (GHC 2:10), the `then` branch (GHC 5:21), the `else`
+// branch (GHC 8:28).
+#[test]
+fn error_in_an_if_is_located_at_the_condition_or_the_branch() {
+    let source = format!(
+        "f :: Int -> Int\nf n = if n then 1 else 2\n\ng :: Int -> Int\ng n = if n > 0 then \"a\" else 2\n\n\
+         h :: Int -> Int\nh n = if n > 0 then 1 else \"b\"\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 10), (5, 21), (8, 28)], &[
+        "Cannot unify 'Int' with 'Bool'",
+        "Cannot unify 'String' with 'Int'",
+    ]);
+}
+
+// The operands and operators of an infix chain keep their positions when
+// module resolution groups the chain by fixity. An operand: GHC 2:22. What
+// arises from an operator itself is reported at the operator: GHC 5:13
+// ("arising from a use of '+'"). A backtick operator's operand: GHC 2:22.
+// A prefix minus is located at its `-`: GHC 2:17.
+#[test]
+fn operands_and_operators_of_a_grouped_chain_keep_their_positions() {
+    let source = format!(
+        "f :: Int -> Int\nf n = 1 + 2 * length n\n\ng :: Bool -> Bool\ng b = id (b + True)\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 22), (5, 13)], &["with 'Int'", "No instance for 'Num Bool'"]);
+    let source = format!("f :: Int -> Int\nf x = negate x `div` \"2\"\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 22)], &["Cannot unify 'Int' with 'String'"]);
+    let source = format!("g :: Int -> Bool\ng x = x == 1 && -True\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 17)], &["No instance for 'Num Bool'"]);
+    // A name that is not in scope is reported where it is written — a
+    // variable (GHC 2:7) and an operator (GHC 5:9).
+    let source = format!(
+        "f :: Int -> Int\nf x = undefinedName x + 1\n\ng :: Int -> Int\ng x = x +++ 1\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 7), (5, 9)], &["Unbound variable: undefinedName", "Unbound variable: (+++)"]);
+}
+
+// An argument in parentheses: the parentheses are not what is wrong, the
+// expression in them is (GHC 2:12). GHC descends further — in `not (negate
+// n)` it checks `negate n` against Bool and reports `n`, 5:19 — where
+// mata-ll infers the argument and reports it as a whole: 5:12.
+#[test]
+fn error_in_a_parenthesised_argument_is_located_inside_the_parentheses() {
+    let source = format!(
+        "f :: Int -> Bool\nf n = not (n)\n\ng :: Int -> Bool\ng n = not (negate n)\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 12), (5, 12)], &["Cannot unify 'Bool' with 'Int'"]);
+    // The components of a tuple (GHC 2:11) and the elements of a list
+    // literal (GHC 5:14) are located one by one.
+    let source = format!(
+        "f :: Int -> (Int, Bool)\nf x = (x, x)\n\ng :: Int -> [Bool]\ng x = [True, x]\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 11), (5, 14)], &["Cannot unify 'Int' with 'Bool'", "Cannot unify 'Bool' with 'Int'"]);
+}
+
+// Record construction (GHC 4:25) and record update (GHC 7:29): the field's
+// value. A record pattern: the field's pattern (GHC 10:14; in a case
+// alternative GHC 5:12).
+#[test]
+fn error_in_a_record_field_is_located_at_the_field_value_or_pattern() {
+    let source = format!(
+        "data P = P {{ px :: Int, py :: Bool }}\n\nmk :: Int -> P\nmk n = P {{ px = n, py = n }}\n\n\
+         up :: P -> P\nup p = p {{ py = 3 > 2, px = \"s\" }}\n\n\
+         get :: P -> Int\nget P {{ px = True }} = 1\nget _ = 0\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(4, 25), (7, 29), (10, 14)], &[
+        "Cannot unify 'Bool' with 'Int'",
+        "Cannot unify 'Int' with 'String'",
+        "Cannot unify 'Int' with 'Bool'",
+        "in clause 1 of 'get'",
+    ]);
+    let source = format!(
+        "data P = P {{ px :: Int, py :: Bool }}\n\nf :: P -> Int\nf p = case p of\n  P {{ py = 1 }} -> 1\n  _ -> 0\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 12)], &["No instance for 'Num Bool'"]);
+    // An update of a type with several constructors goes through the
+    // Report's translation (a `let` of the new values around a `case`);
+    // the new value is still what is reported.
+    let source = format!(
+        "data S = A {{ sx :: Int }} | B {{ sx :: Int, sy :: Bool }}\n\nup :: S -> S\nup s = s {{ sx = \"s\" }}\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(4, 17)], &["with 'String'"]);
+}
+
+// A where binding (GHC 5:13) and a let binding (GHC 10:11) are located in
+// their own bodies, the where binding with its context.
+#[test]
+fn error_in_a_local_binding_is_located_in_the_binding() {
+    let source = format!(
+        "f :: Int -> Int\nf x = y + z\n  where\n    y = x + 1\n    z = not x\n\n\
+         g :: Int -> Int\ng x =\n  let a = x + 1\n      b = a && True\n  in a\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 13), (10, 11)], &[
+        "in the where-binding 'z' (definition of 'f')",
+        "in definition of 'g'",
+    ]);
+    // A binding that is fine on its own and wrong where it is used: the
+    // use. GHC 2:7.
+    let source = format!("f :: Int -> Int\nf x = y + 1\n  where\n    y = \"a\"\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 7)], &["Cannot unify 'String' with 'Int'"]);
+    // A local function against its own signature. GHC checks each equation
+    // against the signature and reports the pattern, 5:9; mata-ll infers the
+    // equation and compares its type with the signature, so the equation is
+    // what it finds inconsistent: 5:7.
+    let source = format!(
+        "f :: Int -> Int\nf x =\n  let g :: Int -> Int\n      g 0 = 1\n      g \"a\" = 2\n      g _ = 3\n  in g x\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 7)], &["Type signature for the local binding 'g' doesn't match"]);
+}
+
+// A signature inside a where group is located at its line. GHC names the
+// type itself, 4:17; a type carries no positions in mata-ll, so the
+// signature line is the position: 4:5.
+#[test]
+fn error_in_a_local_signature_is_located_at_the_signature() {
+    let source = format!(
+        "f :: Int -> Int\nf x = h x\n  where\n    h :: Int -> Strin\n    h y = \"a\"\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(4, 5)], &["Unknown type 'Strin'", "in the type signature for 'h'"]);
+}
+
+// A class's default method (GHC 4:23) and an instance's method (GHC 9:17).
+#[test]
+fn error_in_a_method_body_is_located_in_the_body() {
+    let source = "class Shape a where\n  area :: a -> Int\n  twice :: a -> Int\n  twice s = area s <> \"x\"\n\n\
+                  data Sq = Sq Int\n\ninstance Shape Sq where\n  area (Sq n) = n && True\n\n\
+                  main :: IO ()\nmain = print (area (Sq 2))\n";
+    expect_error_at(source, &[(4, 23), (9, 17)], &[
+        "Cannot unify 'Int' with 'String'",
+        "Cannot unify 'Bool' with 'Int'",
+    ]);
+}
+
+// The statements of a `do` block. A statement that is no action of the
+// block's monad, in the middle (GHC 4:3) and last (GHC 4:3); the expression
+// of a bind (GHC 3:8); a `let` statement (GHC 3:15); and a statement that
+// misuses what an earlier one bound (GHC 5:10).
+#[test]
+fn error_in_a_do_statement_is_located_at_the_statement() {
+    let source = "main :: IO ()\nmain = do\n  print 1\n  \"oops\"\n  print 2\n";
+    expect_error_at(source, &[(4, 3)], &["with 'String'"]);
+    let source = "main :: IO ()\nmain = do\n  print 1\n  \"oops\"\n";
+    expect_error_at(source, &[(4, 3)], &["Cannot unify 'IO a' with 'String'"]);
+    let source = "main :: IO ()\nmain = do\n  m <- 3\n  print 1\n";
+    expect_error_at(source, &[(3, 8)], &["No instance for 'Num (IO a)'"]);
+    let source = "main :: IO ()\nmain = do\n  let k = not 1\n  print k\n";
+    expect_error_at(source, &[(3, 15)], &["No instance for 'Num Bool'"]);
+    let source = "main :: IO ()\nmain = do\n  x <- return 1\n  let y = x && True\n  print (x + 1 :: Int)\n";
+    expect_error_at(source, &[(5, 10)], &["Cannot unify 'Bool' with 'Int'"]);
+}
+
+// An error inside an imported module names that module's file and the
+// position in IT, with that file's line under the caret. GHC 7:10 in the
+// module (its header comment is six lines longer here).
+#[test]
+fn an_error_inside_an_imported_module_is_located_in_that_module() {
+    let source = "import PositionHelper\n\nmain :: IO ()\nmain = print (classify Nothing)\n";
+    let msg = expect_compile_error(source, &[Path::new("tests/broken-helpers")], &[
+        "Cannot unify 'Int' with 'String'",
+        "PositionHelper.mll:13:10",
+        "in definition of 'classify'",
+    ]);
+    assert!(
+        msg.contains("\n  13 |     Just \"a\" -> 1\n     |          ^"),
+        "expected the imported file's line under the caret, got:\n{msg}"
+    );
+}
+
+// The operand patterns of an infix definition (W72). GHC 7:3.
+#[test]
+fn error_in_an_infix_definition_operand_pattern_is_located_there() {
+    let source = "infixr 5 +++\n\ndata L = N | C Int L\n\n(+++) :: L -> L -> L\nN +++ ys = ys\n\
+                  C \"a\" xs +++ ys = C 1 (xs +++ ys)\n\nmain :: IO ()\nmain = case N +++ N of\n  N -> print 0\n  C n _ -> print n\n";
+    expect_error_at(source, &[(7, 3)], &["Cannot unify 'Int' with 'String'", "in clause 2 of '+++'"]);
+}
+
+// The operands of a constructor-operator pattern chain (W74) keep their
+// positions through fixity grouping. GHC 4:10 ("arising from the literal
+// '0'") and 4:8.
+#[test]
+fn error_in_a_constructor_operator_pattern_operand_is_located_there() {
+    let source = format!("data T = Int :+: Bool | E\n\nf :: T -> Int\nf (a :+: 0) = a\nf E = 0\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(4, 10)], &["No instance for 'Num Bool'"]);
+    let source = format!("g :: [Int] -> Int\ng (x : \"a\" : _) = x\ng _ = 0\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 8)], &["Cannot unify 'Int' with 'String'", "in clause 1 of 'g'"]);
+}
+
+// A lazy pattern (W73; GHC 2:8) — whose variables are selectors over the
+// value, so the context is the selector's binding — and a bang pattern
+// (GHC 2:4).
+#[test]
+fn error_in_a_lazy_or_bang_pattern_is_located_at_the_pattern_inside() {
+    let source = format!("f :: (Int, Bool) -> Int\nf ~(a, \"s\") = a\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 8)], &["Cannot unify 'Bool' with 'String'"]);
+    let source = format!("g :: Int -> Int\ng !\"s\" = 1\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 4)], &["Cannot unify 'Int' with 'String'"]);
+}
+
+// The `where` group of a case alternative (W77). GHC 3:16 (the guard that
+// uses `k`) and 5:19; mata-ll checks the group first: 5:19.
+#[test]
+fn error_in_an_alternatives_where_group_is_located_in_the_group() {
+    let source = format!(
+        "f :: Maybe Int -> Int\nf m = case m of\n  Just n | n > k -> 1\n         | otherwise -> 2\n    where k = not n\n  Nothing -> 0\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(5, 19)], &["Cannot unify 'Bool' with 'Int'"]);
+}
+
+// A case that does not cover its scrutinee is located at the `case`, not at
+// the head of the equation — the empty case of W76 and an ordinary one
+// alike. (GHC accepts both and warns, with -Wincomplete-patterns, at the
+// `case`: 2:7 and 3:8.)
+#[test]
+fn a_non_exhaustive_case_is_located_at_the_case() {
+    let source = format!("f :: Bool -> Int\nf b = case b of {{}}\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(2, 7)], &["Non-exhaustive patterns in case expression in 'f'"]);
+    let source = format!("f :: Maybe Int -> Int\nf m =\n  1 + (case m of\n         Just n -> n)\n{POSITION_MAIN}");
+    expect_error_at(&source, &[(3, 8)], &["missing patterns for Nothing"]);
+}
+
+// The caret stands under the reported column whatever precedes it on the
+// line. Columns count characters, as GHC's do: multi-byte characters before
+// the column do not shift it (GHC 2:24). A tab counts as ONE column and is
+// printed as one space, so position and caret agree with each other; GHC
+// advances to the next multiple of eight and says 2:13 for this line.
+#[test]
+fn the_caret_stands_under_the_column_after_multibyte_characters_and_tabs() {
+    let source = "f :: Int -> String\nf n = \"héé\" <> \"ü\" <> (n + 1)\n\nmain :: IO ()\nmain = putStrLn (f 1)\n";
+    expect_error_at(source, &[(2, 24)], &["Cannot unify 'String' with 'Int'"]);
+    let source = format!("f :: Int -> Int\nf x =\tx + \"a\"\n{POSITION_MAIN}");
+    let msg = expect_error_at(&source, &[(2, 11)], &["Cannot unify 'Int' with 'String'"]);
+    assert!(msg.contains("\n  2 | f x = x + \"a\"\n    |           ^"), "got:\n{msg}");
 }

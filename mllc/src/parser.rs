@@ -3259,7 +3259,7 @@ impl Parser {
             );
             return Err(Box::new(diag));
         }
-        let (rhs, where_binds) = self.parse_rhs(&Token::Eq, false)?;
+        let (rhs, where_binds) = self.parse_rhs(&Token::Eq)?;
         let rhs = self.rhs_expr(rhs, where_binds);
         // `~p = e` is `p = e` (a pattern binding is lazy already), and a
         // variable under the tilde is a plain value binding.
@@ -3285,7 +3285,7 @@ impl Parser {
                 return Ok(vec![value(name.clone(), rhs)]);
             }
         }
-        let con_operator = match &pattern {
+        let con_operator = match pattern.unspanned() {
             Pattern::OpChain(chain) => chain.rest.first().map(|(op, _)| op.name.clone()),
             Pattern::Constructor { name, .. } => Some(name.clone()),
             _ => None,
@@ -3458,7 +3458,7 @@ impl Parser {
     fn finish_clause(&mut self, mut lhs: FunLhs, binders_from: usize) -> PResult<Clause> {
         self.check_linear(binders_from, &format!("an equation for '{}'", lhs.name))?;
         let lazy = self.take_lazy_patterns(&mut lhs.patterns);
-        let (rhs, where_binds) = self.parse_rhs(&Token::Eq, false)?;
+        let (rhs, where_binds) = self.parse_rhs(&Token::Eq)?;
         let mut where_binds = Self::under_patterns(lazy, where_binds);
         let rhs = Self::force_strict_where(&mut where_binds, rhs);
         // A guarded clause has no single body: the guard chain IS the
@@ -3491,14 +3491,12 @@ impl Parser {
     /// [where decls] | pat gdpat [where decls]` for a case alternative.
     /// This is the one reader of both, so the two cannot differ in what
     /// they accept: guards, then ONE `where` block for the whole
-    /// right-hand side. `spanned` marks the body as a statement-boundary
-    /// expression (`parse_stmt_expr`), which the bindings of a local group
-    /// and the bodies of alternatives are.
-    fn parse_rhs(&mut self, sep: &Token, spanned: bool) -> PResult<(Rhs, Vec<LocalDef>)> {
+    /// right-hand side.
+    fn parse_rhs(&mut self, sep: &Token) -> PResult<(Rhs, Vec<LocalDef>)> {
         let chain = self.parse_guard_chain(sep)?;
         let rhs = if chain.is_empty() {
             self.expect(sep)?;
-            Rhs::Body(if spanned { self.parse_stmt_expr()? } else { self.parse_expr()? })
+            Rhs::Body(self.parse_expr()?)
         } else {
             Rhs::Guards(chain)
         };
@@ -3526,9 +3524,7 @@ impl Parser {
     /// One `| cond <sep> body` guard chain, shared by function clauses
     /// (`= body`), where bindings (`= body`, then desugared to if/else),
     /// and case branches (`-> body`). The chain is parsed identically in
-    /// all three positions; each guard body gets the `Spanned` statement
-    /// marker so a type error inside it is reported at the body's own
-    /// line, not the clause head.
+    /// all three positions.
     /// A `|` that starts a new line belongs to this chain only when the
     /// line continues the enclosing item — is indented past the block's
     /// column; the layout context decides, so the guard of a function
@@ -3554,7 +3550,7 @@ impl Parser {
                 any_binding = true;
             }
             self.expect(sep)?;
-            let body = self.parse_stmt_expr()?;
+            let body = self.parse_expr()?;
             raws.push(RawGuard { quals, body });
         }
         if any_binding {
@@ -3574,6 +3570,7 @@ impl Parser {
                 };
                 condition = Expr::InfixApp {
                     op: WiredIn::And.reference(),
+                    op_at: None,
                     lhs: Box::new(condition),
                     rhs: Box::new(next),
                 };
@@ -3768,12 +3765,14 @@ impl Parser {
                 let body = self.rhs_expr(eq.rhs, eq.where_binds);
                 LocalDef {
                     operand_cons: eq.operand_cons,
+                    span: Some(eq.span),
                     ..LocalDef::new(eq.name, eq.patterns, body)
                 }
             })
             .collect();
         if let Some(mut tail) = tail {
             let arity = tail[0].patterns.len();
+            let span = tail[0].span;
             // The collapsed equation stands for every equation of the
             // tail, so it carries the head operands of all of them.
             let operand_cons =
@@ -3789,6 +3788,7 @@ impl Parser {
             let (params, body) = self.collapse_match_rows(&name, arity, rows);
             defs.push(LocalDef {
                 operand_cons,
+                span: Some(span),
                 ..LocalDef::new(name, params.into_iter().map(Pattern::Var).collect(), body)
             });
         }
@@ -4011,9 +4011,10 @@ impl Parser {
     fn take_lazy(&mut self, pat: &mut Pattern, out: &mut Vec<LocalDef>) {
         match pat {
             Pattern::Var(_) | Pattern::Wildcard | Pattern::LitPat(_) => {}
-            Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => {
-                self.take_lazy(inner, out)
-            }
+            Pattern::Paren(inner)
+            | Pattern::As(_, inner)
+            | Pattern::Bang(inner)
+            | Pattern::Spanned(_, inner) => self.take_lazy(inner, out),
             Pattern::Constructor { args: ps, .. } | Pattern::Tuple(ps) => {
                 for p in ps {
                     self.take_lazy(p, out);
@@ -4108,6 +4109,7 @@ impl Parser {
                     )));
                 }
                 ld.sig = Some(ty.clone());
+                ld.sig_span = Some(span);
                 found = true;
             }
             if !found {
@@ -4272,7 +4274,7 @@ impl Parser {
                         // The guard chain is kept raw for
                         // `close_local_group`, which knows the next
                         // equation to fall through to.
-                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq, true)?;
+                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
                         let where_binds = Self::under_patterns(lazy, where_binds);
                         entries.push(LocalEntry::Equation(LocalEquation {
                             name: lhs.name,
@@ -4287,13 +4289,18 @@ impl Parser {
                         let text = p.pattern_text(head_tok, p.cur(), &pattern);
                         p.expect_pattern_binding_rhs(head_tok)?;
                         p.check_linear(head_tok, "a pattern binding")?;
-                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq, true)?;
+                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
                         let body = p.rhs_expr(rhs, where_binds);
                         let fresh = format!("{fresh_prefix}{fresh_counter}");
                         fresh_counter += 1;
                         let (strict, mut pattern) = Self::binding_root(pattern);
                         let lazy = p.take_lazy_patterns(std::slice::from_mut(&mut pattern));
-                        let defs = Self::local_pattern_binding(pattern, body, fresh, &text, strict, lazy);
+                        let mut defs = Self::local_pattern_binding(pattern, body, fresh, &text, strict, lazy);
+                        // Every binding the pattern binding lowers to
+                        // stands for it, at its position.
+                        for d in &mut defs {
+                            d.span = Some(span);
+                        }
                         let bound =
                             Self::user_names(&defs).map(|v| (v.to_string(), span)).collect();
                         entries.push(LocalEntry::Lowered { defs, bound });
@@ -4801,19 +4808,6 @@ impl Parser {
 
     // --- Expression parsing ---
 
-    /// Parse a statement-boundary expression — a do-statement, a let/where
-    /// binding body, a case-branch or guard body — and wrap it in an
-    /// `Expr::Spanned` marker carrying the line it starts on. The marker is
-    /// transparent to every later pass but lets the type checker report an
-    /// error against the offending statement's line rather than the clause
-    /// head.
-    fn parse_stmt_expr(&mut self) -> PResult<Expr> {
-        let loc = self.peek_loc();
-        let span = Span::new(loc.line, loc.col);
-        let e = self.parse_expr()?;
-        Ok(Expr::Spanned(span, Box::new(e)))
-    }
-
     fn parse_expr(&mut self) -> PResult<Expr> {
         let expr = self.parse_infix_chain()?;
 
@@ -5163,8 +5157,15 @@ impl Parser {
     /// already joined `M.field` into the qualified name `M.field`
     /// (Haskell 2010 §2.4), so this rule only ever sees a record value's
     /// selection (`r.field`, `(f x).field`, `M.r.field`).
+    ///
+    /// THE place an expression gets its position (`Expr::Spanned`): every
+    /// atom is marked where its first token stands, and so is each field
+    /// selection built over it, whose first token is the atom's and not
+    /// the label's. Everything larger begins with one of these
+    /// (`Expr::start`).
     fn parse_expr_atom_dotted(&mut self) -> PResult<Expr> {
-        let mut expr = self.parse_expr_atom()?;
+        let at = self.span_of(self.cur());
+        let mut expr = self.parse_expr_atom()?.at(at);
 
         while self.at(&Token::Operator(".".to_string())) {
             // Check adjacency: the '.' must be on the same line as the
@@ -5198,7 +5199,8 @@ impl Parser {
                         expr = Expr::App(
                             Box::new(Expr::Var(crate::ast::field_selection(&field))),
                             Box::new(expr),
-                        );
+                        )
+                        .at(at);
                         continue;
                     }
                 }
@@ -5234,11 +5236,12 @@ impl Parser {
             if self.at(&Token::RightBrace) {
                 break;
             }
+            let label_at = self.span_of(self.cur());
             let field_name = match self.peek().clone() {
                 Token::Ident(n) | Token::QualIdent(n) => { self.advance(); n }
                 _ => return Err(self.err_here("Expected field name".to_string())),
             };
-            let value = self.parse_field_value(&field_name)?;
+            let value = self.parse_field_value(&field_name, label_at)?;
             updates.push((field_name, value));
             if self.at(&Token::Comma) {
                 self.advance();
@@ -5612,8 +5615,13 @@ impl Parser {
             }
         }
         self.expect(&Token::RightBracket)?;
+        // The cons cell of an element — the list from that element on —
+        // begins where the element does, and is marked there: a list whose
+        // tail does not fit its head is reported at the first element
+        // that differs (GHC names that element).
         let mut list = Expr::Con("[]".to_string());
         for item in items.into_iter().rev() {
+            let at = item.start();
             list = Expr::App(
                 Box::new(Expr::App(
                     Box::new(Expr::Con(":".to_string())),
@@ -5621,6 +5629,9 @@ impl Parser {
                 )),
                 Box::new(list),
             );
+            if let Some(at) = at {
+                list = list.at(at);
+            }
         }
         Ok(list)
     }
@@ -5723,7 +5734,7 @@ impl Parser {
     /// over the alternative's guards and bodies.
     fn parse_case_alt(&mut self, alts: &mut Vec<MatchRow>) -> PResult<()> {
         let (pattern, lazy) = self.parse_case_pattern()?;
-        let (rhs, where_binds) = self.parse_rhs(&Token::Arrow, true)?;
+        let (rhs, where_binds) = self.parse_rhs(&Token::Arrow)?;
         let where_binds = Self::under_patterns(lazy, where_binds);
         alts.push(MatchRow { patterns: vec![pattern], rhs, where_binds });
         Ok(())
@@ -5873,7 +5884,7 @@ impl Parser {
                             // the bind.
                             let lazy = p.take_lazy_patterns(std::slice::from_mut(&mut pat));
                             p.advance();
-                            let expr = p.parse_stmt_expr()?;
+                            let expr = p.parse_expr()?;
                             match pat {
                                 Pattern::Var(name) => {
                                     stmts.push(DoStmt::Bind { name, expr });
@@ -5905,7 +5916,7 @@ impl Parser {
                 if !p.is_stmt_expr_start() {
                     break;
                 }
-                let expr = p.parse_stmt_expr()?;
+                let expr = p.parse_expr()?;
                 stmts.push(DoStmt::Expr(expr));
             }
             Ok(())
@@ -6041,9 +6052,10 @@ impl Parser {
     fn pg_irrefutable(p: &Pattern) -> bool {
         match p {
             Pattern::Var(_) | Pattern::Wildcard => true,
-            Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => {
-                Self::pg_irrefutable(inner)
-            }
+            Pattern::Paren(inner)
+            | Pattern::As(_, inner)
+            | Pattern::Bang(inner)
+            | Pattern::Spanned(_, inner) => Self::pg_irrefutable(inner),
             Pattern::Tuple(ps) => ps.iter().all(Self::pg_irrefutable),
             Pattern::Constructor { .. }
             | Pattern::Record { .. }
@@ -6064,7 +6076,9 @@ impl Parser {
     /// the binding to wrap around the user of the join (via `pg_wrap_join`)
     /// and the expression each failure edge references.
     fn pg_join(&mut self, fail: Expr) -> (Option<LocalDef>, Expr) {
-        if matches!(fail, Expr::Var(_)) {
+        // (A variable under its position marker is still a variable: what
+        // is bound must not depend on whether an expression is marked.)
+        if matches!(fail.unspanned(), Expr::Var(_)) {
             return (None, fail);
         }
         self.pg_fresh += 1;
@@ -6331,8 +6345,9 @@ impl Parser {
                         self.advance();
                         break;
                     }
+                    let label_at = self.span_of(self.cur());
                     let field_name = self.parse_field_label()?;
-                    let value = self.parse_field_value(&field_name)?;
+                    let value = self.parse_field_value(&field_name, label_at)?;
                     fields.push((field_name, value));
                     if self.at(&Token::Comma) {
                         self.advance();
@@ -6415,12 +6430,12 @@ impl Parser {
                     self.skip_separators();
                 }
                 self.expect(&Token::Then)?;
-                let then_branch = self.parse_stmt_expr()?;
+                let then_branch = self.parse_expr()?;
                 if matches!(self.after_separator(), Some(Token::Else)) {
                     self.skip_separators();
                 }
                 self.expect(&Token::Else)?;
-                let else_branch = self.parse_stmt_expr()?;
+                let else_branch = self.parse_expr()?;
                 Ok(Expr::If {
                     cond: Box::new(cond),
                     then_branch: Box::new(then_branch),
@@ -6464,20 +6479,23 @@ impl Parser {
     /// any other operator is left to the caller (it is the operator an
     /// infix definition's head defines, or an error there).
     fn parse_pattern_inner(&mut self) -> PResult<Pattern> {
+        let at = self.span_of(self.cur());
         let first = self.parse_pattern_operand()?;
         let mut rest: Vec<(ChainOp, Pattern)> = Vec::new();
+        let mut starts = vec![at];
         while let Some((name, len)) = self.conop_here() {
             let span = self.span_of(self.cur());
             for _ in 0..len {
                 self.advance();
             }
+            starts.push(self.span_of(self.cur()));
             let operand = self.parse_pattern_operand()?;
             rest.push((ChainOp { name, span }, operand));
         }
         if rest.is_empty() {
             return Ok(first);
         }
-        Ok(Pattern::OpChain(Box::new(PatChain { first, rest })))
+        Ok(Pattern::OpChain(Box::new(PatChain { first, rest, starts })).at(at))
     }
 
     /// The constructor operator at the current token, if one stands here:
@@ -6521,6 +6539,7 @@ impl Parser {
     /// b`), a negative literal (which `parse_pattern_atom` reads as the
     /// literal it is), or an atom.
     fn parse_pattern_operand(&mut self) -> PResult<Pattern> {
+        let at = self.span_of(self.cur());
         let con = match self.peek().clone() {
             Token::UpperIdent(name) | Token::QualUpperIdent(name) => {
                 self.advance();
@@ -6556,7 +6575,7 @@ impl Parser {
             }
             None => self.parse_pattern_atom()?,
         };
-        Ok(pat)
+        Ok(pat.at(at))
     }
 
     fn is_pattern_start(&self) -> bool {
@@ -6617,8 +6636,12 @@ impl Parser {
     }
 
     // Depth-guard wrapper: the grammar rule itself is in `parse_pattern_atom_inner`.
+    // THE place an atomic pattern gets its position (`Pattern::Spanned`);
+    // a constructor applied to arguments and an infix chain get theirs in
+    // `parse_pattern_operand` and `parse_pattern_inner`.
     fn parse_pattern_atom(&mut self) -> PResult<Pattern> {
-        self.guarded("pattern", Self::parse_pattern_atom_inner)
+        let at = self.span_of(self.cur());
+        Ok(self.guarded("pattern", Self::parse_pattern_atom_inner)?.at(at))
     }
 
     fn parse_pattern_atom_inner(&mut self) -> PResult<Pattern> {
@@ -6864,10 +6887,12 @@ impl Parser {
     /// The value a record construction or update gives the field
     /// `label`, just read: `= exp`, or nothing — a pun, `C { f }` for `C {
     /// f = f }` (GHC's NamedFieldPuns, part of its default language), the
-    /// variable spelled like the field's unqualified name.
-    fn parse_field_value(&mut self, label: &str) -> PResult<Expr> {
+    /// variable spelled like the field's unqualified name. `at` is where
+    /// the label stands.
+    fn parse_field_value(&mut self, label: &str, at: Span) -> PResult<Expr> {
         if matches!(self.peek(), Token::Comma | Token::RightBrace) {
-            return Ok(Expr::Var(crate::lexer::unqualified(label).to_string()));
+            // The pun's variable stands where the label does (`at`).
+            return Ok(Expr::Var(crate::lexer::unqualified(label).to_string()).at(at));
         }
         self.expect(&Token::Eq)?;
         self.parse_expr()

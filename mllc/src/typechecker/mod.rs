@@ -534,14 +534,21 @@ pub struct Checker {
     /// literal becomes a cons chain, one level per element), so the parser's
     /// own depth guard does not bound this walk — it needs its own.
     pub(super) expr_depth: usize,
-    /// Span of the innermost statement-boundary expression (an `Expr::Spanned`
-    /// marker: a do-statement, let/where binding body, case-branch or guard
-    /// body) whose checking failed. Set as the error propagates OUT through the
-    /// `Spanned` arm of `infer_expr_inner`; the deepest marker records its span
-    /// first and outer ones leave it (set-if-`None`), so a diagnostic lands on
-    /// the offending statement's line, not the clause head. A clause-level
-    /// handler `take()`s it, falling back to the clause span when no statement
-    /// marker was crossed. Reset per clause in `check_clause`.
+    /// Where the error currently propagating out of inference is: the
+    /// position of the INNERMOST expression or pattern whose check failed.
+    /// Every expression and every type-refusing pattern can say where it
+    /// begins (the position invariant, `ast::Expr::Spanned`); `blame`
+    /// records a position only while none is recorded, and an error
+    /// passes the node it arose at first, so the deepest one wins:
+    /// `infer_expr` / `check_expr_typed` blame the expression they were
+    /// given, `check_pattern` the pattern, and a rule that knows better
+    /// which of its parts is at fault — an application its argument, an
+    /// `if` or a guard its condition, a `case` the alternative's body —
+    /// blames that part before it returns the error. Whoever turns the
+    /// error into a diagnostic takes the position (`error_at`), with the
+    /// enclosing binding or equation as the fallback for an error no
+    /// source node was involved in (an arity mismatch of the equation
+    /// itself). Reset per clause in `check_clause`.
     pub(super) error_span: Option<crate::ast::Span>,
     /// `note:` lines for the error currently propagating out of expression
     /// inference, recorded where the cause is known (deep in a case branch)
@@ -744,16 +751,17 @@ pub struct Checker {
     /// (class name, the instantiated type the constraint applies to, the
     /// statement the constraint arose in). Discharged at the function
     /// boundary once unification has resolved the type; a failure is
-    /// reported at the statement (`stmt_span`) when one is known, so a
-    /// "No instance" names the offending line of a do-block rather than
-    /// the clause head (review N14).
+    /// reported where the constraint arose (`arising_at`) when that is
+    /// known, so a "No instance" names the operator, literal or function
+    /// it is about — GHC's "arising from a use of '+'" position — rather
+    /// than the clause head (reviews N14, F13).
     wanted: Vec<(String, Ty, Option<Span>)>,
-    /// The span of the innermost statement-boundary expression
-    /// (`Expr::Spanned`: a do-statement, a let/where body, a case or
-    /// guard body) being inferred — the location a wanted pushed now is
-    /// attributed to. None outside any statement (a clause head's bare
-    /// body, a signature's constraint).
-    stmt_span: Option<Span>,
+    /// The position of the innermost marked expression or pattern being
+    /// checked (`Expr::Spanned`, `Pattern::Spanned`) — what a wanted
+    /// pushed now arises from: the variable or operator being
+    /// instantiated, the literal, the `-` of a negation, a literal
+    /// pattern. None outside any (a signature's constraint).
+    arising_at: Option<Span>,
     /// The scrutinee types of the alternative-less cases (`case v of {}`)
     /// read so far in the current top-level binding whose type inference
     /// had not fixed where the case stood, with the statement each arose
@@ -888,7 +896,7 @@ impl Checker {
             fn_contexts: HashMap::new(),
             method_constraints: HashMap::new(),
             wanted: Vec::new(),
-            stmt_span: None,
+            arising_at: None,
             lit_pat_eq_wanted: Vec::new(),
             empty_cases: Vec::new(),
             binder_types: Vec::new(),
@@ -1605,6 +1613,20 @@ impl Checker {
         if let Some(diag) = self.errors.last_mut() {
             diag.notes.push(note.into());
         }
+    }
+
+    /// Record `at` as the position of the error about to propagate, unless
+    /// a deeper node has already claimed it (see `error_span`).
+    pub(super) fn blame(&mut self, at: Option<Span>) {
+        if self.error_span.is_none() {
+            self.error_span = at;
+        }
+    }
+
+    /// The position of the error being reported: the one inference
+    /// recorded for it (`error_span`, consumed here), or `fallback`.
+    pub(super) fn error_at(&mut self, fallback: Span) -> Span {
+        self.error_span.take().unwrap_or(fallback)
     }
 
     fn push_error_span(&mut self, kind: DiagnosticKind, ctx: String, span: Span) {

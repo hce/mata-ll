@@ -44,6 +44,69 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A type error is reported where it is** (wrong position). For
+
+      f :: Maybe Int -> Int
+      f m =
+        case m of
+          Nothing -> 0
+          Just "a" -> 1
+
+  GHC says `5:10` — the literal — and mata-ll said `2:3`, the head of the
+  equation, as it did for an error in a guard condition, in a pattern
+  guard's qualifier, in any pattern of a case alternative, a lambda, a
+  `do` bind, a comprehension generator or a pattern binding, in a
+  comprehension qualifier, and for everything inside a `where` binding.
+  Only the BODIES of statements carried a position (the `Expr::Spanned`
+  marker of `parse_stmt_expr`), patterns carried none at all, and the
+  checker reported at the innermost position it had crossed. There is
+  now one invariant instead: every expression of the program can say
+  where it begins, and so can every pattern that can refuse a type. The
+  parser marks each ATOM — a name, a literal, a parenthesised, bracketed
+  or record form, a form that begins with a keyword — at the one place
+  atoms are read (`parse_expr_atom_dotted`), and each constructor,
+  literal, tuple, list, record and infix pattern (`Pattern::Spanned`; a
+  variable or wildcard matches at every type and carries nothing). A
+  compound expression begins where its leftmost atom does
+  (`Expr::start`), so applications, infix applications and what fixity
+  grouping builds from a chain need no marker of their own; an
+  operator's own position travels on the node that names it
+  (`InfixApp::op_at`), a prefix minus is marked at its `-`, the operands
+  of a pattern chain keep their positions through grouping
+  (`PatChain::starts`), and a local binding and its signature line know
+  theirs (`LocalDef::span`, `sig_span`). The type checker records the
+  position of the innermost expression or pattern whose check failed
+  (`Checker::error_span`, set by `blame` only while nothing deeper has
+  set it): `infer_expr` and `check_expr_typed` blame the expression they
+  were given, `check_pattern` the pattern, and a rule that knows which
+  part is at fault blames that part — an application its argument
+  (inside its parentheses, as GHC names it), an `if` and a guard their
+  condition, a `case` the alternative's body, a `do` block the statement
+  that is no action of its monad, a record update the new value. A
+  class constraint is reported where it arose: GHC's "No instance for
+  'Num Bool' arising from a use of '+'" position, the `+`. Three
+  typing rules changed so that the node found inconsistent is the one
+  GHC names: a lambda against a known function type is checked binder
+  by binder (`h :: Int -> Int; h = \(Just q) -> q` is reported at the
+  pattern, 7:7, not at the lambda), a comprehension's generator is typed
+  before the qualifiers after it (`[y | x <- xs, let y = x + 1, y &&
+  True]` is reported at `y`, not at `xs`), and each cons cell of a list
+  literal stands at its element. A case that does not cover its
+  scrutinee is reported at the `case` (it had no position), a local
+  signature's unknown type at the signature line, and an error in a
+  `where` binding no longer lends its position to the error after it
+  (the recorded position was never consumed there). The markers have no
+  effect on the generated code: the checker erases them when it builds
+  the typed tree, takes them off without a recursion level
+  (`enter_marked`), and every reader of a shape looks under them with
+  one accessor (`Expr::unspanned`, `Pattern::unspanned`). Where the two
+  checkers find different nodes inconsistent, mata-ll reports the one
+  it found, inside the construct that holds the error: GHC checks an
+  argument against the parameter type and descends into it (`not
+  (negate n)` is reported at `n`), mata-ll infers the argument and
+  reports the argument; GHC checks a local equation against its
+  signature, mata-ll infers it and reports the equation. Review F13.
+
 - **A case alternative takes a `where` block** (wrong rejection). GHC
   accepts
 

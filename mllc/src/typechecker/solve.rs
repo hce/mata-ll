@@ -569,7 +569,7 @@ impl Checker {
                 .find(|(v, _)| v.name == *var_name)
                 .map(|(_, t)| t.clone())
             {
-                self.wanted.push((class_name.clone(), fresh, self.stmt_span));
+                self.wanted.push((class_name.clone(), fresh, self.arising_at));
             }
         }
     }

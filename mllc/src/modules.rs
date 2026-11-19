@@ -1878,7 +1878,7 @@ fn operand_is_call_free(e: &Expr) -> bool {
         Expr::Tuple(es) => es.iter().all(operand_is_call_free),
         Expr::App(f, a) => con_headed(f) && operand_is_call_free(f) && operand_is_call_free(a),
         Expr::RecordCon { fields, .. } => fields.iter().all(|(_, e)| operand_is_call_free(e)),
-        Expr::InfixApp { op, lhs, rhs } => {
+        Expr::InfixApp { op, lhs, rhs, .. } => {
             let native = matches!(op.as_str(), "+" | "-" | "*" | "/" | "==" | "/=" | "<" | ">"
                 | "<=" | ">=" | "++" | "<>" | "&&" | "||" | ":" | "." | "div" | "mod" | "quot" | "rem");
             (native || (op == "$" && con_headed(lhs)))
@@ -2156,6 +2156,10 @@ impl Rename<'_> {
                     name,
                 }
             }
+            // Resolution may turn the pattern under the marker into one
+            // that carries none (`True {}` is the literal, which does; a
+            // chain with an error is a wildcard, which does not).
+            Pattern::Spanned(span, inner) => self.pattern(inner).at(*span),
             Pattern::Paren(inner) => Pattern::Paren(Box::new(self.pattern(inner))),
             Pattern::Tuple(elems) => Pattern::Tuple(elems.iter().map(|e| self.pattern(e)).collect()),
             Pattern::As(n, inner) => Pattern::As(self.local(n), Box::new(self.pattern(inner))),
@@ -2171,7 +2175,11 @@ impl Rename<'_> {
             // stands (and every variable of the chain stays bound).
             Pattern::OpChain(chain) => {
                 let scope = Scope::default();
-                let operand = |p: &Pattern| (None, self.pattern(p));
+                let mut starts = chain.starts.iter().copied();
+                let mut operand = |p: &Pattern| {
+                    let at = starts.next().expect("a start per operand");
+                    (None, (at, self.pattern(p)))
+                };
                 let mut ops = Vec::with_capacity(chain.rest.len());
                 for (op, _) in &chain.rest {
                     match self.operator(op, &scope) {
@@ -2187,11 +2195,12 @@ impl Rename<'_> {
                         }
                     }
                 }
+                let first = operand(&chain.first);
                 let rest = ops.into_iter()
                     .zip(chain.rest.iter().map(|(_, o)| operand(o)))
                     .collect();
-                match fixity::group(operand(&chain.first), rest) {
-                    Ok((p, _)) => p,
+                match fixity::group(first, rest) {
+                    Ok(((_, p), _)) => p,
                     Err(diag) => {
                         self.errors.borrow_mut().push(*diag);
                         Pattern::Wildcard
@@ -2430,6 +2439,8 @@ impl Rename<'_> {
             fixity: None,
             operand_cons: Vec::new(),
             strict: ld.strict,
+            span: ld.span,
+            sig_span: ld.sig_span,
         }
     }
 
@@ -2484,7 +2495,8 @@ impl Rename<'_> {
             // infix uses must follow; the uniform descent below only visits
             // subEXPRESSIONS, so without this arm the op stayed bare and
             // resolved to nothing ("undefined '<+>'").
-            Expr::InfixApp { op, lhs, rhs } => Expr::InfixApp {
+            Expr::InfixApp { op, op_at, lhs, rhs } => Expr::InfixApp {
+                op_at: *op_at,
                 op: self.op_ref(op, bound),
                 lhs: Box::new(self.expr(lhs, bound)),
                 rhs: Box::new(self.expr(rhs, bound)),
@@ -2535,6 +2547,11 @@ impl Rename<'_> {
                 let mut b = bound.clone();
                 Expr::Do(stmts.iter().map(|s| self.dostmt(s, &mut b)).collect())
             }
+            // A position marker stays on what its expression becomes. (Its
+            // own arm, because there is one on every atom: the uniform
+            // descent below copies the node it is given before it rebuilds
+            // the children.)
+            Expr::Spanned(span, inner) => Expr::Spanned(*span, Box::new(self.expr(inner, bound))),
             // Everything else neither names a binding nor binds anything:
             // descend uniformly with the current scope.
             other => other.clone().map_subexprs(&mut |c| self.expr(&c, bound)),

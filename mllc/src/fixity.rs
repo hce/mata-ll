@@ -111,6 +111,12 @@ impl Op {
     /// reference is resolved by scope everywhere, so the local operator
     /// shadows a top-level one of the same name in every stage by
     /// construction.
+    ///
+    /// Positions (`Expr::Spanned`): the operator's own goes on the node
+    /// that names it — `InfixApp::op_at`, or a marker on the head of the
+    /// application — and an application whose head is so marked is itself
+    /// marked where its left operand begins, since its first token is the
+    /// operand's and not the head's.
     pub fn apply(&self, lhs: Expr, rhs: Expr) -> Expr {
         if self.local_symbol || (self.constructor && self.name != ":") {
             let head = if self.constructor {
@@ -118,12 +124,22 @@ impl Op {
             } else {
                 Expr::Var(self.name.clone())
             };
-            Expr::App(
-                Box::new(Expr::App(Box::new(head), Box::new(lhs))),
+            let start = lhs.start();
+            let app = Expr::App(
+                Box::new(Expr::App(Box::new(head.at(self.span)), Box::new(lhs))),
                 Box::new(rhs),
-            )
+            );
+            match start {
+                Some(start) => app.at(start),
+                None => app,
+            }
         } else {
-            Expr::InfixApp { op: self.name.clone(), lhs: Box::new(lhs), rhs: Box::new(rhs) }
+            Expr::InfixApp {
+                op: self.name.clone(),
+                op_at: Some(self.span),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            }
         }
     }
 }
@@ -162,8 +178,10 @@ impl Chain for Expr {
         op.apply(lhs, rhs)
     }
 
-    fn negate(operand: Expr, _minus_at: Span) -> Result<Expr, Box<Diagnostic>> {
-        Ok(Expr::Negate(Box::new(operand)))
+    /// A negation begins at its `-`, which is no atom and so carries the
+    /// marker here (`Expr::Spanned`).
+    fn negate(operand: Expr, minus_at: Span) -> Result<Expr, Box<Diagnostic>> {
+        Ok(Expr::Negate(Box::new(operand)).at(minus_at))
     }
 }
 
@@ -171,14 +189,19 @@ impl Chain for Expr {
 /// no other operator into a chain), and `p1 conop p2` is the constructor
 /// pattern `conop p1 p2`. A pattern chain has no prefix minus: a negative
 /// literal is an operand of its own (`ast::PatChain`).
-impl Chain for Pattern {
+///
+/// An operand travels with the position it begins at
+/// (`ast::PatChain::starts`): the pattern built from two operands begins
+/// where the left one does, and is marked there (`Pattern::Spanned`).
+impl Chain for (Span, Pattern) {
     const WHAT: &'static str = "pattern";
 
-    fn apply(op: &Op, lhs: Pattern, rhs: Pattern) -> Pattern {
-        Pattern::Constructor { name: op.name.clone(), args: vec![lhs, rhs] }
+    fn apply(op: &Op, lhs: (Span, Pattern), rhs: (Span, Pattern)) -> (Span, Pattern) {
+        let built = Pattern::Constructor { name: op.name.clone(), args: vec![lhs.1, rhs.1] };
+        (lhs.0, built.at(lhs.0))
     }
 
-    fn negate(_operand: Pattern, _minus_at: Span) -> Result<Pattern, Box<Diagnostic>> {
+    fn negate(_operand: (Span, Pattern), _minus_at: Span) -> Result<(Span, Pattern), Box<Diagnostic>> {
         unreachable!("the pattern parser reads a negative literal as one operand")
     }
 }

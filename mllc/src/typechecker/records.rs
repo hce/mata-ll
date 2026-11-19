@@ -136,9 +136,10 @@ impl Checker {
                     self.lower_pattern(p);
                 }
             }
-            Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => {
-                self.lower_pattern(inner)
-            }
+            Pattern::Paren(inner)
+            | Pattern::As(_, inner)
+            | Pattern::Bang(inner)
+            | Pattern::Spanned(_, inner) => self.lower_pattern(inner),
             Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
             Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
         }
@@ -353,7 +354,10 @@ impl Checker {
                 Subst::from_map(tv_map)
             };
             let (before, after) = (instantiate(self), instantiate(self));
-            let s = self.unify(&rec_ty.apply_subst(&subst), &info.result_type.apply_subst(&before))?;
+            // A record that is not of the constructor's type is what is
+            // wrong; a new value of the wrong type, below, is.
+            let s = self.unify(&rec_ty.apply_subst(&subst), &info.result_type.apply_subst(&before))
+                .inspect_err(|_| self.blame(expr.fault()))?;
             subst = subst.compose(&s);
             for (i, field_ty) in info.field_types.iter().enumerate() {
                 if positions.contains(&i) {
@@ -371,7 +375,8 @@ impl Checker {
                 let (te, val_ty, s) = self.infer_expr(field_expr, &env2)?;
                 subst = subst.compose(&s);
                 let field_ty = info.field_types[*pos].apply_subst(&after);
-                let s = self.unify(&field_ty.apply_subst(&subst), &val_ty.apply_subst(&subst))?;
+                let s = self.unify(&field_ty.apply_subst(&subst), &val_ty.apply_subst(&subst))
+                    .inspect_err(|_| self.blame(field_expr.fault()))?;
                 subst = subst.compose(&s);
                 typed_updates.push((field_name.clone(), pos + 1, te));
             }
@@ -406,8 +411,14 @@ impl Checker {
                 })
                 .collect();
             let body = (0..arity).fold(Expr::Con(con.clone()), |acc, i| {
+                // The variable that holds a new value stands for that
+                // value, at its position: a value of the wrong type is
+                // reported where the update wrote it.
                 let arg = match updated(i) {
-                    Some(u) => Expr::Var(value(u)),
+                    Some(u) => match updates[u].1.start() {
+                        Some(at) => Expr::Var(value(u)).at(at),
+                        None => Expr::Var(value(u)),
+                    },
                     None => Expr::Var(kept(i)),
                 };
                 Expr::App(Box::new(acc), Box::new(arg))

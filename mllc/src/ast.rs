@@ -562,6 +562,16 @@ pub struct LocalDef {
     /// does the same for the guards of an equation with a `where` group.
     /// No stage after `desugar.rs` reads it.
     pub strict: bool,
+    /// Where the binding's equation begins in the source (for a pattern
+    /// binding, where the pattern does): the position of a type error
+    /// that is about the binding as a whole — its definition against its
+    /// uses or its signature — and the fallback for one inside it that no
+    /// expression or pattern locates. `None` for a binding the compiler
+    /// wrote (a join point, a lazy pattern's selector, a section's shared
+    /// operand).
+    pub span: Option<Span>,
+    /// Where the signature line `sig` came from stands.
+    pub sig_span: Option<Span>,
 }
 
 /// The name prefix of a pattern-guard JOIN POINT: the lazily `let`-bound
@@ -629,6 +639,8 @@ impl LocalDef {
             fixity: None,
             operand_cons: Vec::new(),
             strict: false,
+            span: None,
+            sig_span: None,
         }
     }
 
@@ -713,6 +725,18 @@ pub enum Pattern {
     /// every chain into `Constructor` nodes (`fixity::group`, the grouping
     /// expression chains go through); no chain reaches the type checker.
     OpChain(Box<PatChain>),
+    /// The pattern's source position — its first token —, by the rule and
+    /// with the transparency of `Expr::Spanned` (see there). The parser
+    /// marks every pattern that can REFUSE a type: a constructor, literal,
+    /// tuple, list or record pattern and an infix chain (`Pattern::at`). A
+    /// variable and a wildcard match at every type, so no type error can
+    /// originate at one, and they are never marked: the many places that
+    /// ask "is this pattern a plain variable?" (a `do` bind, a lambda
+    /// parameter, a binding's head) read the node itself. `(p)`, `x@p`
+    /// and `!p` are located by the `p` inside them, which is what GHC
+    /// names ("In the pattern: Just q" for `\(Just q) -> …`). The marker
+    /// is gone from the typed tree (`Checker::check_pattern`).
+    Spanned(Span, Box<Pattern>),
 }
 
 /// The body of `Pattern::OpChain`, shaped like `OpChain`. An operand
@@ -725,6 +749,12 @@ pub enum Pattern {
 pub struct PatChain {
     pub first: Pattern,
     pub rest: Vec<(ChainOp, Pattern)>,
+    /// Where each operand begins, `first` and then the right operands in
+    /// order (`rest.len() + 1` entries). The pattern a group of operands
+    /// becomes begins where its leftmost operand does, and that operand
+    /// may be a variable, which carries no position of its own
+    /// (`Pattern::Spanned`).
+    pub starts: Vec<Span>,
 }
 
 impl Clause {
@@ -802,9 +832,10 @@ impl Pattern {
                     p.for_each_var(f);
                 }
             }
-            Pattern::Paren(inner) | Pattern::Bang(inner) | Pattern::Lazy { inner, .. } => {
-                inner.for_each_var(f)
-            }
+            Pattern::Paren(inner)
+            | Pattern::Bang(inner)
+            | Pattern::Lazy { inner, .. }
+            | Pattern::Spanned(_, inner) => inner.for_each_var(f),
             Pattern::Tuple(elems) => {
                 for e in elems {
                     e.for_each_var(f);
@@ -820,6 +851,56 @@ impl Pattern {
                     operand.for_each_var(f);
                 }
             }
+        }
+    }
+
+    /// This pattern marked with the position of its first token — unless
+    /// it is one of the forms that carry none (see `Pattern::Spanned`): a
+    /// variable or wildcard, or a form located by the pattern inside it.
+    pub fn at(self, span: Span) -> Pattern {
+        match self {
+            Pattern::Var(_)
+            | Pattern::Wildcard
+            | Pattern::Paren(_)
+            | Pattern::As(..)
+            | Pattern::Bang(_)
+            | Pattern::Lazy { .. }
+            | Pattern::Spanned(..) => self,
+            Pattern::Constructor { .. }
+            | Pattern::Record { .. }
+            | Pattern::LitPat(_)
+            | Pattern::Tuple(_)
+            | Pattern::OpChain(_) => Pattern::Spanned(span, Box::new(self)),
+        }
+    }
+
+    /// The pattern under any position markers: THE accessor for a reader
+    /// that asks what shape a pattern has.
+    pub fn unspanned(&self) -> &Pattern {
+        let mut p = self;
+        while let Pattern::Spanned(_, inner) = p {
+            p = inner;
+        }
+        p
+    }
+
+    /// `unspanned`, by value.
+    pub fn into_unspanned(self) -> Pattern {
+        let mut p = self;
+        while let Pattern::Spanned(_, inner) = p {
+            p = *inner;
+        }
+        p
+    }
+
+    /// Where this pattern begins, when it says: its own marker, or that of
+    /// the pattern a `(…)`, `x@…` or `!…` holds (the position GHC reports
+    /// for those forms).
+    pub fn start(&self) -> Option<Span> {
+        match self {
+            Pattern::Spanned(span, _) => Some(*span),
+            Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => inner.start(),
+            _ => None,
         }
     }
 
@@ -882,9 +963,16 @@ pub enum Expr {
         params: Vec<String>,
         body: Box<Expr>,
     },
-    /// Infix operator application: `a + b`
+    /// Infix operator application: `a + b`. `op_at` is where the operator
+    /// stands in the source — an operator is a name, not a node, so its
+    /// position cannot be a `Spanned` marker; the type checker reports
+    /// what arises from the operator itself there (GHC: "No instance for
+    /// 'Num Bool' arising from a use of '+'", at the `+`). `None` for an
+    /// operator the compiler wrote (the `>>=` of a `do` block, the `&&`
+    /// between guard qualifiers).
     InfixApp {
         op: String,
+        op_at: Option<Span>,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
@@ -945,27 +1033,91 @@ pub enum Expr {
     OpFunc(String),
     /// Tuple expression: `(1, "hello", True)`
     Tuple(Vec<Expr>),
-    /// A transparent source-location marker wrapping a statement-boundary
-    /// expression (a do-statement, a let/where binding body, a case-branch or
-    /// guard body). It carries no semantics — every pass treats `Spanned(_, e)`
-    /// exactly as `e` — but lets the type checker attribute an error to the
-    /// offending statement's line instead of the enclosing clause head. The
-    /// wrapper is erased when the checker lowers to typed IR, so it never
-    /// reaches desugaring's output types or codegen. Introduced by the parser
-    /// at statement boundaries and survives `do`-desugaring (which is why it
-    /// lives on the expression, not on the statement nodes that desugar away).
+    /// The expression's source position: the line and column of its first
+    /// token. A transparent marker — it carries no meaning, every pass
+    /// treats `Spanned(_, e)` exactly as `e`, and the type checker erases
+    /// it when it builds the typed tree, so nothing after the checker (and
+    /// no generated code) can depend on it.
+    ///
+    /// THE POSITION INVARIANT. Every expression the program wrote can say
+    /// where it begins (`Expr::start`), and so can every pattern that can
+    /// refuse a type (`Pattern::Spanned`):
+    ///
+    ///   * the parser marks every ATOM — a name, a literal, a parenthesised,
+    ///     bracketed or record form — and every form that begins with a
+    ///     keyword (`\`, `if`, `case`, `let`, `do`), a field selection and
+    ///     a record update (`Parser::parse_expr_atom_dotted`, the one place);
+    ///   * a compound expression begins where its first token does, which
+    ///     is the marker of its leftmost atom: `start` descends through
+    ///     applications, infix applications, chains and ascriptions, so
+    ///     those nodes need no marker of their own, and neither does what
+    ///     fixity grouping builds from a chain;
+    ///   * a prefix minus is marked at its `-` when the chain is grouped
+    ///     (`fixity::Chain::negate`), an operator's own position is
+    ///     `InfixApp::op_at` (the marker on the head of the application a
+    ///     constructor or local operator becomes, `fixity::Op::apply`);
+    ///   * a node a lowering SYNTHESISES either wraps source expressions and
+    ///     patterns, which keep their markers, or stands for a construct
+    ///     that has none of its own (a join point, a match-failure `error`
+    ///     call) and is located by what encloses it.
+    ///
+    /// The type checker reports an error at the innermost expression or
+    /// pattern whose check failed (`Checker::error_span`), so a diagnostic
+    /// names the offending argument, guard, pattern or statement — GHC's
+    /// position — instead of the head of the enclosing equation.
+    ///
+    /// A reader that asks for an expression's SHAPE looks under the marker
+    /// with `Expr::unspanned` (the one accessor); a rewriter gets it
+    /// through `map_subexprs` like any other node.
     Spanned(Span, Box<Expr>),
 }
 
 impl Expr {
-    /// Peel any `Spanned` markers to reach the underlying expression, for the
-    /// occasional structural inspection that must see the real node shape.
+    /// Peel any `Spanned` markers to reach the underlying expression: THE
+    /// accessor for a structural inspection that must see the real node
+    /// shape.
     pub fn unspanned(&self) -> &Expr {
         let mut e = self;
         while let Expr::Spanned(_, inner) = e {
             e = inner;
         }
         e
+    }
+
+    /// `unspanned`, by value.
+    pub fn into_unspanned(self) -> Expr {
+        let mut e = self;
+        while let Expr::Spanned(_, inner) = e {
+            e = *inner;
+        }
+        e
+    }
+
+    /// This expression marked as beginning at `span` (see `Spanned`).
+    pub fn at(self, span: Span) -> Expr {
+        Expr::Spanned(span, Box::new(self))
+    }
+
+    /// Where this expression begins — the position of its first token —
+    /// when the source says: its own marker, or the start of the
+    /// sub-expression its first token belongs to. `None` for a node the
+    /// compiler wrote around nothing of the program's.
+    pub fn start(&self) -> Option<Span> {
+        let mut e = self;
+        loop {
+            match e {
+                Expr::Spanned(span, _) => return Some(*span),
+                Expr::App(first, _)
+                | Expr::InfixApp { lhs: first, .. }
+                | Expr::Ascription(first, _)
+                | Expr::RecordUpdate { expr: first, .. } => e = first,
+                Expr::OpChain(chain) => match chain.first.neg {
+                    Some(minus) => return Some(minus),
+                    None => e = &chain.first.expr,
+                },
+                _ => return None,
+            }
+        }
     }
 
     /// Rebuild this node with `f` applied to each DIRECT sub-expression.
@@ -992,8 +1144,9 @@ impl Expr {
                 params,
                 body: Box::new(f(*body)),
             },
-            Expr::InfixApp { op, lhs, rhs } => Expr::InfixApp {
+            Expr::InfixApp { op, op_at, lhs, rhs } => Expr::InfixApp {
                 op,
+                op_at,
                 lhs: Box::new(f(*lhs)),
                 rhs: Box::new(f(*rhs)),
             },
@@ -1035,6 +1188,8 @@ impl Expr {
                     fixity: ld.fixity,
                     operand_cons: ld.operand_cons,
                     strict: ld.strict,
+                    span: ld.span,
+                    sig_span: ld.sig_span,
                 }).collect(),
                 body: Box::new(f(*body)),
             },
@@ -1050,6 +1205,8 @@ impl Expr {
                         fixity: ld.fixity,
                         operand_cons: ld.operand_cons,
                         strict: ld.strict,
+                        span: ld.span,
+                        sig_span: ld.sig_span,
                     }).collect(),
                 },
                 DoStmt::PatternBind { pattern, expr, span, end } =>
@@ -1068,6 +1225,17 @@ impl Expr {
             Expr::Tuple(xs) => Expr::Tuple(xs.into_iter().map(|x| f(x)).collect()),
             Expr::Spanned(sp, inner) => Expr::Spanned(sp, Box::new(f(*inner))),
         }
+    }
+
+    /// Where an error about this expression's TYPE is reported: where it
+    /// begins, except that parentheses are never what is wrong — the
+    /// expression inside them is (GHC names `n`, not `(n)`, in `not (n)`).
+    pub fn fault(&self) -> Option<Span> {
+        let mut e = self;
+        while let Expr::Paren(inner) = e.unspanned() {
+            e = inner;
+        }
+        e.start()
     }
 
     /// Call `f` on every pattern of this expression tree, the nested

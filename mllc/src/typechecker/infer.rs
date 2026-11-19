@@ -461,9 +461,10 @@ impl Checker {
         };
         loop {
             match p {
-                Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => {
-                    p = inner.as_ref()
-                }
+                Pattern::Paren(inner)
+                | Pattern::As(_, inner)
+                | Pattern::Bang(inner)
+                | Pattern::Spanned(_, inner) => p = inner.as_ref(),
                 Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
                 Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
                 // A record pattern still here has no positional form (see
@@ -675,9 +676,10 @@ fn has_open_literal(p: &Pattern) -> bool {
     match p {
         Pattern::LitPat(Literal::Bool(_) | Literal::Unit) => false,
         Pattern::LitPat(_) => true,
-        Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => {
-            has_open_literal(inner)
-        }
+        Pattern::Paren(inner)
+        | Pattern::As(_, inner)
+        | Pattern::Bang(inner)
+        | Pattern::Spanned(_, inner) => has_open_literal(inner),
         Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
         Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
         Pattern::Constructor { args, .. } => args.iter().any(has_open_literal),
@@ -936,11 +938,11 @@ impl Checker {
                     self.wanted.truncate(wanted_before);
                     self.lit_pat_eq_wanted.truncate(lit_pat_before);
                     self.empty_cases.truncate(empty_cases_before);
-                    // Locate the error at the offending statement captured while
-                    // checking the body, falling back to the clause head for a
-                    // shape error that crossed no statement marker (e.g. an
-                    // argument-pattern mismatch).
-                    let span = self.error_span.take().unwrap_or(clause.span);
+                    // The error is where inference found it (`error_span`);
+                    // the clause head is the fallback for one that is about
+                    // the equation itself (its arity against a type that is
+                    // no function).
+                    let span = self.error_at(clause.span);
                     self.push_error_span(e, clause_ctx, span);
                 }
             }
@@ -1393,10 +1395,9 @@ impl Checker {
     }
 
     pub(super) fn check_clause(&mut self, clause: &Clause, fun_ty: &Ty, sig_skolems: &HashMap<TyVar, Ty>, ctx: &str) -> Result<(TClause, Subst), DiagnosticKind> {
-        // Start each clause with no captured statement span: any error raised
-        // while checking this clause records the offending statement's span via
-        // the `Spanned` markers, which the caller uses to locate the diagnostic
-        // instead of the clause head.
+        // Start each clause with no recorded error position (`error_span`):
+        // an error raised while checking this clause records where it is,
+        // and the caller reports it there.
         self.error_span = None;
         self.error_notes.clear();
         let mut local_env = self.env.clone();
@@ -1488,11 +1489,9 @@ impl Checker {
             let sig = match self.local_sig(ld) {
                 Ok(sig) => sig,
                 Err(e) => {
-                    self.push_error_span(
-                        e,
-                        where_binding_context(&ld.name, ctx),
-                        clause.span,
-                    );
+                    // At the signature line.
+                    let at = self.error_at(ld.sig_span.or(ld.span).unwrap_or(clause.span));
+                    self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
                     None
                 }
             };
@@ -1592,7 +1591,8 @@ impl Checker {
                 // class constraint on it — spuriously unresolved.
                 let cond_env = local_env.applied(&subst);
                 let (tcond, cond_ty, s1) = self.infer_expr(&guard.condition, &cond_env)?;
-                let s2 = self.unify(&cond_ty.apply_subst(&s1), &Ty::Con("Bool".into()))?;
+                let s2 = self.unify(&cond_ty.apply_subst(&s1), &Ty::Con("Bool".into()))
+                    .inspect_err(|_| self.blame(guard.condition.fault()))?;
                 let combined = s1.compose(&s2);
                 subst = subst.compose(&combined);
                 let body_env = local_env.applied(&subst);
@@ -1671,6 +1671,11 @@ impl Checker {
         subst: &mut Subst,
     ) -> Result<TLocalDef, DiagnosticKind> {
         let is_function = !ld.patterns.is_empty();
+        // Where an error about the binding as a whole is reported, and one
+        // inside it that no expression or pattern locates: the binding's
+        // own equation (a compiler-written binding has none and falls back
+        // to the clause).
+        let binding_span = ld.span.unwrap_or(clause_span);
         // Infer against the env with the accumulated substitution applied,
         // so a sibling where-binding already checked in this group (e.g.
         // `f` in `add10 = f 10`) is seen at its RESOLVED type rather than
@@ -1694,10 +1699,11 @@ impl Checker {
             // placeholder (see the recovery note in the doc comment).
             // (No givens: a fresh parameter variable has no skolem to refine.)
             let (tp, ps, _) = self.check_pattern(pat, &param_ty, env.to_mut()).unwrap_or_else(|e| {
+                let at = self.error_at(binding_span);
                 self.push_error_span(
                     e,
                     format!("a pattern of the where-binding '{}' ({})", ld.name, ctx),
-                    clause_span,
+                    at,
                 );
                 (TPattern::Wildcard, Subst::empty(), SkolemMap::new())
             });
@@ -1721,11 +1727,8 @@ impl Checker {
             self.wanted.truncate(wanted_before);
             self.lit_pat_eq_wanted.truncate(lit_pat_before);
             self.empty_cases.truncate(empty_cases_before);
-            self.push_error_span(
-                e,
-                where_binding_context(&ld.name, ctx),
-                clause_span,
-            );
+            let at = self.error_at(binding_span);
+            self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
             binding_errored = true;
             (TExpr::new(TExprKind::Var("error".into()), Ty::Unit), Ty::Unit, Subst::empty())
         });
@@ -1766,11 +1769,10 @@ impl Checker {
                     where_subst = where_subst.compose(&us);
                 }
                 Err(e) => {
-                    self.push_error_span(
-                        e,
-                        where_binding_context(&ld.name, ctx),
-                        clause_span,
-                    );
+                    // About the binding against its signature: at the
+                    // binding.
+                    let at = self.error_at(binding_span);
+                    self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
                     binding_errored = true;
                 }
             }
@@ -1792,11 +1794,9 @@ impl Checker {
             match self.unify(&pre_ty, &inferred_ty.apply_subst(subst)) {
                 Ok(us) => *subst = subst.compose(&us),
                 Err(e) => if !binding_errored {
-                    self.push_error_span(
-                        e,
-                        where_binding_context(&ld.name, ctx),
-                        clause_span,
-                    );
+                    // The definition against its uses: at the binding.
+                    let at = self.error_at(binding_span);
+                    self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
                 }
             }
         }
@@ -1878,7 +1878,8 @@ impl Checker {
             // uses it polymorphically from the start); its body is checked
             // rigidly against the signature below. A multi-equation function
             // carries the signature on each equation; it is read once.
-            let sig = self.local_sig(bind)?;
+            // A signature that cannot be read is reported where it stands.
+            let sig = self.local_sig(bind).inspect_err(|_| self.blame(bind.sig_span))?;
             let fv = match &sig {
                 Some(sig) => sig.ty.clone(),
                 None => self.fresh_var("_let"),
@@ -1902,23 +1903,28 @@ impl Checker {
         let mut tbinds = Vec::new();
         for bind in binds {
             let slot = slot_of[bind.name.as_str()];
-            let (te, tpatterns, bind_ty, s) = if bind.patterns.is_empty() {
-                let (te, ty, s) = self.infer_expr(&bind.body, &env)?;
-                (te, Vec::new(), ty, s)
+            let inferred = if bind.patterns.is_empty() {
+                self.infer_expr(&bind.body, &env).map(|(te, ty, s)| (te, Vec::new(), ty, s))
             } else {
-                self.infer_local_equation(bind, &env)?
+                self.infer_local_equation(bind, &env)
             };
+            // An error inside the binding that no expression or pattern of
+            // it locates is at the binding.
+            let (te, tpatterns, bind_ty, s) = inferred.inspect_err(|_| self.blame(bind.span))?;
             subst.compose_with(&s);
             env.apply_subst_mut(&s);
             if let Some(sig) = &sigs[slot] {
                 // Rigid check against the declared type (see
                 // check_local_sig); the unifier comes back demoted, so the
                 // pre-registered unification below is then the identity.
-                let us = self.check_local_sig(&bind.name, sig, &bind_ty, &subst, &env, &group, None)?;
+                let us = self.check_local_sig(&bind.name, sig, &bind_ty, &subst, &env, &group, None)
+                    .inspect_err(|_| self.blame(bind.span))?;
                 subst.compose_with(&us);
                 env.apply_subst_mut(&us);
             }
-            let us = self.unify(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst))?;
+            // The definition against its uses in the group: at the binding.
+            let us = self.unify(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst))
+                .inspect_err(|_| self.blame(bind.span))?;
             subst.compose_with(&us);
             env.apply_subst_mut(&us);
             tbinds.push(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te });
@@ -2037,7 +2043,22 @@ impl Checker {
     /// class-constrained local bindings monomorphic (one Lua closure; see
     /// HASKDIFF), so the polymorphism such a signature declares could not
     /// be honored. A foreign (Lua) declaration is top-level only.
+    ///
+    /// What reading the signature's type reports directly (an unknown type
+    /// name, a kind error) is located at the signature line: a type
+    /// carries no positions of its own.
     fn local_sig(&mut self, ld: &LocalDef) -> Result<Option<LocalSig>, DiagnosticKind> {
+        let reported = self.errors.len();
+        let sig = self.read_local_sig(ld);
+        if let Some(at) = ld.sig_span {
+            for diag in &mut self.errors[reported..] {
+                diag.span.get_or_insert(at);
+            }
+        }
+        sig
+    }
+
+    fn read_local_sig(&mut self, ld: &LocalDef) -> Result<Option<LocalSig>, DiagnosticKind> {
         let Some(sig) = &ld.sig else { return Ok(None) };
         self.check_type_kind(sig, &format!("the type signature for '{}'", ld.name));
         if extract_ffi_info(sig).is_some() {
@@ -2247,8 +2268,8 @@ impl Checker {
                     // the literal"); the recorded type lets the missing-`Eq`
                     // diagnostic name the pattern as the reason.
                     Literal::Integer(_) | Literal::BigInteger(_) => {
-                        self.wanted.push(("Num".to_string(), expected.clone(), self.stmt_span));
-                        self.wanted.push(("Eq".to_string(), expected.clone(), self.stmt_span));
+                        self.wanted.push(("Num".to_string(), expected.clone(), self.arising_at));
+                        self.wanted.push(("Eq".to_string(), expected.clone(), self.arising_at));
                         self.lit_pat_eq_wanted.push(expected.clone());
                         // The carried type is the EXPECTED type, resolved by
                         // whatever substitution closes over it later
@@ -2348,6 +2369,21 @@ impl Checker {
                 self.check_pattern(&positional, expected, env)
             }
             Pattern::Paren(inner) => self.check_pattern(inner, expected, env),
+            // A position marker: a pattern that does not fit the type it is
+            // matched at is where the error is — the innermost such
+            // pattern (`error_span`), so a wrong literal inside `Just "a"`
+            // is reported at the literal — and what the pattern asks for
+            // (a numeric literal's `Num` and `Eq`) arises here. The marker
+            // is erased.
+            Pattern::Spanned(span, inner) => {
+                let outer = self.arising_at.replace(*span);
+                let r = self.check_pattern(inner, expected, env);
+                self.arising_at = outer;
+                if r.is_err() {
+                    self.blame(Some(*span));
+                }
+                r
+            }
             // A bang changes when the value is evaluated, not its type.
             Pattern::Bang(inner) => {
                 let (tinner, s, g) = self.check_pattern(inner, expected, env)?;
@@ -2412,14 +2448,41 @@ impl Checker {
     /// a clean diagnostic BEFORE recursing deeper, so it can never overflow
     /// the native stack. See `crate::MAX_NESTING_DEPTH` /
     /// `crate::COMPILER_STACK_SIZE` for how limit and stack are calibrated.
+    ///
+    /// Position markers (`Expr::Spanned`) are taken off HERE, not by a
+    /// recursive call: a marker is not a level of the expression, so it
+    /// costs neither nesting depth nor stack. What arises while the marked
+    /// expression is inferred arises at the marker (`arising_at`), and the
+    /// marker is gone from the typed tree.
     pub(super) fn infer_expr(&mut self, expr: &Expr, env: &TypeEnv) -> Result<(TExpr, Ty, Subst), DiagnosticKind> {
-        if self.expr_depth >= crate::MAX_NESTING_DEPTH {
-            return Err(Self::expr_too_deep());
+        let outer = self.arising_at;
+        let inner = self.enter_marked(expr);
+        let r = if self.expr_depth >= crate::MAX_NESTING_DEPTH {
+            Err(Self::expr_too_deep())
+        } else {
+            self.expr_depth += 1;
+            let r = self.infer_expr_inner(inner, env);
+            self.expr_depth -= 1;
+            r
+        };
+        self.arising_at = outer;
+        // The error is at the innermost expression whose inference failed
+        // (`error_span`): this one, unless a part of it has said so first.
+        if r.is_err() {
+            self.blame(expr.start());
         }
-        self.expr_depth += 1;
-        let r = self.infer_expr_inner(expr, env);
-        self.expr_depth -= 1;
         r
+    }
+
+    /// `expr` under its position markers, with the innermost marker's
+    /// position made the current one (`arising_at`; the caller restores it).
+    fn enter_marked<'e>(&mut self, expr: &'e Expr) -> &'e Expr {
+        let mut e = expr;
+        while let Expr::Spanned(span, inner) = e {
+            self.arising_at = Some(*span);
+            e = inner;
+        }
+        e
     }
 
     /// The "expression nested too deeply" diagnostic shared by `infer_expr`
@@ -2435,35 +2498,9 @@ impl Checker {
         ))
     }
 
-    /// Latch a statement-boundary expression's span as the error location, for
-    /// a failure that surfaces at a PARENT unification (reconciling a branch's
-    /// type against the case/if result) rather than inside the branch's own
-    /// inference — where the `Spanned` arm's latch would already have fired.
-    /// No-op unless `e` is a `Spanned` marker and no inner statement has claimed
-    /// the location first.
-    fn latch_stmt_span(&mut self, e: &Expr) {
-        if self.error_span.is_none()
-            && let Expr::Spanned(sp, _) = e {
-            self.error_span = Some(*sp);
-        }
-    }
-
     fn infer_expr_inner(&mut self, expr: &Expr, env: &TypeEnv) -> Result<(TExpr, Ty, Subst), DiagnosticKind> {
         match expr {
-            // A transparent statement-boundary marker: infer the inner
-            // expression and, if it fails, latch this statement's span as the
-            // error location — but only if a deeper (inner) statement has not
-            // already claimed it, so the innermost failing statement wins. The
-            // marker is erased: the inner expression's typed IR is returned.
-            Expr::Spanned(span, inner) => {
-                let outer = self.stmt_span.replace(*span);
-                let r = self.infer_expr(inner, env);
-                self.stmt_span = outer;
-                if r.is_err() && self.error_span.is_none() {
-                    self.error_span = Some(*span);
-                }
-                r
-            }
+            Expr::Spanned(..) => unreachable!("`infer_expr` takes the position markers off"),
             Expr::Var(name) => {
                 if let Some(scheme) = env.lookup(name) {
                     let scheme = scheme.clone();
@@ -2502,7 +2539,7 @@ impl Checker {
                             if let Some(t) = inst_map.iter()
                                 .find(|(v, _)| v.name == c.type_var)
                                 .map(|(_, t)| t.clone()) {
-                                self.wanted.push((c.class_name.clone(), t, self.stmt_span));
+                                self.wanted.push((c.class_name.clone(), t, self.arising_at));
                             }
                         }
                     }
@@ -2526,14 +2563,14 @@ impl Checker {
                     Literal::Integer(_) | Literal::BigInteger(_) => {
                         let ty = self.fresh_var("_lit");
                         if let Ty::Var(v) = &ty {
-                            self.wanted.push(("Num".to_string(), Ty::Var(v.clone()), self.stmt_span));
+                            self.wanted.push(("Num".to_string(), Ty::Var(v.clone()), self.arising_at));
                         }
                         Ok((TExpr::new(TExprKind::Lit(Self::convert_literal(lit)), ty.clone()), ty, Subst::empty()))
                     }
                     Literal::Number(_) => {
                         let ty = self.fresh_var("_lit");
                         if let Ty::Var(v) = &ty {
-                            self.wanted.push(("Fractional".to_string(), Ty::Var(v.clone()), self.stmt_span));
+                            self.wanted.push(("Fractional".to_string(), Ty::Var(v.clone()), self.arising_at));
                         }
                         Ok((TExpr::new(TExprKind::Lit(Self::convert_literal(lit)), ty.clone()), ty, Subst::empty()))
                     }
@@ -2551,7 +2588,7 @@ impl Checker {
                     subst,
                 ))
             }
-            Expr::InfixApp { op, lhs, rhs } => {
+            Expr::InfixApp { op, op_at, lhs, rhs } => {
                 // Detect bind chains (from do-blocks) and process iteratively
                 // to avoid stack overflow on deeply nested expressions.
                 if (op == ">>=" || op == ">>") && self.is_bind_chain(rhs) {
@@ -2580,16 +2617,29 @@ impl Checker {
                     ));
                 }
 
-                // Desugar to App(App(op, lhs), rhs) for type inference
+                // Desugar to App(App(op, lhs), rhs) for type inference. The
+                // operator is marked where it stands, so what arises from
+                // it alone — its class constraints, a scope error — is
+                // reported there, and the application where its left
+                // operand begins, which is where the infix expression does.
                 let op_expr = if env.lookup(op).is_some() {
                     Expr::Var(op.clone())
                 } else {
                     Expr::OpFunc(op.clone())
                 };
+                let op_expr = match op_at {
+                    Some(at) => op_expr.at(*at),
+                    None => op_expr,
+                };
+                let start = lhs.start();
                 let desugared = Expr::App(
                     Box::new(Expr::App(Box::new(op_expr), Box::new(*lhs.clone()))),
                     Box::new(*rhs.clone()),
                 );
+                let desugared = match start {
+                    Some(start) => desugared.at(start),
+                    None => desugared,
+                };
                 let (te, ty, subst) = self.infer_expr(&desugared, env)?;
                 // Reconstruct as InfixApp in the TIR for codegen. App
                 // inference on the two-argument desugaring always yields
@@ -2627,7 +2677,7 @@ impl Checker {
                 // `Num Bool`), not crash in the emitted Lua arithmetic.
                 // Same wanted the numeric-literal arms push; an unresolved
                 // inner type flows into numeric defaulting like theirs.
-                self.wanted.push(("Num".to_string(), ty.clone(), self.stmt_span));
+                self.wanted.push(("Num".to_string(), ty.clone(), self.arising_at));
                 Ok((TExpr::new(TExprKind::Negate(Box::new(te)), ty.clone()), ty, s))
             }
             Expr::Lambda { params, body } => {
@@ -2660,7 +2710,8 @@ impl Checker {
             }
             Expr::If { cond, then_branch, else_branch } => {
                 let (tc, cond_ty, s1) = self.infer_expr(cond, env)?;
-                let sb = self.unify(&cond_ty, &Ty::Con("Bool".into()))?;
+                let sb = self.unify(&cond_ty, &Ty::Con("Bool".into()))
+                    .inspect_err(|_| self.blame(cond.fault()))?;
                 let s1 = s1.compose(&sb);
                 let env2 = env.applied(&s1);
                 let (tt, then_ty, s2) = self.infer_expr(then_branch, &env2)?;
@@ -2669,7 +2720,7 @@ impl Checker {
                 // then/else agree cleanly on their own; a mismatch reconciling
                 // them belongs at the else branch, not the clause head.
                 let s4 = self.unify(&then_ty.apply_subst(&s3), &else_ty)
-                    .inspect_err(|_| self.latch_stmt_span(else_branch))?;
+                    .inspect_err(|_| self.blame(else_branch.fault()))?;
                 let final_ty = then_ty.apply_subst(&s3).apply_subst(&s4);
                 Ok((
                     TExpr::new(TExprKind::If {
@@ -2870,11 +2921,11 @@ impl Checker {
     /// (unbound, or resolving to an outer binder of the same name) where GHC
     /// reports the type error.
     pub(super) fn is_bind_chain(&self, expr: &Expr) -> bool {
-        match expr {
+        match expr.unspanned() {
             Expr::Lambda { params, body } if params.len() == 1 => {
-                match body.as_ref() {
+                match body.unspanned() {
                     Expr::InfixApp { op, .. } if op == ">>=" || op == ">>" => true,
-                    Expr::Let { body, .. } => matches!(body.as_ref(),
+                    Expr::Let { body, .. } => matches!(body.unspanned(),
                         Expr::InfixApp { op, .. } if op == ">>=" || op == ">>"),
                     _ => false,
                 }
@@ -2897,12 +2948,12 @@ impl Checker {
         let mut current = expr;
 
         loop {
-            match current {
-                Expr::InfixApp { op, lhs, rhs } if op == ">>=" || op == ">>" => {
+            match current.unspanned() {
+                Expr::InfixApp { op, lhs, rhs, .. } if op == ">>=" || op == ">>" => {
                     // A one-parameter lambda is the desugarer's continuation
                     // (see is_bind_chain); anything else — including a
                     // multi-parameter lambda — is the chain's terminal.
-                    if let Expr::Lambda { params, body } = rhs.as_ref()
+                    if let Expr::Lambda { params, body } = rhs.unspanned()
                         && let [param] = params.as_slice()
                     {
                         stmts.push(BindStmt::Bind { op, lhs, param });
@@ -2983,7 +3034,10 @@ impl Checker {
                         Ty::arrow(param_ty.clone(), result_ty.clone()),
                         result_ty.clone(),
                     ));
-                    let s_unify = self.unify(&op_ty, &expected_op)?;
+                    // A statement that is no action of the block's monad
+                    // is where the error is.
+                    let s_unify = self.unify(&op_ty, &expected_op)
+                        .inspect_err(|_| self.blame(lhs.fault()))?;
                     subst.compose_with(&s_unify);
                     local_env.apply_subst_mut(&s_unify);
                     let bound_ty = param_ty.apply_subst(&s_unify);
@@ -3027,12 +3081,17 @@ impl Checker {
         // A `let` statement is transparent here: `let ... in rest` has the
         // type of `rest`.
         let mut cont_ty = terminal_ty.clone();
-        for tstmt in typed_stmts.iter().rev() {
-            if let TypedStmt::Bind(tb) = tstmt {
+        // Where the continuation of the bind at hand begins: the statement
+        // after it, which is what does not fit when the two disagree.
+        let mut cont_at = current.start();
+        for (tstmt, stmt) in typed_stmts.iter().zip(&stmts).rev() {
+            if let (TypedStmt::Bind(tb), BindStmt::Bind { lhs, .. }) = (tstmt, stmt) {
                 let rt = tb.result_ty.apply_subst(&subst);
-                let s = self.unify(&rt, &cont_ty.apply_subst(&subst))?;
+                let s = self.unify(&rt, &cont_ty.apply_subst(&subst))
+                    .inspect_err(|_| self.blame(cont_at))?;
                 subst.compose_with(&s);
                 cont_ty = rt.apply_subst(&s);
+                cont_at = lhs.start();
             }
         }
 
@@ -3161,7 +3220,8 @@ impl Checker {
             for guard in &branch.guards {
                 let genv = Self::branch_env(&branch_env, &subst, &givens);
                 let (tcond, cond_ty, gs1) = self.infer_expr(&guard.condition, &genv)?;
-                let gs2 = self.unify(&cond_ty.apply_subst(&gs1), &Ty::Con("Bool".into()))?;
+                let gs2 = self.unify(&cond_ty.apply_subst(&gs1), &Ty::Con("Bool".into()))
+                    .inspect_err(|_| self.blame(guard.condition.fault()))?;
                 subst = subst.compose(&gs1).compose(&gs2);
                 let genv2 = Self::branch_env(&branch_env, &subst, &givens);
                 let ret = result_ty.apply_subst(&subst).demote_skolems(&givens);
@@ -3203,20 +3263,25 @@ impl Checker {
         let missing = if !written_empty {
             self.check_exhaustiveness(&case_patterns, Some(&resolved_scrut_ty))
         } else if matches!(type_head(&resolved_scrut_ty), Ty::Var(_)) {
-            self.empty_cases.push((resolved_scrut_ty.clone(), self.stmt_span));
+            self.empty_cases.push((resolved_scrut_ty.clone(), self.arising_at));
             Vec::new()
         } else {
             self.empty_case_witnesses(&resolved_scrut_ty)
         };
         if !missing.is_empty() {
             let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
-            self.push_error_ctx(
-                DiagnosticKind::NonExhaustive(format!(
-                    "case expression in '{}': missing patterns for {}",
-                    fn_name, missing.join(", ")
-                )),
-                format!("definition of '{}'", fn_name),
-            );
+            let kind = DiagnosticKind::NonExhaustive(format!(
+                "case expression in '{}': missing patterns for {}",
+                fn_name, missing.join(", ")
+            ));
+            let ctx = format!("definition of '{}'", fn_name);
+            // At the `case`: the marked expression being inferred (for a
+            // case the compiler wrote, the construct it stands for — a
+            // lambda over a pattern is marked at its backslash).
+            match self.arising_at {
+                Some(at) => self.push_error_span(kind, ctx, at),
+                None => self.push_error_ctx(kind, ctx),
+            }
         } else {
             let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
             let warn_rows: Vec<Vec<PatCell<'_>>> = case_patterns.iter()
@@ -3224,7 +3289,7 @@ impl Checker {
                 .collect();
             self.warn_literal_fallthrough(
                 &format!("the case expression in '{}'", fn_name), &fn_name,
-                &warn_rows, &[Some(resolved_scrut_ty.clone())], None);
+                &warn_rows, &[Some(resolved_scrut_ty.clone())], self.arising_at);
         }
 
         let final_ty = result_ty.apply_subst(&subst);
@@ -3271,12 +3336,12 @@ impl Checker {
     ) -> Result<(TExpr, Subst), DiagnosticKind> {
         if checking {
             return self.check_expr_typed(body, ret, env)
-                .inspect_err(|_| self.latch_stmt_span(body));
+                .inspect_err(|_| self.blame(body.fault()));
         }
         let (tb, body_ty, body_subst) = self.infer_expr(body, env)?;
         let s = self.unify(&ret.apply_subst(&body_subst), &body_ty)
             .inspect_err(|_| {
-                self.latch_stmt_span(body);
+                self.blame(body.fault());
                 if refined {
                     self.inferred_result_refinement_note();
                 }
@@ -3314,6 +3379,13 @@ impl Checker {
     fn infer_app(
         &mut self, func: &Expr, arg: &Expr, env: &TypeEnv, mult: Option<Mult>,
     ) -> Result<(TExpr, TExpr, Ty, Subst), DiagnosticKind> {
+        if mult.is_none()
+            && let Expr::App(head, each) = func.unspanned()
+            && let Expr::Lambda { params, body } = each.unspanned()
+            && matches!(head.unspanned(), Expr::Var(n) if n == WiredIn::ConcatMap.name())
+        {
+            return self.infer_generator(head, params, body, arg, env);
+        }
         let (tf, func_ty, s1) = self.infer_expr(func, env)?;
         let env2 = env.applied(&s1);
         let ret_ty = self.fresh_var("_r");
@@ -3358,7 +3430,8 @@ impl Checker {
             if let Ty::Forall(..) = **param_ty {
                 let (skolem_body, skolems) = self.skolemize_rank2_param(param_ty);
                 // Directly check the argument against the skolemized param type
-                let s_arg = self.unify(&arg_ty, &skolem_body)?;
+                let s_arg = self.unify(&arg_ty, &skolem_body)
+                    .inspect_err(|_| self.blame(arg.fault()))?;
                 // Connect return type
                 let s_ret = self.unify(&ret_ty, &func_ret.apply_subst(&s_arg))?;
                 let combined = s_arg.compose(&s_ret);
@@ -3366,14 +3439,59 @@ impl Checker {
                 self.check_rank2_escape(&skolems, &ret_ty, &combined, &env3)?;
                 combined
             } else {
-                self.unify(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult))?
+                // The function takes an argument, so a mismatch is between
+                // its parameter type and this argument: the argument is
+                // what is wrong (GHC: "In the first argument of 'f',
+                // namely 'x'").
+                self.unify(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult))
+                    .inspect_err(|_| self.blame(arg.fault()))?
             }
         } else {
+            // Not (yet) a function type: the application as a whole is
+            // blamed, by `infer_expr`.
             self.unify(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult))?
         };
 
         let final_ty = ret_ty.apply_subst(&s3);
         Ok((tf, ta, final_ty, s1.compose(&s2).compose(&s3)))
+    }
+
+    /// `concatMap (\x -> rest) source` — what a list comprehension's
+    /// generator `x <- source` is (`Parser::desugar_list_comprehension`) —
+    /// typed in SOURCE order: the generator's list first, then the lambda
+    /// checked with its binder at the element type. The general rule types
+    /// the function before its last argument, so every qualifier after the
+    /// generator was inferred with `x` at an unknown type, and a qualifier
+    /// that misused `x` was only found out when the list arrived: `[y | x
+    /// <- xs, let y = x + 1, y && True]` blamed `xs`. GHC checks the
+    /// qualifiers left to right and reports the guard. The typed tree is
+    /// the application's, as the general rule builds it.
+    fn infer_generator(
+        &mut self, head: &Expr, params: &[String], body: &Expr, source: &Expr, env: &TypeEnv,
+    ) -> Result<(TExpr, TExpr, Ty, Subst), DiagnosticKind> {
+        let (thead, head_ty, s0) = self.infer_expr(head, env)?;
+        let env1 = env.applied(&s0);
+        let (tsource, source_ty, s1) = self.infer_expr(source, &env1)?;
+        let each_ty = self.fresh_var("_g");
+        let ret_ty = self.fresh_var("_r");
+        let (m_each, m_source) = (self.fresh_mult(), self.fresh_mult());
+        let wanted = Ty::arrow_m(
+            each_ty.clone(),
+            Ty::arrow_m(source_ty, ret_ty.clone(), m_source),
+            m_each,
+        );
+        let s2 = self.unify(&head_ty.apply_subst(&s1), &wanted)
+            .inspect_err(|_| self.blame(source.fault()))?;
+        let subst = s0.compose(&s1).compose(&s2);
+        let env2 = env.applied(&subst);
+        let (teach, s3) = self.check_lambda(params, body, &each_ty.apply_subst(&subst), &env2)?;
+        let subst = subst.compose(&s3);
+        let final_ty = ret_ty.apply_subst(&subst);
+        let partial_ty = Ty::arrow_m(
+            tsource.ty.apply_subst(&subst), final_ty.clone(), subst.resolve_mult(m_source),
+        );
+        let tf = TExpr::new(TExprKind::App(Box::new(thead), Box::new(teach)), partial_ty);
+        Ok((tf, tsource, final_ty, subst))
     }
 
     /// Skolemize a higher-rank parameter type: every leading quantifier
@@ -3535,12 +3653,23 @@ impl Checker {
     }
 
     pub(super) fn check_expr_typed(&mut self, expr: &Expr, expected: &Ty, env: &TypeEnv) -> Result<(TExpr, Subst), DiagnosticKind> {
-        if self.expr_depth >= crate::MAX_NESTING_DEPTH {
-            return Err(Self::expr_too_deep());
+        // Position markers come off here, as in `infer_expr`.
+        let outer = self.arising_at;
+        let inner = self.enter_marked(expr);
+        let r = if self.expr_depth >= crate::MAX_NESTING_DEPTH {
+            Err(Self::expr_too_deep())
+        } else {
+            self.expr_depth += 1;
+            let r = self.check_expr_typed_inner(inner, expected, env);
+            self.expr_depth -= 1;
+            r
+        };
+        self.arising_at = outer;
+        // As in `infer_expr`: an expression that does not have the expected
+        // type is where the error is.
+        if r.is_err() {
+            self.blame(expr.start());
         }
-        self.expr_depth += 1;
-        let r = self.check_expr_typed_inner(expr, expected, env);
-        self.expr_depth -= 1;
         r
     }
 
@@ -3558,15 +3687,7 @@ impl Checker {
     /// the expected type, as before.
     pub(super) fn check_expr_typed_inner(&mut self, expr: &Expr, expected: &Ty, env: &TypeEnv) -> Result<(TExpr, Subst), DiagnosticKind> {
         match expr {
-            Expr::Spanned(span, inner) => {
-                let outer = self.stmt_span.replace(*span);
-                let r = self.check_expr_typed(inner, expected, env);
-                self.stmt_span = outer;
-                if r.is_err() && self.error_span.is_none() {
-                    self.error_span = Some(*span);
-                }
-                r
-            }
+            Expr::Spanned(..) => unreachable!("`check_expr_typed` takes the position markers off"),
             Expr::Paren(inner) => {
                 let (te, s) = self.check_expr_typed(inner, expected, env)?;
                 let ty = te.ty.clone();
@@ -3574,15 +3695,16 @@ impl Checker {
             }
             Expr::If { cond, then_branch, else_branch } => {
                 let (tc, cond_ty, s1) = self.infer_expr(cond, env)?;
-                let sb = self.unify(&cond_ty, &Ty::Con("Bool".into()))?;
+                let sb = self.unify(&cond_ty, &Ty::Con("Bool".into()))
+                    .inspect_err(|_| self.blame(cond.fault()))?;
                 let s1 = s1.compose(&sb);
                 let env2 = env.applied(&s1);
                 let (tt, s2) = self.check_expr_typed(then_branch, &expected.apply_subst(&s1), &env2)
-                    .inspect_err(|_| self.latch_stmt_span(then_branch))?;
+                    .inspect_err(|_| self.blame(then_branch.fault()))?;
                 let s12 = s1.compose(&s2);
                 let env3 = env.applied(&s12);
                 let (te, s3) = self.check_expr_typed(else_branch, &expected.apply_subst(&s12), &env3)
-                    .inspect_err(|_| self.latch_stmt_span(else_branch))?;
+                    .inspect_err(|_| self.blame(else_branch.fault()))?;
                 let subst = s12.compose(&s3);
                 let final_ty = expected.apply_subst(&subst);
                 Ok((
@@ -3596,11 +3718,16 @@ impl Checker {
                 let (te, _, s) = self.check_case(scrutinee, branches, Some(expected), env)?;
                 Ok((te, s))
             }
-            // A lambda against a function type with a quantified parameter
-            // (rank 3): its binder must get the polymorphic type, which only
-            // checking can give it (`check_lambda`). Every other lambda is
-            // inferred as before.
-            Expr::Lambda { params, body } if arrow_has_forall_param(expected) => {
+            // A lambda against a known function type is CHECKED: each
+            // binder is bound at its parameter type and the body checked
+            // against what remains (`check_lambda`), as GHC checks it. That
+            // is what gives a binder the polymorphic type of a quantified
+            // parameter (rank 3), and what puts an error where it is: in
+            // `h :: Int -> Int; h = \(Just q) -> q` the pattern does not
+            // fit the parameter type, and inferring the lambda first would
+            // only find that its finished type differs from the expected
+            // one.
+            Expr::Lambda { params, body } if matches!(expected, Ty::Arrow(..)) => {
                 self.check_lambda(params, body, expected, env)
             }
             // A tuple against a tuple type of its arity: each component is

@@ -623,6 +623,12 @@ mll_test!(backslash_operators_import, "backslash_operators_import.mll");
 // `;` separates the items of the implicit block it stands in (Q97).
 mll_test!(case_alt_where, "case_alt_where.mll");
 mll_test!(block_semicolons, "block_semicolons.mll");
+
+// The forms typed in GHC's order of checking so that an error in them is
+// reported where it is (F13) — a lambda against a known function type, a
+// comprehension's generator before its later qualifiers, a list literal's
+// elements one by one — compute what they computed before.
+mll_test!(checked_lambda_generator_order, "checked_lambda_generator_order.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");

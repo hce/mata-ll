@@ -157,22 +157,39 @@ impl Desugar<'_> {
                 .unwrap_or(Expr::Lit(Literal::Bool(false))),
         };
 
-        let bind = |lhs: Expr, param: String, body: Expr| Expr::InfixApp {
+        // The continuation `\param -> rest` stands for the rest of the
+        // block, which begins at `rest_at`: the next statement (for a
+        // pattern bind, the pattern the continuation matches first). A
+        // statement that does not fit the block is reported there.
+        let bind = |lhs: Expr, param: String, body: Expr, rest_at: Option<Span>| Expr::InfixApp {
+            op_at: None,
             op: WiredIn::Bind.name().to_string(),
             lhs: Box::new(lhs),
-            rhs: Box::new(Expr::Lambda { params: vec![param], body: Box::new(body) }),
+            rhs: Box::new({
+                let rest = Expr::Lambda { params: vec![param], body: Box::new(body) };
+                match rest_at {
+                    Some(at) => rest.at(at),
+                    None => rest,
+                }
+            }),
         };
 
         for (i, stmt) in stmts {
             result = match stmt {
-                DoStmt::Expr(expr) => bind(self.expr(expr), "_".to_string(), result),
-                DoStmt::Bind { name, expr } => bind(self.expr(expr), name, result),
+                DoStmt::Expr(expr) => {
+                    let rest_at = result.start();
+                    bind(self.expr(expr), "_".to_string(), result, rest_at)
+                }
+                DoStmt::Bind { name, expr } => {
+                    let rest_at = result.start();
+                    bind(self.expr(expr), name, result, rest_at)
+                }
                 DoStmt::DoLet { binds } => {
                     // Emit the whole `let` group as ONE multi-bind `Expr::Let` so
                     // all bindings share a single mutually-recursive scope. Splitting
                     // it into nested single-bind Lets would make each binding see
                     // only its predecessors, breaking forward references.
-                    let binds = binds.into_iter().map(|b| LocalDef {
+                    let binds: Vec<LocalDef> = binds.into_iter().map(|b| LocalDef {
                         name: b.name,
                         patterns: b.patterns,
                         body: self.expr(b.body),
@@ -180,12 +197,21 @@ impl Desugar<'_> {
                         fixity: b.fixity,
                         operand_cons: b.operand_cons,
                         strict: b.strict,
+                        span: b.span,
+                        sig_span: b.sig_span,
                     }).collect();
                     // A strict binding of the group (`let !x = e`) is
                     // evaluated before the statements after it — GHC reads
                     // `do { let !x = e; stmts }` as `let !x = e in do
                     // { stmts }`.
-                    Expr::let_in(binds, result, WiredIn::Seq.name())
+                    // The `let … in rest` this statement becomes begins
+                    // where its first binding does.
+                    let at = binds.first().and_then(|b| b.span);
+                    let block = Expr::let_in(binds, result, WiredIn::Seq.name());
+                    match at {
+                        Some(at) => block.at(at),
+                        None => block,
+                    }
                 }
                 DoStmt::PatternBind { pattern, expr, span, end } => {
                     // pat <- expr  =>  expr >>= \__pat -> case __pat of
@@ -218,8 +244,9 @@ impl Desugar<'_> {
                     let case = Expr::Case {
                         scrutinee: Box::new(Expr::Var(fresh.clone())),
                         branches,
-                    };
-                    bind(self.expr(expr), fresh, case)
+                    }
+                    .at(span);
+                    bind(self.expr(expr), fresh, case, Some(span))
                 }
             };
         }
@@ -258,9 +285,10 @@ impl Desugar<'_> {
             Pattern::Var(_) | Pattern::Wildcard => true,
             Pattern::LitPat(Literal::Unit) => true,
             Pattern::LitPat(_) => false,
-            Pattern::Paren(inner) | Pattern::As(_, inner) | Pattern::Bang(inner) => {
-                self.pattern_irrefutable(inner)
-            }
+            Pattern::Paren(inner)
+            | Pattern::As(_, inner)
+            | Pattern::Bang(inner)
+            | Pattern::Spanned(_, inner) => self.pattern_irrefutable(inner),
             Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
             Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
             Pattern::Tuple(ps) => ps.iter().all(|q| self.pattern_irrefutable(q)),
@@ -298,23 +326,46 @@ fn flatten_callee_lambda(app: Expr) -> Expr {
     }
     args.reverse();
     // The callee is almost always parenthesized for application — `(\t -> …) x`
-    // parses as `App(Paren(Lambda), x)`. Peel redundant parens to reach it.
-    while let Expr::Paren(inner) = head {
-        head = *inner;
+    // parses as `App(Paren(Lambda), x)`, each layer under its position
+    // marker. Peel redundant parens (and the markers) to reach it; the
+    // flattened callee keeps the outermost marker, since it still begins
+    // where the callee did.
+    let at = head.start();
+    loop {
+        head = match head {
+            Expr::Paren(inner) | Expr::Spanned(_, inner) => *inner,
+            other => {
+                head = other;
+                break;
+            }
+        };
     }
     if let Expr::Lambda { mut params, mut body } = head {
         loop {
-            match *body {
-                Expr::Lambda { params: inner, body: inner_body } => {
-                    params.extend(inner);
-                    body = inner_body;
-                }
-                // peel a redundant paren around the inner lambda
-                Expr::Paren(inner) if matches!(*inner, Expr::Lambda { .. }) => body = inner,
-                other => { body = Box::new(other); break; }
+            // A lambda directly under the body's markers, or under one
+            // redundant paren around it.
+            let inner = match body.unspanned() {
+                Expr::Paren(inner) => inner.unspanned(),
+                other => other,
+            };
+            if !matches!(inner, Expr::Lambda { .. }) {
+                break;
             }
+            let peeled = match body.into_unspanned() {
+                Expr::Paren(inner) => inner.into_unspanned(),
+                other => other,
+            };
+            let Expr::Lambda { params: inner, body: inner_body } = peeled else {
+                unreachable!("checked above")
+            };
+            params.extend(inner);
+            body = inner_body;
         }
         head = Expr::Lambda { params, body };
     }
+    let head = match at {
+        Some(at) => head.at(at),
+        None => head,
+    };
     args.into_iter().fold(head, |f, a| Expr::App(Box::new(f), Box::new(a)))
 }

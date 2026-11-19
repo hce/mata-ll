@@ -423,10 +423,59 @@ threaded into the checker via `check_module_with_local_start`.
 
 ## 2. The two IRs
 
-**AST (`ast.rs`)** — the parse tree. Untyped. Source `Pos` (col/row) attached
-for error messages. Do-notation and list comprehensions exist here only
-briefly: list comprehensions are desugared *in the parser*; do-notation is
-desugared in stage 5.
+**AST (`ast.rs`)** — the parse tree. Untyped. Do-notation and list
+comprehensions exist here only briefly: list comprehensions are desugared
+*in the parser*; do-notation is desugared in stage 5.
+
+**Source positions — the position invariant.** *Every expression the
+program wrote can say where it begins, and so can every pattern that can
+refuse a type.* A position is a `Span` (line and column of the first
+token), and it lives in the tree as a transparent wrapper:
+`Expr::Spanned(Span, Box<Expr>)` and `Pattern::Spanned(Span, Box<Pattern>)`.
+
+- *Who marks.* The parser, at one place per kind: `parse_expr_atom_dotted`
+  marks every expression ATOM (a name, a literal, a parenthesised,
+  bracketed or record form, every form that begins with a keyword — `\`,
+  `if`, `case`, `let`, `do` — and each field selection built over an
+  atom); `parse_pattern_atom`, `parse_pattern_operand` and
+  `parse_pattern_inner` mark a pattern through `Pattern::at`, which marks
+  a constructor, literal, tuple, list, record or infix pattern and leaves
+  a variable or wildcard bare — those match at every type, so no type
+  error originates at one, and the many readers that ask "is this a plain
+  variable?" (a `do` bind, a lambda parameter, a binding's head) see the
+  node itself. `(p)`, `x@p` and `!p` are located by the `p` inside.
+- *What needs no marker.* A compound expression begins where its first
+  token does: `Expr::start` descends through `App`, `InfixApp`,
+  `Ascription`, `RecordUpdate` and `OpChain` to the leftmost atom. So the
+  nodes fixity grouping builds (`fixity::group`) are located for free.
+- *What is not a node.* An operator is a name: its position is
+  `ChainOp::span` before grouping and `InfixApp::op_at` after (for a
+  constructor or local operator, which becomes an application, a marker on
+  the application's head, with the application itself marked at its left
+  operand — `fixity::Op::apply`). A prefix minus is marked at its `-`
+  (`Chain::negate`). The operands of a pattern chain travel with their
+  start positions (`PatChain::starts`), since a variable operand has none.
+  A local binding knows where its equation begins and where its signature
+  line stands (`LocalDef::span`, `sig_span`).
+- *Synthesised nodes.* A lowering either wraps source expressions and
+  patterns, which keep their markers (a guard chain's `if`/`case` spine, a
+  pattern binding's selectors, a comprehension's `concatMap`), or marks
+  what it builds with the position of the construct it stands for: a
+  `do` block's continuation lambda at the next statement, a pattern bind's
+  `case` at the pattern, a `do`-`let` at its first binding, a list
+  literal's cons cell at its element, a record update's new-value variable
+  at the value. A node that stands for nothing of the program's (a join
+  point, a match-failure `error`) has no position and is located by what
+  encloses it.
+- *Who reads.* The type checker alone (below: `error_span`, `arising_at`).
+  It takes the markers off without a recursion level (`enter_marked`) and
+  builds the typed tree without them, so nothing after it — and no
+  generated code — can depend on a position. A pass that inspects an AST
+  SHAPE before the checker looks under the markers with the one accessor,
+  `Expr::unspanned` / `Pattern::unspanned` (`desugar::flatten_callee_lambda`,
+  `is_bind_chain`, `infer_generator`, the parser's `pg_join`, the modules
+  pass's `operand_is_call_free`); a rewriter reaches the inside through
+  `map_subexprs` like any other child.
 
 **TIR — Typed Intermediate Representation (`tir.rs`)** — "like the AST but
 every expression carries its resolved type." This is the central data
@@ -530,6 +579,44 @@ Order matters because later passes depend on earlier registrations:
 7. **Pass 6** — collect exports + check function definitions (the actual
    inference over bodies).
 
+### Where an error is reported (`error_span`, `blame`)
+
+Inference returns `Result<_, DiagnosticKind>`; the position travels beside
+it, in `Checker::error_span`: *the position of the innermost expression or
+pattern whose check failed*. `blame(at)` records a position only while none
+is recorded, and an error passes the node it arose at first, so the deepest
+node wins without any bookkeeping:
+
+- `infer_expr` and `check_expr_typed` blame the expression they were given
+  (`Expr::start`), `check_pattern` the marked pattern;
+- a rule that knows which of its parts is at fault blames that part before
+  it returns the error: an application its argument (`infer_app`; the
+  function's type was an arrow, so the mismatch is between parameter and
+  argument), an `if` and a guard their condition, a `case` the
+  alternative's body, a bind chain the statement that is no action of the
+  block's monad, a record update the new value, a let group the binding
+  whose definition disagrees with its uses or its signature. These use
+  `Expr::fault`, which looks inside parentheses: `(n)` is never what is
+  wrong, `n` is;
+- whoever turns the error into a diagnostic takes the position
+  (`error_at(fallback)`): `check_function` with the clause head as the
+  fallback (an arity error of the equation itself), `check_where_binding`
+  with the binding's own equation.
+
+Three typing rules exist so that the node found inconsistent is the one
+GHC names. A lambda against a known function type is CHECKED
+(`check_lambda`: binders at the parameter types, body against the rest) —
+inferred first, a pattern parameter that does not fit would only show as
+a mismatch of the finished lambda. `concatMap (\x -> rest) source`, which
+is what a comprehension's generator lowers to, is typed source first
+(`infer_generator`), so the qualifiers are checked in source order. And
+the continuation of a `do` statement is blamed at the statement after it.
+What remains different from GHC is the direction of checking: GHC checks
+an argument against the parameter type and descends into it (`not (negate
+n)` is reported at `n`); mata-ll infers the argument and reports the
+argument. Pinned, position by position against GHC, in
+`compile_errors.rs` ("F13").
+
 ### Other checker responsibilities
 - **Exhaustiveness checking** (`check_exhaustiveness`, `typechecker/infer.rs`)
   — warns/errors on non-exhaustive pattern matches (see §6 for the algorithm
@@ -571,10 +658,12 @@ Order matters because later passes depend on earlier registrations:
   declaration what the list cannot hold: a constraint on the class
   variable, a compound argument, an unknown class, a variable the type
   does not mention), and `emit_use_constraints` turns each use into a
-  *wanted* at the instantiated type, tagged with the span of the
-  statement it arose in (`stmt_span`, the innermost `Expr::Spanned`
-  marker being inferred), which is where a failure is reported; the
-  binding's span is the fallback outside any statement. A builtin class also states GHC's
+  *wanted* at the instantiated type, tagged with the position it arose at
+  (`arising_at`, the innermost `Expr::Spanned` / `Pattern::Spanned` marker
+  being checked: the variable or operator being instantiated, a literal,
+  a negation's `-`, a literal pattern), which is where a failure is
+  reported — GHC's "arising from a use of '+'" position; the binding's
+  span is the fallback for a constraint that arose at no marked node. A builtin class also states GHC's
   `MINIMAL` formula (`ClassInfo::minimal`, beside its method list) and
   its default methods as mata-ll source snippets
   (`register_builtin_default`, parsed once by
