@@ -24,11 +24,12 @@ Everything is orchestrated by `mllc/src/lib.rs:compile`. The stages, in order:
 | 5 | Desugar do-notation | `desugar::desugar_module` | AST → AST |
 | 6 | Type check | `typechecker::Checker::check_module_with_local_start` | AST → **TIR** (`tir::TModule`); its last step, `strict_fields::lower`, writes the evaluation of strict constructor fields into the TIR (below) |
 | 7 | Monomorphize | `mono::Monomorphizer::run` | TIR → TIR (specialized) |
-| 8 | Verify | `mono::Monomorphizer::verify` (→ `verify::check`) | TIR → TIR (unchanged; errors if an invariant is violated) |
+| 8 | Verify | `verify::check` | TIR → TIR (unchanged; errors if an invariant is violated) |
 | 9 | Constant fold | `fold::fold_module` | TIR → TIR |
-| 10 | Split deep expressions | `split::split_module` | TIR → TIR (sub-expressions past the host parser's nesting and register budgets hoisted into `let`s; see §7a) |
-| 11 | Dead-code elimination | `dce::eliminate` | TIR → TIR (unreachable functions dropped) |
-| 12 | Codegen (+ demand analysis) | `codegen::generate` | TIR → Lua source `String` |
+| 10 | Erase newtype constructors | `newtype_erase::erase` | TIR → TIR (every saturated `N e` of a newtype constructor `N` becomes `e`, so the later passes weigh the expression that is computed) |
+| 11 | Split deep expressions | `split::split_module` | TIR → TIR (sub-expressions past the host parser's nesting and register budgets hoisted into `let`s; see §7a) |
+| 12 | Dead-code elimination | `dce::eliminate` | TIR → TIR (unreachable functions dropped) |
+| 13 | Codegen (+ demand analysis) | `codegen::generate` | TIR → Lua source `String` |
 
 Two ordering facts that are easy to get wrong and matter:
 
@@ -482,11 +483,11 @@ every expression carries its resolved type." This is the central data
 structure for the back half of the compiler. Key types:
 
 - `TModule` — the typed program.
-- `TExpr` (`tir.rs:77`) — an expression **plus its resolved `Ty`**. This
+- `TExpr` (`tir.rs`) — an expression **plus its resolved `Ty`**. This
   invariant — *every `TExpr` has a concrete-after-substitution type* — is
   what makes monomorphization and type-directed codegen (e.g. type-specialized
   `show`) possible.
-- `TExprKind` (`tir.rs:270`) — the actual expression shapes.
+- `TExprKind` (`tir.rs`) — the actual expression shapes.
 - `TFunction` / `TClause` / `TGuard` — functions are multi-clause with guards.
 - `TPattern` — patterns for case/clause matching.
 
@@ -504,24 +505,28 @@ The checker is a directory, `mllc/src/typechecker/`, split by concern:
 `mod.rs` (the `Checker` itself: instantiate/generalize/unify, the module
 passes), `infer.rs` (expression/pattern inference + exhaustiveness),
 `solve.rs` (typeclass constraint solving), `derive.rs` (`deriving`
-implementations), `kind.rs` (kind inference/checking), and `usage.rs`
-(linear-usage checking for `%1` arrows).
+implementations), `kind.rs` (kind inference/checking), `records.rs`
+(what a field label means in construction, patterns, selectors and
+update), `prelude.rs` (registration of the builtin classes, instances
+and primitive schemes), `ffi.rs` (validation of export and FFI import
+signatures), and `usage.rs` (linear-usage checking for `%1` arrows).
 
 ### Representation (`types.rs`)
-- `Ty` (`types.rs:35`) — types: variables, constructors, applications, etc.
+- `Ty` (`types.rs`) — types: variables, constructors, applications, etc.
 - `TyVar` — unification variables.
-- `Scheme` (`types.rs:257`) — a polymorphic type: `forall` quantified vars +
+- `Scheme` (`types.rs`) — a polymorphic type: `forall` quantified vars +
   constraints + body. Produced by generalization, consumed by instantiation.
-- `Subst` (`types.rs:300`) — substitution map from `TyVar` → `Ty`. The
+- `Subst` (`types.rs`) — substitution map from `TyVar` → `Ty`. The
   workhorse; `apply_subst` is applied throughout.
 - `TyConstraint` — a class constraint like `Show a`.
-- `Kind` (`types.rs:13`) — `Type` / `Symbol` / `Fn`, for kind checking (type
-  families and type-level symbols need this).
+- `Kind` (`types.rs`) — `Type` / `Symbol` / `Arrow` / `Promoted` (the kind
+  of a promoted data type) / `Var` (a kind variable during inference), for
+  kind checking.
 
 ### The three HM primitives
-- `instantiate` (`typechecker/mod.rs:547`) — replaces a scheme's quantified vars
+- `instantiate` (`instantiate_with_map` in `typechecker/mod.rs`) — replaces a scheme's quantified vars
   with fresh unification vars when a polymorphic value is *used*.
-- `generalize` (`typechecker/mod.rs:573`) — quantifies over free vars not bound in
+- `generalize` (`typechecker/mod.rs`) — quantifies over free vars not bound in
   the environment when a binding is *defined* (let-generalization).
 - **Unification** — solves `Ty ~ Ty` into the `Subst`, with the **occurs
   check** to reject infinite types. (Search `unify` in `typechecker/mod.rs`.)
@@ -546,7 +551,7 @@ a `Subst`; `instantiate` opens schemes at use sites, `generalize` closes them
 at definition sites, `unify` reconciles. At the end the final substitution is
 applied so every `TExpr.ty` is fully resolved.
 
-### Module checking is multi-pass (`check_module`, `typechecker/mod.rs:3008`)
+### Module checking is multi-pass (`check_module`, `typechecker/mod.rs`)
 Order matters because later passes depend on earlier registrations:
 1. **Pass 1** — type aliases, data types, newtypes. Directly after it
    `lower_record_patterns` rewrites every record pattern of the program
@@ -862,7 +867,7 @@ constant folding (§7) can then recognize them.
   use keeps a copy keyed by its arrow shape (`arity_shape`,
   `widening_copy`): an ordinary specialization of a shared function, a
   dictionary-passing copy of a dictionary-passing one. One copy per shape
-  bounds them; more than 16 shapes of one function (a polymorphic
+  bounds them; more than 17 shapes of one function (a polymorphic
   recursion returning a function at every level) is a compile error, the
   one case with nothing to fall back to. The dictionary convention: one
   parameter per constraint of
@@ -1253,7 +1258,7 @@ scrutinee already in WHNF (entry-forced, chain-split rebind, a forced
 ## 6. Exhaustiveness & pattern matching
 
 Pattern checking returns typed patterns (`check_pattern`,
-`typechecker/infer.rs:791`); exhaustiveness lives in `check_exhaustiveness`
+`typechecker/infer.rs`); exhaustiveness lives in `check_exhaustiveness`
 in the same file. Nested/overlapping constructor patterns (e.g.
 red-black-tree-style `Branch R (Branch R a x b) y c`) are the stress case.
 The algorithm family is matrix-based usefulness checking — see references.
@@ -1387,7 +1392,7 @@ opens a new slot frame holding its parameters and locals) and
 `stamp_violations` — the test harness's compile of every corpus program —
 fails on a tree over `MAX_LEVELS` (150), `MAX_SLOTS` (240) or
 `MAX_LOCALS` (199). What the pass cannot flatten is a chain of nested
-binders (a non-IO do-block of 64 statements, a 191-deep `case` chain on
+binders (a non-IO do-block of 64 statements, a 193-deep `case` chain on
 the previous pattern's variable); CAVEATS lists the measured limits. A
 parameter list or an argument list of any width is bounded by the frame
 budget pass instead (`codegen/frame.rs`, see "Host limits" under
@@ -1405,10 +1410,18 @@ concern: `mod.rs` (the `CodeGen` state struct and plumbing), `module.rs`
 `function.rs` (functions, clauses, where-binding groups), `pattern.rs`
 (pattern-match compilation), `expr.rs` (the main expression walk),
 `thunks.rs`/`strictness.rs` (eager-vs-thunk decisions), `action.rs`
-(IO/ST bind chains), `inline.rs`, `analysis.rs` (whole-program call-site
-and inlining analyses), `ffi.rs`, `names.rs`, `util.rs`, and
-`runtime.rs` + `runtime.lua` (the runtime prelude, emitted as an
-on-demand subset of the definitions the program references). Generated
+(IO/ST bind chains), `fuse.rs` (list-pipeline fusion), `inline.rs`,
+`analysis.rs` (whole-program call-site and inlining analyses), `ffi.rs`,
+`names.rs`, `util.rs`, `opt.rs` and `annot.rs` (the optimization passes
+over the finished statement list and the stamps they act through),
+`thunklift.rs`, `tailloop.rs`, `ioloop.rs`, `hoist.rs`, `frame.rs` and
+`upvalues.rs` (opt passes 0 and 5 to 9: closure-free thunk lifting,
+self-tail-call loops, IO/ST self-recursion loops, loop-invariant
+closure hoisting, the frame budget, the upvalue budget), `nesting.rs`
+(the hosts' syntax-level and register budgets, measured over the
+finished tree), and `runtime.rs` + `runtime.lua` +
+`runtime_integer.lua` (the runtime prelude, emitted as an on-demand
+subset of the definitions the program references). Generated
 output is deterministic (guarded by the `codegen_is_deterministic`
 test).
 
@@ -1813,7 +1826,7 @@ apart is done entirely in `modules.rs`, before the merge
   `Pretty` are two classes, each with its own `instance Pretty Int`. The
   constructor of an unsettled `newtype N = <type>` is settled here too
   (resolution phase 4): the head of the right-hand side when it names no
-  type in scope and takes one argument (`newtype Rad = MkRad Double`),
+  type in scope and takes one argument (`newtype Rad = MkRad Number`),
   otherwise the type's own name. A reference that binds to the Prelude's
   `True` or `False` becomes the Boolean literal (`Rename::boolean`); the
   parser writes both as ordinary constructors, so a program's own `True`
@@ -1934,8 +1947,8 @@ list for fixing them solo:
   `module.rs` for module layout); isolate by compiling a minimal `.mll` and
   reading the emitted Lua.
 - **Import not found / wrong merge** → `modules.rs`.
-- Reproduce any of these against the test suite in `mll-tests/tests/run_mll.rs`
-  (1290+ tests; each compiles and runs an `.mll`). The `ghc_oracle_*` subset
+- Reproduce any of these against the test suite in `mll-tests/tests/run_mll/`
+  (1900+ tests; most compile and run an `.mll`). The `ghc_oracle_*` subset
   additionally diffs runtime output byte-exactly against pinned GHC goldens
   (`mll-tests/tests/ghc-golden/`, regenerated by
   `mll-tests/regenerate-ghc-goldens.sh`; known divergences are enumerated in

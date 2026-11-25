@@ -2508,8 +2508,8 @@ API of the `mllc` library crate.)
   goldening T13.
 - **A polymorphic function past the specialization cap keeps a copy per
   arrow shape, so a use that widens its arity still has code of its
-  arity** (crash / silent wrong output). Past the cap — 16 specializations;
-  the 17th distinct instantiation trips it — a constraint-free function
+  arity** (crash / silent wrong output). Past the cap — 17 specializations;
+  the 18th distinct instantiation trips it — a constraint-free function
   fell back to its one generic copy and a constrained one to its one
   dictionary form, each emitted with the declared type's arrow count of
   parameters. A use that instantiates a result type variable to a function
@@ -2535,7 +2535,7 @@ API of the `mllc` library crate.)
   (`from x :: Rep T` bound the instance's variables to the wrong pieces,
   and a `genericToJSON` past the cap failed to compile: "cannot build the
   'Datatype' dictionary for type 'T'"). What has no fallback —
-  more than 16 distinct widening shapes of one function, which only a
+  more than 17 distinct widening shapes of one function, which only a
   polymorphic recursion returning a function at every level produces — is a
   compile error naming the mechanism, instead of the generic copy silently
   taking arguments it has no parameters for. The documentation now states
@@ -2549,7 +2549,7 @@ API of the `mllc` library crate.)
   specialized one and the other way round** (silent wrong output /
   crash). A `Hashable`-constrained function the monomorphizer compiles
   with dictionary passing — the `Data.Map`/`Data.Set` wrappers once a
-  program uses them at more than 16 key types, a function over an
+  program uses them at more than 17 key types, a function over an
   existential key — sent its `hm*` operations to a runtime family that
   guessed the key's flavor per call and encoded a table key with a
   TYPE-ERASED walk over its raw slots. That encoding agreed with the
@@ -3387,8 +3387,9 @@ API of the `mllc` library crate.)
   old program-wide names). `module A (T)` exports the type without its
   constructors and fields, `module A (C)` the class without its methods;
   write `T(..)`, `C(..)` or an explicit `T(C1, f)`. An import list brings
-  a type's constructors and fields only with `T(..)` and a class's
-  methods only with `C(..)` or by naming them; a constructor cannot be
+  a type's constructors and fields with `T(..)` or a member list `T(C1,
+  f)`, and a class's methods with `C(..)` or by naming them; a
+  constructor cannot be
   imported by itself ("module 'A' does not export 'C1' by itself: 'C1' is
   a data constructor of 'T'"). A qualified-only import keeps its
   constructors qualified (`Q.Circle`). A module's own declaration of a

@@ -3,7 +3,7 @@
 Minimal, independently verified reproductions of bugs found by an adversarial
 per-feature audit. **All of these are now fixed** (2026-07); this directory is
 kept as a historical record of what the audit found. Each repro is guarded by a
-regression test in `mll-tests/tests/run_mll.rs`, and every one of those tests
+regression test in `mll-tests/tests/run_mll/`, and every one of those tests
 was confirmed to fail on the pre-fix compiler.
 
 Because the bugs are fixed, running a repro today shows the *corrected*
@@ -37,7 +37,7 @@ Reproduced by hand with `./target/debug/mll` (the `-r` runner, or `-e` + a
   type-directed.
 - `t8`: the fix bounds the reduction *work* (it now reports divergence instead
   of hanging) but not recursion *depth*, so the reduction still needs a large
-  stack — fine from the CLI, and the regression test runs it on a 32MB-stack
-  thread.
+  stack — fine from the CLI, and the regression test compiles on the
+  compiler's calibrated stack (`mllc::with_compiler_stack`).
 
 Run e.g.: `./target/debug/mll -r doc/audit/t4-caf-self-ref-truncates.mll`

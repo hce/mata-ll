@@ -590,23 +590,36 @@ about linearity survives into the generated code.
 
 ## Boundary
 
-Every deviation from GHC's verdict is in the *reject* direction — mata-ll
-may reject a program GHC accepts, but does not accept a double-use or a
-leak GHC rejects — with two exceptions:
+mata-ll's verdict differs from GHC's in both directions. The pass counts
+what the runtime does with a value, where GHC reads the arrow of the
+function the value is passed to. The accept-direction rules (programs
+GHC rejects and mata-ll accepts; HASKDIFF.md has an example of each):
 
 - The Lua side of a `%1` FFI declaration is **trusted**: the argument is
   charged once per call, and what the host does with it is not visible
   (FFI is a deliberate parity exception in general).
 - An unannotated `let`/`where` binding that is never forced charges zero
-  uses, which is *more permissive* than GHC's rule (GHC charges its
-  right-hand side unconditionally). This is sound under the lazy runtime
-  — the thunk never runs — so it admits no run-time double-use
-  or leak; it reflects mata-ll's laziness where GHC is syntactic.
+  uses (GHC charges its right-hand side unconditionally). The thunk
+  never runs, so this admits no run-time double use or leak.
+- The Prelude operators `+ - * / ^ == /= < > <= >= <> ++ div mod rem
+  quot` charge each operand one use, and so do `pure`, `return` and
+  `id` for their argument; GHC's are unrestricted functions. The rule
+  goes by the name, so an instance whose operator ignores an operand
+  leaks it unnoticed (a known defect).
+- The continuation of a `>>=`/`>>` in `IO`, `LuaIO s` or `ST s` is
+  charged once, because those binds run it exactly once; GHC's `>>=`
+  takes it at an unrestricted arrow. (A `Maybe` continuation may not
+  consume a linear value — `Nothing` skips it — and any other monad's
+  charges ω.)
+- A guard condition may consume a linear value. Equations are checked
+  one by one, so a guard that consumes and then fails hands the value
+  to the next equation, which may consume it again (a known defect).
 
 Conservative (reject-direction) over-approximations: a wildcard over a
 tainted scalar scrutinee, a discarded non-`()` result built from a linear
-value, a record update over a tainted record, and an operator whose
-declared arrows are not both literally `%1`.
+value, a record update over a tainted record, an operator whose
+declared arrows are not both literally `%1`, and a `%1` variable in
+scope of a case without alternatives that the path does not consume.
 
 # Kinds
 
@@ -664,38 +677,33 @@ signature syntax — a non-GADT phantom parameter's kind defaults to
 `Type`, so a promoted tag of another kind must be pinned through a GADT
 constructor return type (as `Vec`, `Light`, `Input` do below).
 
-## The engage restriction (spec-level "Fn")
+## Lua callbacks and scope safety
 
-The `engage` intrinsic additionally constrains its result to function
-types ending in `IO` (`x -> ... -> IO y`); the compiler rejects any
-instantiation that does not end in `IO`, so Lua functions called
-through `engage` are always treated as effectful. This restriction is
-enforced by the FFI validation pass, not by the kind language above.
+A Lua function reaches mata-ll as an argument of an exported function,
+declared with the function type the host's function is to be called at
+and a result in the scoped monad `LuaIO s`:
 
-## LuaFunction, engage, and scope safety
+    export processEvent :: (Int -> Int -> LuaIO s Int) -> Int -> LuaIO s Int
 
-`LuaFunction s` is an opaque type representing a Lua function value
-passed into MATA-LL. The phantom type parameter `s` is a scope tag
-that prevents the function from being used outside the invocation
-in which it was received.
+The declared type is trusted for the callback's arguments; its result
+is decoded by the declared result type like every FFI result (see "FFI
+results: one rule for every call form"). A callback is accepted only as
+a direct argument of the export (see "Boundaries between standard Lua
+and MATA-LL").
 
-`LuaFunction s` is not callable directly; it must be given a
-concrete type via `engage`:
-
-    intrinsic engage :: LuaFunction s -> (... -> LuaIO s result)
-
-The type annotation at the call site is mandatory — the compiler
-cannot infer what signature a Lua function has. The annotation is
-trusted; no runtime type checking is performed. If the Lua function
-does not match the declared type, behavior is undefined.
+`LuaFunction s` and `engage :: LuaFunction s -> a` are Prelude names
+from an earlier design of this mechanism. No boundary form produces a
+`LuaFunction s` — the type is refused in an export's argument, in an
+import's result and in a callback's argument, as a type without FFI
+marshalling — so a program has no use for either.
 
 ## LuaIO monad
 
-`LuaIO s a` is the monad for operations involving opaque Lua
-function references. It is separate from `IO` and carries a phantom
+`LuaIO s a` is the monad for operations involving a Lua callback. It
+is separate from `IO` and carries a phantom
 scope parameter `s`:
 
-    LuaIO s a    -- IO involving a Lua function from scope s
+    LuaIO s a    -- IO involving a Lua callback from scope s
     IO a         -- normal MATA-LL IO (FFI calls, putStrLn, etc.)
 
 `LuaIO s` is distinct from `IO`. Regular `IO` operations like
@@ -705,35 +713,25 @@ scope parameter `s`:
 
 ## Scope safety via rank-2 types
 
-When Lua calls an exported MLL function that receives a
-`LuaFunction`, the compiler universally quantifies the scope
-parameter at the entry point:
+The scope parameter of an export's callback is universally quantified
+at the entry point, written or not:
 
-    export callback :: forall s. LuaFunction s -> LuaIO s ()
+    export processEvent :: forall s. (Int -> Int -> LuaIO s Int) -> Int -> LuaIO s Int
 
-The `forall s.` ensures that `s` cannot escape the function body.
-This means:
-
-- The `LuaFunction s` can be stored in a data type (the `s` tags
-  along), but it cannot be `engage`d later because no `LuaIO s`
-  context with the same `s` exists outside the original call.
-- The engaged function returns `LuaIO s result`, which is tied to
-  the same scope — it cannot be returned as a plain `IO` value.
+The `forall s.` ensures that `s` cannot escape the function body. The
+callback returns `LuaIO s result`, which is tied to the scope of the
+call that received it: it runs inside the export's own `LuaIO s`
+action and cannot be returned as a plain `IO` value.
 
 This is the same mechanism as Haskell's `ST` monad: the rank-2
 type seals the scope, and the phantom parameter prevents escape.
 
 Example:
 
-    export processEvent :: forall s. LuaFunction s -> LuaIO s ()
-    processEvent luafn = do
-        let f = engage luafn :: Int -> LuaIO s Int
-        result <- f 42
-        liftIO $ putStrLn (show result)
-
-    -- This would be rejected: s would escape
-    -- bad :: LuaFunction s -> IO (LuaFunction s)
-    -- bad f = return f   -- type error: s is not in scope
+    export processEvent :: forall s. (Int -> Int -> LuaIO s Int) -> Int -> LuaIO s Int
+    processEvent f n = do
+        liftIO $ putStrLn ("Called from Lua with " <> show n)
+        f n (n + 1)
 
 This `forall s.` scope-sealing pattern is the primary motivating use
 of rank-2 quantification (the same mechanism backs `runST`). Rank-2
@@ -800,18 +798,19 @@ below). Those containers are:
   bare (`AnyNull` becomes `nil`); the decoder tags a host scalar back the same
   way, so an `Any` round-trips through the host unchanged.
 
-An **opaque** argument — a polymorphic type variable, `LuaUserData`, a function, or
-a plain (non-`LuaDict`) ADT — is left raw with only a shallow force (the decoder
-likewise leaves these untouched), so a value the host holds without inspecting
-(a fold's threaded state) round-trips unchanged. A converted container is
-rebuilt into a **fresh** Lua value, never mutating the mata-ll value, so a value
-passed to a host and then reused in mata-ll code is not corrupted. Because an
-FFI call is strict in its arguments, forcing what the host reads evaluates
-nothing the call does not already demand. The result crossing back IN is decoded
-by the dual mechanism (arrays → cons lists, host tables → records/tuples, dict
-values → `HashMap` values, a present field → `Just`/a missing one → `Nothing`),
-validating each declared scalar's Lua type — under every call form alike; see
-"FFI results: one rule for every call form" below.
+An **opaque** argument — `LuaUserData`, a newtype over it, or the polymorphic
+type variable of a fold's threaded state (at which any mata-ll value may stand)
+— is left raw with only a shallow force (the decoder likewise leaves these
+untouched), so a value the host holds without inspecting round-trips unchanged.
+A converted container is rebuilt into a **fresh** Lua value, never mutating the
+mata-ll value, so a value passed to a host and then reused in mata-ll code is
+not corrupted. Because an FFI call is strict in its arguments, forcing what the
+host reads evaluates nothing the call does not already demand. The result
+crossing back IN is decoded by the dual mechanism (arrays → cons lists, host
+tables → records/tuples, dict values → `HashMap` values, a present field →
+`Just`/a missing one → `Nothing`), validating each declared scalar's Lua type —
+under every call form alike; see "FFI results: one rule for every call form"
+below.
 
 (A *top-level optional positional argument* declared `Maybe` in the FFI
 signature is a separate feature — "Optional parameters" — where the
@@ -968,8 +967,8 @@ it is not converted there.
 
 ## Passing mata-ll callbacks to FFI functions
 
-`engage` covers the *incoming* direction: Lua hands a function to
-mata-ll. The *outgoing* direction — mata-ll handing one of its own
+An export's callback argument covers the *incoming* direction: Lua hands
+a function to mata-ll. The *outgoing* direction — mata-ll handing one of its own
 functions to a Lua host function — is supported when an FFI argument
 itself has a function type. The motivating case is a fold-style host
 API that calls the callback once per item and threads its return value
@@ -1021,8 +1020,8 @@ is accepted without these constraints. See `experiments/ffi_fold.mll`.
 
 Both `s` and `forall s.` are purely compile-time constructs. They
 have no runtime representation. The generated Lua code for a
-function receiving a `LuaFunction s` is identical to one receiving
-any other argument — the scope safety is enforced entirely by the
+function receiving a callback is identical to one receiving
+any other function argument — the scope safety is enforced entirely by the
 type checker.
 
 # Type families and intrinsics
@@ -1114,31 +1113,33 @@ Monads are just like in haskell:
 
 
     class Functor f where
-        fmap :: (a -> b) -> f a -> f b
-        (<$) :: a -> f b -> f a
-        (<$) = fmap . const
+        fmap  :: (a -> b) -> f a -> f b
+        (<$>) :: (a -> b) -> f a -> f b
+        f <$> x = fmap f x
 
-    class Applicative m where
-        pure  :: a -> m a
-        (<*>) :: m (a -> b) -> m a -> m b
-        (*>)  :: m a -> m b -> m b
+    class Functor f => Applicative f where
+        pure   :: a -> f a
+        (<*>)  :: f (a -> b) -> f a -> f b
+        liftA2 :: (a -> b -> c) -> f a -> f b -> f c
+        (*>)   :: f a -> f b -> f b
+        (<*)   :: f a -> f b -> f a
+        f <*> x = liftA2 id f x
+        liftA2 f x y = fmap f x <*> y
         a1 *> a2 = (id <$ a1) <*> a2
-        (<*)  :: m a -> m b -> m a
-        a1 <* a2 = const <$> a1 <*> a2
+        a1 <* a2 = liftA2 const a1 a2
 
-    class Monad m where
+    class Applicative m => Monad m where
         (>>=)  :: m a -> (a -> m b) -> m b
         return :: a -> m a
         return = pure
         (>>)   :: m a -> m b -> m b
         m >> k = m >>= \_ -> k
 
-Note: `fmap`, `(<$>)`, `pure`, `(<*>)`, `liftA2`, `(*>)`, `(<*)`,
-`(>>=)`, `return` and `(>>)` are class methods with these defaults
-(`(<$>)` and `liftA2` are methods here too; see "Foldable and
-Traversable" below for `liftA2` and `list_traverse`). `(<$)` is a plain
-Prelude function over `fmap`, not a Functor method: `x <$ m = fmap
-(const x) m`.
+Note: `(<$>)` and `liftA2` are class methods here (GHC's `(<$>)` is a
+plain function; the default makes the difference invisible), and
+`Applicative` has one more method, `list_traverse` (see "Foldable and
+Traversable" below). `(<$)` is a plain Prelude function over `fmap`,
+not a Functor method: `x <$ m = fmap (const x) m`.
 
     class Read a where
         read :: String -> a
@@ -1224,7 +1225,7 @@ gaps locally.
   method's own variables — a constraint on the class variable itself,
   a compound argument such as `Show (f a)`, or a variable the method's
   type does not mention is rejected at the class declaration (see
-  HASKDIFF.md, "Typeclasses").
+  HASKDIFF.md, "Foldable and Traversable are narrower than GHC's").
 - Every use of a class method emits that class's constraint — `succ`
   wants `Enum a`, `>>=` wants `Monad m`, exactly as `show` wants `Show
   a` — and the constraints left over at a definition's boundary are
@@ -1258,8 +1259,8 @@ an IO/LuaIO-action export becomes a wrapper that PERFORMS the action
 when the host calls it; and a value export is marshalled to Lua
 directly, by the SAME result contract a function's return value uses —
 the same type-directed conversion, so a scalar becomes a Lua number, a
-record/LuaDict a keyed table, a tuple a positional table, a `Maybe`/ADT
-its tagged form, a finite list a Lua array. As on the function-result
+`LuaDict` record a keyed table, a tuple a positional table, a `Maybe`
+its payload or `nil`, a finite list a Lua array. As on the function-result
 edge, a lazy or infinite structure cannot cross the strict Lua boundary
 (Lua cannot hold an unevaluated tail); this is inherent and one-way —
 the import side turns a Lua iterator INTO a lazy list, but the export
@@ -1276,8 +1277,8 @@ mirror — its arguments cross MATA-LL→Lua and its result comes back
 Lua→MATA-LL. The allowed *value* set, in both directions and
 recursively, is:
 
-  - scalars — `Int`, `Number`, `Bool`, `String`, `ByteString` (and
-    the FFI aliases `Int`/`Double`/`Float`/`Char`) — and `()`. A host
+  - scalars — `Int`, `Number`, `Bool`, `String`, `ByteString` — and
+    `()`. A host
     number crossing IN at `Number` is delivered as a double whatever
     subtype the host used (`tonumber "5"`, `string.len`, `os.time` and
     a table field holding `3` are Lua integers on 5.3+): a bare result
@@ -1309,8 +1310,8 @@ recursively, is:
   - `IO a` / `LuaIO s a` as an export RESULT (an action export) iff `a`
     is exportable.
 
-A plain user or prelude `data` type with real constructors — a
-multi-constructor and/or multi-field ADT, including `Either` (outside a
+A plain user or prelude `data` type with real constructors — whatever
+their number and their fields, including `Either` (outside a
 `LuaTry`/`LuaIOCatch` result), `Ordering`, and `ExitValue` — is
 REJECTED even when its fields would each marshal. It has no designed FFI
 shape: it would cross only as MATA-LL's internal `{tag, fields…}` table,
@@ -1458,13 +1459,6 @@ group binds twice, by two value bindings or by equations another
 binding separates, is "Conflicting definitions for 'x'" with both
 locations named.
 
-NOTE: The following distinction for assignments is aspirational and
-not yet implemented. We want to distinguish between "single-case
-assignments" such as a let or <- assignment inside a do block. Here,
-pattern mismatch should raise an error. Multi-case assignments
-include where and let assignments outside of do blocks. Here, the
-compiler should enforce exhaustive definitions.
-
 Pattern matching semantics:
 
     data Tree a = Branch (Tree a) (Tree a) | Leaf a
@@ -1545,7 +1539,9 @@ Do should be desugared just like in haskell.
         putStrLn (show y)
 
 Desugaring: `x <- e; rest` becomes `e >>= \x -> rest`,
-bare `e; rest` becomes `e >> rest`, and a pattern bind `p <- e; rest`
+bare `e; rest` becomes `e >>= \_ -> rest` (Haskell 2010 writes `e >>
+rest`; see HASKDIFF.md for the one case where the two differ), and a
+pattern bind `p <- e; rest`
 becomes `e >>= \v -> case v of { p -> rest; _ -> fail "…" }` (Haskell
 2010 §3.14), where `fail` is the Prelude's `MonadFail` method and the
 fall-through arm is present only when `p` can fail to match (GHC's
@@ -1646,17 +1642,12 @@ The syntax is just like in haskell:
 Both in pure and monadic code. In monadic code, we offer when in
 addition:
 
-    when :: Bool -> IO () -> IO ()
-    when cond what = if cond then what >> pure () else pure ()
+    when :: Applicative f => Bool -> f () -> f ()
+    when cond action = if cond then action else pure ()
 
 # let/in and where
 
 where and let semantics should be just as in haskell.
-
-There is a "monadic let" inside do blocks and a non-monadic one. The
-non-monadic one requires exhaustive pattern matching. The monadic one
-requires a single path, and will raise an exception if that path
-doesn't match.
 
 Inside a do block, `let decls` alone is the let statement: its names are
 in scope for the statements after it, and it has no `in`. `let decls in
@@ -1700,9 +1691,9 @@ Guards are supported on function definitions and case branches, and a
 `where` block after the guards scopes over all of them in both (see
 "Case expressions" for the alternative's):
 
-    abs :: Int -> Int
-    abs n | n < 0     = -n
-          | otherwise = n
+    absolute :: Int -> Int
+    absolute n | n < 0     = -n
+               | otherwise = n
 
     classify :: Int -> String
     classify n = case n of
@@ -1859,7 +1850,9 @@ instance (`Eq Int`), a structural one (the `Eq`/`Ord`/`Show`/
 module — every instance head is registered before any instance is
 checked, so declaration order does not matter.
 
-Orphan instance rules? Disallowed.
+Orphan instance rules? An orphan instance is rejected in the program's
+main module; imported modules may declare them (HASKDIFF.md, "Orphan
+instances").
 
 # Typeclass dispatch strategy
 
@@ -1892,13 +1885,13 @@ Here `showNested` calls itself at `Nested [a]`, then `Nested [[a]]`,
 and so on — each recursive occurrence is a strictly larger type. This
 program compiles and runs, printing:
 
-    1 > [2, 3] > [[4, 5], [6]] > end
+    1 > [2,3] > [[4,5],[6]] > end
 
 Mechanically: monomorphization tries to specialize `showNested` at
 `Nested Int`, which demands a specialization at `Nested [Int]`,
-which demands `Nested [[Int]]`, and so on. When more than 16
-trial specializations of one function accumulate, the compiler gives
-up on that function, **discards those trial specializations, and
+which demands `Nested [[Int]]`, and so on. When 17 trial
+specializations of one function exist and an 18th is wanted, the
+compiler gives up on that function, **discards those trial specializations, and
 rewrites the entire function to dictionary-passing** — there is no
 mix of monomorphized shallow copies and a dict-passing tail; every
 call site of the function, however shallow, passes a dictionary. The
@@ -1999,9 +1992,9 @@ composition, and `[Monday..]` is the qualified operator `Monday..` — the
 range is `[Monday ..]`. A qualified name refers; it cannot be bound
 (`T.depth x = …`, `f T.x = …` are "Qualified name in binding position",
 as in GHC), signed or given a fixity. A
-constructor cannot be named in an import list by itself, and an import
-list names a type's constructors with `(..)` only (an export list also
-takes an explicit `Tree(Leaf, Node)`).
+constructor cannot be named in an import list by itself; an import
+list and an export list name a type's constructors and fields with
+`(..)` or one by one (`Tree(Leaf, Node)`).
 
 Every module has its own scope. A bare name refers to the module's own
 top-level declaration of that name if it has one, else to the one
@@ -2064,7 +2057,7 @@ Functions: show, putStrLn, putStr, getLine, print, (++), (<>), ($), max, min,
            mappend, traverse, sequenceA, liftA2, fail
 
     (++)  :: [a] -> [a] -> [a]              -- list append only
-    (<>)  :: Semigroup a => a -> a -> a     -- string concatenation
+    (<>)  :: Semigroup a => a -> a -> a     -- String and list append
     ($)   :: (a -> b) -> a -> b
     (.)   :: (b -> c) -> (a -> b) -> a -> c
     const :: a -> b -> a
@@ -2086,28 +2079,25 @@ mata-ll analog of GHC's `isEOFError` exception (mata-ll errors are
 strings, not typed exceptions).
 
 Note: `String` is *not* a list, so `(++)` does not concatenate
-strings — use `(<>)` for that. Conversely `(<>)` today applies only to
-`String`; lists are joined with `(++)`. (`(<>)` is the `Semigroup`
-method; only the `String` instance is usable at present.) The `Monoid`
-class (superclass `Semigroup`) provides `mempty`, the *named* method
-`mappend`, and `mconcat` (a class method with GHC's default
-`foldr mappend mempty`, exactly as in base), with instances for
-`String` and `[a]` — `mappend` does dispatch on lists (polymorphic
-`Monoid` code like `foldMap` needs a working append), while the `(<>)`
-operator on lists stays rejected in favour of `(++)`. The `String`
+strings — use `(<>)` for that. `(<>)` is the `Semigroup` method, with
+instances for `String` and `[a]` (`[1] <> [2]` is `[1,2]`). The `Monoid`
+class (superclass `Semigroup`) provides `mempty`, `mappend`, and
+`mconcat` (a class method with GHC's default
+`foldr mappend mempty`, exactly as in base), with the same two
+instances. The `String`
 instance overrides `mconcat` with a linear builder (the elements are
 collected and joined once), so a flat `mconcat` over many strings does
 not pay the right-nested fold's repeated suffix copying; its result and
 forcing behavior are identical to the default. The `Semigroup`/`Monoid` *classes* and
 their `String`/`[a]` instances are ordinary declarations in the Prelude
 source (like the `Foldable`/`Traversable` ones). An undetermined
-`mempty` is still reported as an ambiguity at compile time: the
+`mempty` is reported as an ambiguity at compile time: the
 compiler synthesizes the class constraint carried by every method of a
 source class (a use emits a wanted `ClassName classVar`), so a
 return-position-only method whose type variable nothing determines is
 rejected, exactly as for the builtin classes — and exactly as GHC does.
 
-`Foldable` (methods `foldr`, `foldl`; instances `[]`, `Maybe`,
+`Foldable` (methods `foldr`, `foldl`, `foldl'`; instances `[]`, `Maybe`,
 `Either` — folding over `Right`) generalizes the container folds, and
 `length`, `null`, `elem`, `sum`, `product`, `maximum`, `minimum` and
 `foldMap` are defined generically over it, so they work on any
@@ -2196,8 +2186,10 @@ spelling:
   import list or `hiding`, or imported only `qualified` — contributes
   nothing, so a module's own operator of the same spelling has its own
   declaration or `infixl 9`. A local binder used in backticks (a
-  parameter, a `let`/`where` binding, a pattern variable) is
-  `infixl 9`, whatever a top-level function of the same name declares.
+  parameter, a `let`/`where` binding, a pattern variable) has the
+  fixity its own `let`/`where` group declares for it and is `infixl 9`
+  without such a declaration, whatever a top-level function of the same
+  name declares.
 - The Prelude declares the standard fixities: `infixr 9 .`,
   `infixl 9 !!`, `infixr 8 ^`, `infixl 7 *, /, div, mod, quot, rem`,
   `infixl 6 +, -`, `infixr 6 <>`, `infixr 5 :, ++`,
@@ -2407,8 +2399,8 @@ name. It reaches the Lua boundary only for the nullary constructors of
 a type deriving `LuaDict`, whose runtime value is a plain string (the
 rename, or the source name) rather than the usual positional integer
 tag; there one `as` sets both the JSON tag and the Lua string. A
-fielded variant (a positional table) and a plain enum without
-`LuaDict` (a positional integer) have no boundary name to change, so
+fielded variant and a plain enum without `LuaDict` do not cross the
+Lua boundary (a plain `data` type is rejected in an FFI signature), so
 for them JSON is the only surface where constructors are renamed.
 Effective tags must be unique and non-empty within a type (the tag is
 all the decoder has to tell constructors apart), the rename requires a
@@ -2747,6 +2739,9 @@ build a thunk chain, exactly as in Haskell.
         ↓
     Constant folding — evaluate statically known expressions
         ↓
+    Newtype erasure — a saturated newtype constructor application
+                      becomes its argument
+        ↓
     Expression splitting — hoist deep nesting into lets so the
                            emitted Lua stays within Lua's own
                            parser limits
@@ -2776,13 +2771,9 @@ byte-identical Lua on every run.
 The higher rungs of the numeric tower — `Floating` (`pi`, `exp`,
 `log`, `sqrt`, `sin`, …) and `RealFrac` (`truncate`, `round`, `ceiling`,
 `floor`, `properFraction`) — are not yet classes. The operations exist
-as `Number`-typed functions in `Data`/`LMath`; only their generalisation
-into classes is deferred (see CAVEATS).
-
-### where blocks in class/instance declarations
-
-Complex local definitions in typeclass instance declarations.
-Deferred until default method implementations are done.
+as `Number`-typed functions in the Prelude and `LMath` (all but
+`properFraction`, for which `LMath.modf` is the nearest); only their
+generalisation into classes is deferred (see CAVEATS).
 
 ## Exception handling
 

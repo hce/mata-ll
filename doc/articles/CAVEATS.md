@@ -134,13 +134,17 @@ it, and a function literal is parsed inside the expression that holds it:
   user monad — desugars to one lambda per `<-` statement, each nested in
   the previous one's body (`m >>= \x -> (m' >>= \y -> …)`), three
   parser levels per statement. Measured on this build: 63 statements
-  load on both hosts; 64 is refused by Lua 5.5 (LuaJIT a few later).
+  load on both hosts; 64 is refused by Lua 5.5 (LuaJIT at 65).
   `IO` and `ST` do-blocks are emitted as a flat statement sequence and
   have no such limit (the corpus runs one of 200 statements). Split a
   long non-IO do-block into helper functions.
+- A list comprehension desugars the same way, one `concatMap` lambda
+  per generator, each nested in the previous one's body. Measured on
+  this build: 64 generators in one comprehension load on both hosts; 65
+  are refused by both.
 - A `case` whose fall-through branch is another `case` on a variable the
   first one bound (`case xs of (y:ys) -> case ys of (z:zs) -> …`) nests
-  one `if` per level; 190 levels load, 191 are refused by Lua 5.5. (A
+  one `if` per level; 192 levels load, 193 are refused by Lua 5.5. (A
   `case` chain whose inner scrutinees do not use the outer pattern
   variables is cut like any ladder.)
 
@@ -175,7 +179,7 @@ fallthrough:
 
   - a guard chain with no always-true fallback (`f n | n < 0 = …` with no
     `otherwise`) — the fall-off is your stated intent;
-  - matches decided by numeric, string, or char literals (`f 0 = …;
+  - matches decided by numeric or string literals (`f 0 = …;
     f 1 = …`) — an infinite domain can never be proven covered, and a hard
     error would reject legal Haskell;
   - coverage that depends on GADT index refinement in nested patterns or
@@ -199,8 +203,19 @@ The runtime fallthrough calls:
 
     error("Non-exhaustive patterns")
 
-That runtime message does not include the function name or source location, so
-it can be hard to track down.
+A top-level function's message does not include the function name or the
+`.mll` source location, so it can be hard to track down (a caught message
+carries the position in the generated Lua in front, see "`getLine`/`readLine`
+at end of input" below); a local function's names it, `Non-exhaustive patterns
+in <name>`.
+
+One shape does not reach that call, a known defect that is queued: a `case`
+expression over number or string literals with no catch-all alternative (`case
+x of 1 -> 10; 2 -> 20`) raises nothing for a value it does not list. The
+expression yields Lua's `nil`, and the program fails where that value is next
+used (`attempt to perform arithmetic on a nil value`). The compiler warns at
+such a `case` ("literal patterns … have no catch-all"); add the catch-all. A
+FUNCTION defined by literal equations (`f 0 = …; f 1 = …`) raises as described.
 
 ## Int overflow wraps silently
 
@@ -260,8 +275,10 @@ subtype. This is the host's number representation, not recoverable by
 dispatch; carrying a type tag would mean boxing scalars on LuaJIT, the
 representation change the Integer design already rejected.
 
-`div` and `mod` follow Haskell's floor semantics and raise a plain
-"divide by zero" error on a zero divisor, on every host. On Lua 5.3+ they
+`div` and `mod` follow Haskell's floor semantics and raise a "divide by
+zero" error on a zero divisor, on every host (the text is ``divide by zero:
+`div` has no result when the divisor is 0``, naming the operation). On
+Lua 5.3+ they
 use native integer floor division (`//`) and are exact over the full 64-bit
 range. On LuaJIT / Lua 5.1–5.2 there is no integer type at all — every
 number, including the literal you wrote, is already a double — so `div`
@@ -399,30 +416,17 @@ or crashing — but mata-ll's error handling is string-based, so where GHC
 throws an `IOException` satisfying `isEOFError`, mata-ll raises the string
 `Prelude.getLine: end of input`. It is catchable with `try`/`catch` like any
 other error; there is no `isEOFError` predicate, so a handler that must
-distinguish EOF from other failures has to inspect the message. As with all
-caught errors, the string carries a Lua source-position prefix
-(`file:line: Prelude.getLine: end of input`), so match on the suffix, not
-the whole string. `LIO`'s `readLine :: IO String` has the identical EOF
-guard with its own message, `LIO.readLine: end of input` — same caveats
-(string error, no typed predicate, source-position prefix). `LIO.readStdin`,
+distinguish EOF from other failures has to inspect the message. The caught
+string is exactly that text, as is the argument of a caught `error` call.
+(An error the generated code or the runtime raises itself — a zero divisor,
+`Non-exhaustive patterns` from a top-level function — does carry Lua's
+chunk-position prefix, `[string "…"]:LINE: `, in front; match such a message
+by its suffix.) `LIO`'s `readLine :: IO String` has the identical EOF
+guard with its own message, `LIO.readLine: end of input` — a string error
+with no typed predicate, like `getLine`'s. `LIO.readStdin`,
 the format-argument reader, is still the raw `io.read` binding: at end of
 input (or, for the "n" format, an unparseable number) its Lua `nil` escapes
 into the result.
-
-## An IO action's result must not itself be a function
-
-The compiled IO runtime distinguishes "an action to run" from "a result value"
-by shape: after forcing, a Lua function is treated as an action and called.
-That heuristic is ambiguous exactly when an action's *result* is a function —
-`IO (a -> b)` — so generic code that routes a function through IO with
-`g <$> action <*> action2` (which builds an `IO (b -> c)` intermediate) can
-misfire at run time even though GHC accepts it. Direct `<*>` chains in
-do-blocks are compiled specially and work; the caveat applies to
-`Applicative f =>`-generic bodies instantiated at IO. Write such code with
-`liftA2` (a real Applicative method here, as in GHC), which keeps only
-fully-applied values in the container — the Prelude's list `traverse` is
-built on it (outside the applicatives that override it with a loop) for
-exactly this reason.
 
 ## Lazy evaluation can cause space leaks
 
@@ -576,8 +580,9 @@ compiler rejects, at compile time, an argument or result (recursing
 through tuples/lists/`Maybe`/records) that uses a type with no designed
 FFI shape:
 
-  - a plain user or prelude `data` ADT — a multi-constructor and/or
-    multi-field type, including `Either` (outside a `LuaTry`/`LuaIOCatch`
+  - a plain user or prelude `data` type — whatever its constructors
+    and fields, a single-constructor single-field one included, and
+    including `Either` (outside a `LuaTry`/`LuaIOCatch`
     result), `Ordering`, and `ExitValue`. It would cross only as
     MATA-LL's internal `{tag, fields…}` table, which has no meaning to a
     Lua host, so it is rejected EVEN WHEN its fields would each marshal.
@@ -687,13 +692,11 @@ pins the tag in its constructor's result type instead.
 
 ## Linear (`%1`) checking rejects conservatively, and trusts the FFI side
 
-The linear-types usage checker (see SPEC.md) is sound in the sense that
-matters — it never accepts a double-use or a leak of a `%1` value that
-GHC would reject, and scalars get no special treatment (`Int`,
-`Number`, `Bool` and `String` derived from a `%1` value are tracked
-exactly-once, in strict parity with GHC). But its approximations mean
-some programs that are *actually* linear are still rejected, always
-erring toward rejection. The ones you are most likely to hit:
+The linear-types usage checker (see SPEC.md) gives scalars no special
+treatment (`Int`, `Number`, `Bool` and `String` derived from a `%1`
+value are tracked exactly-once, in strict parity with GHC), and its
+approximations mean some programs that are *actually* linear are
+rejected. The ones you are most likely to hit:
 
 - **Branching on a linear scalar with a wildcard.** A `case` over a
   tainted scalar whose default is `_` is rejected, even though forcing
@@ -725,8 +728,16 @@ the FFI boundary to check that. The `%1` is your assertion about the host
 function, not a checked fact — this is deliberate, and the one place
 linear checking is not enforced end-to-end.
 
-One place mata-ll is *more* permissive than GHC, but still safe: an
-unannotated `let`/`where` binding that is never forced consumes nothing
-(the thunk never runs under lazy evaluation), so `let u = t in useOnce t`
-compiles where GHC's stricter typing rule rejects it. This cannot leak or
-double-use at run time — it just reflects mata-ll's laziness.
+mata-ll is also *more* permissive than GHC in four places, listed with
+their examples in HASKDIFF.md ("Linear types match GHC's `LinearTypes`"):
+an unannotated `let`/`where` binding that is never forced consumes
+nothing (`let u = t in useOnce t` compiles); the Prelude's arithmetic,
+comparison and append operators and `pure`/`return`/`id` count as one
+use of an operand (`f x = x + 1` with `x` linear compiles); the
+continuation of an `IO`, `LuaIO` or `ST` bind may consume a linear value
+(`putStrLn "x" >> close h`); and a guard condition may consume one. The
+first and the third cannot leak or double-use at run time. The other two
+can, each in one shape, and both are known defects: an operator of a
+user instance that ignores an operand (`_ == _ = True`) leaks it, and a
+guard that consumes a value and then fails hands it to the next
+equation, which consumes it again.

@@ -20,11 +20,13 @@ for the browser playground. The pipeline is:
         → Code generator  Lua source
         → .lua output
 
-Between the monomorphizer and the code generator sit four smaller
+Between the monomorphizer and the code generator sit five smaller
 TIR→TIR passes: verification (`verify.rs`, post-mono invariant checks),
-constant folding (`fold.rs`), expression splitting (`split.rs`, hoists
-deep nesting into `let`s so the emitted Lua stays within Lua's own
-parser limits), and dead-code elimination (`dce.rs`).
+constant folding (`fold.rs`), newtype constructor erasure
+(`newtype_erase.rs`, a saturated `N e` becomes `e`), expression
+splitting (`split.rs`, hoists deep nesting into `let`s so the emitted
+Lua stays within Lua's own parser limits), and dead-code elimination
+(`dce.rs`).
 
 Each stage is a separate module (`lexer.rs`, `parser.rs`, `modules.rs`,
 `desugar.rs`, the `typechecker/` directory, `mono.rs`, and the
@@ -35,17 +37,17 @@ desugaring.
 
 ## Lexer
 
-The lexer is layout-sensitive. It emits `Indent(n)` tokens at the
-start of each indented line and `Newline` tokens between lines. The
+The lexer is layout-sensitive. It emits an `Indent(n)` token at the
+start of each line, `n` the line's indentation. The
 parser uses these to determine where declarations begin and where
 continuation lines belong. Blank lines and comment-only lines are
 skipped.
 
 Identifiers starting with a lowercase letter produce `Ident` tokens;
 those starting with uppercase produce `UpperIdent`. Operators are
-sequences of the characters `! # $ % & * + . / < = > ? @ ^ | - ~ :`,
-except that `->`, `=>`, `::`, `<-`, `=`, `|`, `..` are recognized as
-distinct tokens. Block comments `{- ... -}` nest.
+sequences of the characters `! # $ % & * + . / < = > ? @ \ ^ | - ~ :`,
+except that `->`, `=>`, `::`, `<-`, `=`, `|`, `..`, `\` are recognized as
+distinct tokens, as are `@`, and `!` and `~` in prefix position. Block comments `{- ... -}` nest.
 
 
 ## Parser
@@ -67,9 +69,12 @@ the GHC precedence-parsing rule.
 Backtick notation (`` `foo` ``) turns any function into an infix
 operator.
 
-Layout-sensitivity is handled by an indentation stack. Continuation
-lines indented deeper than the start of an expression are merged into
-it. This gives Haskell-like layout without explicit braces.
+Layout-sensitivity is handled by the layout context the parser keeps:
+the column of the implicit block whose items it is reading. A line
+indented past that column continues the current item, a line at the
+column starts the next item, and a line left of it closes the block
+(Haskell 2010 §10.3; COMPILER.md has the mechanism). This gives
+Haskell-like layout without explicit braces.
 
 Record construction and record update use the same cross-line
 continuation rule as application arguments: the `{ … }` brace may open
@@ -83,12 +88,15 @@ The parser produces an AST with these main node kinds:
   definitions, class/instance declarations, export signatures, type
   families, imports, fixity declarations.
 - **Expressions**: variables, constructors, literals, application,
-  lambdas, infix application, negation, if/then/else, case, let/in,
-  do blocks, type ascriptions, record construction, tuples.
-- **Patterns**: variable, wildcard, constructor, literal, tuple.
+  lambdas, infix application (a flat operator chain until import
+  resolution groups it), sections, negation, if/then/else, case,
+  let/in, do blocks, type ascriptions, record construction and update,
+  tuples.
+- **Patterns**: variable, wildcard, constructor, record, literal, tuple,
+  as-pattern, bang pattern, lazy pattern, infix constructor chain.
 - **Types**: concrete, variable, application, arrow, list, IO,
   ScopedLuaIO, Forall, LuaPure, LuaIO (FFI), LuaIterator, LuaTry,
-  LuaCatch, LuaIOCatch, tuple, constrained.
+  LuaCatch, LuaIOCatch, tuple, constrained, promoted constructor.
 
 GADTs are detected by a `where` keyword after the type name in a data
 declaration. Each GADT constructor carries its full type signature
@@ -101,8 +109,11 @@ A single pass over the AST that eliminates do-notation:
 
     do { x <- e; rest }     →  e >>= \x -> rest
     do { e; rest }           →  e >>= \_ -> rest
+    do { p <- e; rest }      →  e >>= \v -> case v of { p -> rest; _ -> fail "…" }
     do { let x = e; rest }   →  let x = e in rest
     do { e }                 →  e
+
+(the `fail` alternative only for a pattern `p` that can fail to match).
 
 Guards and where clauses are preserved as-is for the type checker.
 
@@ -111,9 +122,11 @@ Guards and where clauses are preserved as-is for the type checker.
 
 ### Hindley-Milner with extensions
 
-The type checker uses Robinson unification at its core. Type variables
-carry a unique `u32` ID; rigid (skolem) variables use `u32::MAX` and
-refuse to unify with anything else. Type schemes (`Scheme`) quantify
+The type checker uses Robinson unification at its core. Unification
+variables carry a unique `u32` ID (a variable written in a signature has
+the ID `u32::MAX` and is told apart by its name); a rigid (skolem)
+variable is a node of its own, `Ty::Skolem`, and unifies only with
+itself. Type schemes (`Scheme`) quantify
 over a list of type variables.
 
 Top-level definitions require explicit type signatures. The checker
@@ -139,11 +152,11 @@ kinds for data definitions, type families, and type applications.
 
 The built-in classes are `Functor`, `Applicative`, `Monad`,
 `Foldable`, `Traversable`, `Enum`, `Bounded`, `Show`, `Read`, `Eq`,
-`Ord`, and the numeric hierarchy `Num`, `Fractional`, `Real`, and
-`Integral`. Each class is registered with its methods and a set of
-built-in instances for primitive types. (`Semigroup` and `Monoid` are
-ordinary source classes in the bundled Prelude, not compiler
-built-ins.) User-defined classes and instances are also supported.
+`Ord`, `Hashable`, and the numeric hierarchy `Num`, `Fractional`,
+`Real`, and `Integral`. Each class is registered with its methods and a
+set of built-in instances for primitive types. (`Semigroup`, `Monoid`
+and `MonadFail` are ordinary source classes in the bundled Prelude, not
+compiler built-ins.) User-defined classes and instances are also supported.
 
 Instance resolution maps `(class_name, type_name)` to an `InstanceInfo`
 containing the mangled method names (e.g., `eq_Int`, `show_String`,
@@ -164,7 +177,7 @@ literal is `fromInteger`/`fromRational` applied to the raw literal; at
 `Int`/`Number` that conversion is the identity and is erased in
 codegen, while a user `Num` type materialises the instance's
 `fromInteger` call around the literal. Unconstrained numeric variables
-are resolved by GHC-style defaulting (`Int`, then `Number`) during
+are resolved by GHC-style defaulting (`Integer`, then `Number`) during
 constraint discharge.
 
 Orphan instances (where neither the class nor the type is defined in
@@ -188,8 +201,9 @@ identical to standard ADTs.
 
 `forall s.` quantification is supported, with two motivating patterns:
 
-1. Exported functions receiving `LuaFunction s` (scope safety for
-   Lua callbacks, same mechanism as Haskell's ST monad).
+1. Exported functions receiving a Lua callback, typed
+   `(A -> LuaIO s R)` (scope safety for Lua callbacks, same mechanism
+   as Haskell's ST monad).
 2. `runST :: (forall s. ST s a) -> a` (scope safety for mutable
    state).
 
@@ -322,8 +336,10 @@ and class-method arrows default to `Many`.
 
 Type errors are accumulated per definition and reported together: a
 file with errors in several definitions reports one error for each of
-them in a single run. Within a single definition, checking stops at
-the first error, so only that one is reported for the definition.
+them in a single run. Within a single definition, inference stops at
+the first mismatch, so only that one is reported for the definition;
+the class constraints a definition leaves unsolved are each reported
+(`3 + 4` as an `IO` statement gives three "No instance" errors).
 Error kinds include unification mismatches, occurs-check failures,
 unbound variables/constructors, arity mismatches, non-exhaustive
 patterns, and signature mismatches.
@@ -336,7 +352,7 @@ patterns, and signature mismatches.
 The monomorphizer walks the typed IR, collecting concrete type
 instantiations. For each unique `(function_name, concrete_type)` pair
 it generates a specialized copy with a mangled name (e.g.,
-`map_Int_List_Int`). Call sites are rewritten to use the
+`count·IntTInt`; the `·` is a character no source name can contain). Call sites are rewritten to use the
 specialized name.
 
 Typeclass method calls (e.g., `show`, `==`) are resolved to their
@@ -347,11 +363,12 @@ concrete instance functions during this pass.
 When a function calls itself at progressively different types (e.g.,
 `showDeep :: Show a => Deep a -> String` calling itself at
 `Deep (Box a)`), monomorphization would diverge. The monomorphizer
-counts specializations per function. When the count exceeds 16, it
-switches that function to dictionary-passing: typeclass methods are
-looked up from a Lua table parameter passed at each call site. Existing
-specializations for that function are discarded and their call sites
-reverted to the original name.
+counts specializations per function. A function keeps up to 17; the
+18th distinct instantiation switches that function to
+dictionary-passing: typeclass methods are looked up from a Lua table
+parameter passed at each call site. Existing specializations for that
+function are discarded, and each of their names stays a function of
+that copy's type which calls the dictionary-passing form.
 
 The same guard covers INSTANCE METHODS, which generic code trips
 legitimately (a rep-combinator instance is specialised once per
@@ -360,7 +377,7 @@ program). An instance method past the guard is purged to
 dictionary-passing exactly like a top-level function; a dictionary for
 a parameterized instance is COMPOSED from the instance's
 dictionary-form methods closed over the sub-dictionaries its context
-demands, built recursively (`__mll_dictc`). Details that make this
+demands, built recursively (`compose_instance_dict`). Details that make this
 sound:
 
 - The dictionary phase runs to a FIXPOINT: rewriting one body can
@@ -398,9 +415,14 @@ forward declarations, exports), `function.rs` (top-level functions,
 clauses, where-binding groups), `pattern.rs` (pattern-match
 compilation), `expr.rs` (the main expression walk), `thunks.rs` and
 `strictness.rs` (eager-vs-thunk decisions), `action.rs` (IO/ST bind
-chains), `inline.rs`, `analysis.rs` (whole-program call-site and
-inlining analyses), `ffi.rs`, `names.rs`, `util.rs`, and `runtime.rs`
-plus `runtime.lua` (the runtime prelude).
+chains), `fuse.rs` (list-pipeline fusion), `inline.rs`, `analysis.rs`
+(whole-program call-site and inlining analyses), `ffi.rs`, `names.rs`,
+`util.rs`, `opt.rs` with `annot.rs`, `thunklift.rs`, `tailloop.rs`,
+`ioloop.rs`, `hoist.rs`, `frame.rs` and `upvalues.rs` (the optimization
+passes over the finished Lua tree, below), `nesting.rs` (the hosts'
+nesting and register budgets, measured in test builds), and
+`runtime.rs` plus `runtime.lua` and `runtime_integer.lua` (the runtime
+prelude).
 
 Emission is AST-based: the generators build a `lua::Stmt`/`lua::Expr`
 tree and the tree is printed once at the end. No generator writes
@@ -459,17 +481,23 @@ and fields at subsequent indices:
     A "hello"  →  {1, "hello"}
     B 17 23    →  {2, 17, 23}
 
-Single-constructor types with exactly one field (including newtypes)
-are not represented as Lua tables — the value *is* the field directly.
-Newtypes compile to identity functions:
+A single-constructor `data` type has no tag; its value is the table of
+its fields:
+
+    data Box = Box Int          Box 5      →  {5}
+    data Pair = Pair Int Int    Pair 1 2   →  {1, 2}
+
+A newtype is not represented at all — the value *is* the field. A
+saturated `Radians x` is `x` (newtype erasure), and the unapplied
+constructor is the identity:
 
     newtype Radians = Radians Number
-    →  local function Radians(_v) return _v end
+    →  function(_v) return __force(_v) end
 
 Pure enums (all constructors zero-arity) are plain Lua integers:
 
     data Color = Red | Green | Blue
-    →  local Red = 1; local Green = 2; local Blue = 3
+    →  Red is 1, Green is 2, Blue is 3
 
 ### Record backing store
 
@@ -504,9 +532,10 @@ is acceptable for typical record sizes.
 
 ### Maybe representation
 
-`Nothing` is Lua `nil`. `Just` is the identity function. This makes
-Maybe zero-cost for the common case and allows pattern matching via
-`== nil` / `~= nil`.
+`Nothing` is Lua `nil`. `Just x` is a one-element table `{x}` tagged
+with a metatable (`__just_mt`), so `Just Nothing` and `Just []` — whose
+payloads are themselves `nil` — stay distinct from `Nothing`. Pattern
+matching tests `== nil` / `~= nil`.
 
 ### List representation
 
@@ -577,17 +606,20 @@ through to `error("Non-exhaustive patterns")`.
 
 ### Forward declarations
 
-All user-defined functions are forward-declared (`local f1, f2, ...`)
-before any definitions, enabling mutual recursion without ordering
-constraints. Forward-declared names are marked concrete so references
-to them skip `__force`.
+All top-level functions, constructors and instance methods are slots of
+one table, `__mll_fn`, declared before any definition (a Lua function
+holds at most 200 locals, the chunk included), which enables mutual
+recursion without ordering constraints. References to them are marked
+concrete and skip `__force`.
 
 ### Exports
 
 Exported functions appear in the module's return table. Each export is
-wrapped to deep-force return values (via `__mll_to_lua`) and wrap Lua
-callback arguments (via `__mll_wrap_callback`) so that the boundary
-between mata-ll and plain Lua is clean.
+a wrapper that decodes its arguments by their declared types, wraps a
+Lua callback argument (`__mll_wrap_callback_in`) and marshals the
+result by its declared type (`__mll_arg_marshal` over the type's
+descriptor; `__mll_to_lua` for a type without one), so that the
+boundary between mata-ll and plain Lua is clean.
 
 ### Standalone mode
 
@@ -605,9 +637,8 @@ loaded via `require`. The discriminator: a standalone interpreter
 `arg` table from the same command line, so the first vararg equals
 `arg[1]` (and is nil when there are no arguments); `require "prog"`
 instead passes the module name as the first vararg, which does not
-match `arg[1]`. `main` is renamed to `__run` internally because it is not an
-exported function; the stub reaches it through its function-table
-slot. The CLI can also execute the result directly via the embedded
+match `arg[1]`. `main` is not an exported function; the stub reaches
+it through its function-table slot. The CLI can also execute the result directly via the embedded
 `mlua` runtime (`--run` flag).
 
 
@@ -634,6 +665,11 @@ function, replaces it with the result, and sets the flag:
         end
         return x
     end
+
+(The runtime's `__force` has one more case: a thunk built by
+`__mll_tk1` … `__mll_tk4` carries up to four captured values beside a
+shared function, so suspending an expression over them allocates no
+closure.)
 
 ### Cheapness analysis
 
@@ -779,12 +815,12 @@ sequential IO/ST operations.
 
 Haskell operators map to Lua:
 
-    ++    →  ..
+    <>    →  ..        (at String)
     &&    →  and
     ||    →  or
-    /=    →  ~=
-    div   →  //
-    mod   →  %
+    /=    →  ~=        (at the scalar types)
+    div   →  __mll_div (floor division, raising on a zero divisor)
+    mod   →  __mll_mod
 
 
 ## FFI
@@ -844,17 +880,18 @@ The parser disambiguates `LuaIO "name" a` (FFI type family, string
 literal first argument) from `LuaIO s a` (scoped monad, type variable
 first argument). These are distinct AST nodes internally.
 
-`LuaFunction s` is opaque; it must be given a concrete type via
-`engage` before calling. The `forall s.` on the enclosing function
-seals the scope, preventing the function from escaping. This is the
+A Lua callback is an argument of an exported function, typed
+`(A -> LuaIO s R)`. The `forall s.` on the enclosing function
+seals the scope, preventing the callback from escaping. This is the
 same mechanism as Haskell's ST monad.
 
 ### Export boundary
 
-Exported functions wrap return values with `__mll_to_lua` (deep-forces
-thunks, converts cons lists to Lua arrays) and incoming Lua callbacks
-with `__mll_wrap_callback` (deep-forces arguments before forwarding).
-This ensures the FFI boundary is clean in both directions.
+Exported functions marshal return values by their declared type
+(forcing thunks, converting cons lists to Lua arrays) and wrap incoming
+Lua callbacks with `__mll_wrap_callback_in` (marshalling the arguments
+before forwarding, decoding the result). This ensures the FFI boundary
+is clean in both directions.
 
 
 ## Module system
@@ -872,9 +909,10 @@ modules are cached.
 The prelude is auto-imported by the compiler (prepended to the AST
 before desugaring). Additional standard library modules live in `lib/`:
 
-    ByteString, Control.Monad, Data.Foldable, Data.List, Data.Map,
-    Data.Maybe, Data.Traversable, JSON, LBit, LIO, LIOLinear, LMath,
-    LOS, LString, Regex
+    ByteString, Control.Monad, Data.Foldable, Data.Generics,
+    Data.IORef, Data.List, Data.Map, Data.Maybe, Data.Set,
+    Data.Traversable, JSON, LBit, LIO, LIOLinear, LMath, LOS, LString,
+    Regex
 
 
 ## ST monad and STArray
@@ -889,7 +927,8 @@ operations (`newSTArray`, `readSTArray`, `writeSTArray`,
 `stArrayToList`) carry the scope tag `s` and run in `ST s`. Indices
 are 0-based externally, converted to 1-based internally for Lua.
 
-At runtime, `runST` is `__mll_run` (force and call), and the
+At runtime, `runST` is `__mll_run_st` (run the action and force its
+result to WHNF), and the
 array operations are plain Lua table manipulations. The scope safety
 is enforced entirely by the type checker.
 
@@ -928,8 +967,11 @@ HashMap is a compiler built-in backed by plain Lua tables (using Lua's
 native hash-table implementation). It is not a user-defined ADT.
 Operations (`hashmap_insert`, `hashmap_delete`, `hashmap_lookup`,
 `hashmap_keys`, `hashmap_values`, `hashmap_member`, `hashmap_fromList`)
-are provided in the runtime preamble. Insert and delete produce new
-tables (shallow copy), preserving immutability.
+are provided in the runtime preamble. A map is persistent without
+copying: a version family shares one mutable store, the newest version
+owns it, and an older version is a chain of diffs that reading it
+replays onto the store (COMPILER.md, the HashMap paragraph under
+Monomorphization).
 
 
 ## ByteString

@@ -93,10 +93,11 @@ generated Lua requires no runtime library and runs on Lua~5.4 or LuaJIT.
 Install from source with Cargo:
 
 \begin{lstlisting}[language={}]
-cargo install --path .
+cargo install --path mll        # the compiler, mll
+cargo install --path mll-repl   # the REPL, mll-repl
 \end{lstlisting}
 
-This builds an optimized binary and places it in \texttt{\textasciitilde/.cargo/bin/},
+Each builds an optimized binary and places it in \texttt{\textasciitilde/.cargo/bin/},
 which is normally already on your \texttt{PATH}.
 
 \subsection{Hello World}
@@ -149,7 +150,7 @@ mll> x :: Int \
 mll> x * 2 + 1
 85
 mll> map (*2) [1, 2, 3]
-[2, 4, 6]
+[2,4,6]
 \end{lstlisting}
 
 REPL commands: \texttt{/clear}, \texttt{/decls}, \texttt{/lua EXPR},
@@ -319,11 +320,11 @@ partially applied or passed higher-order:
 \begin{lstlisting}
 -- pair every element with a common key
 tagged = map ((,) "row") [1, 2, 3]
--- => [("row", 1), ("row", 2), ("row", 3)]
+-- => [("row",1),("row",2),("row",3)]
 
 -- zip two lists into pairs
 pairs = zipWith (,) [1, 2] [10, 20]
--- => [(1, 10), (2, 20)]
+-- => [(1,10),(2,20)]
 \end{lstlisting}
 
 \subsection{Algebraic Data Types}
@@ -678,9 +679,9 @@ never a right section; \texttt{(-)} is the subtraction function.
 \subsection{Guards}
 
 \begin{lstlisting}
-abs :: Int -> Int
-abs n | n < 0     = -n
-      | otherwise = n
+absolute :: Int -> Int
+absolute n | n < 0     = -n
+           | otherwise = n
 
 classify :: Int -> String
 classify n
@@ -761,11 +762,12 @@ factorial :: Int -> Int
 factorial 0 = 1
 factorial n = n * factorial (n - 1)
 
-head :: [a] -> a
-head (x:_) = x
+headOr :: a -> [a] -> a
+headOr d []    = d
+headOr _ (x:_) = x
 
-fst :: (a, b) -> a
-fst (a, _) = a
+first :: (a, b) -> a
+first (a, _) = a
 \end{lstlisting}
 
 As in Haskell, the equations of one function stand together: any other
@@ -829,12 +831,14 @@ describe xs = case xs of
 \subsection{Guards in Case}
 
 \begin{lstlisting}
+data Expr = Lit Int | Add Expr Expr | Neg Expr
+
 eval :: Expr -> Int
 eval e = case e of
-    Lit n      -> n
-    Add a b    -> eval a + eval b
-    Neg n | n < 0 -> eval (Neg (Lit (-n)))
-          | otherwise -> -(eval n)
+    Lit n | n < 0     -> 0
+          | otherwise -> n
+    Add a b -> eval a + eval b
+    Neg a   -> -(eval a)
 \end{lstlisting}
 
 An alternative may end in a \texttt{where} block, exactly as a function
@@ -946,7 +950,7 @@ instance Marked Bool where
 
 \begin{lstlisting}
 instance Show a => Printable [a] where
-    display xs = "[" <> intercalate ", " (map show xs) <> "]"
+    display xs = "[" <> mconcat (map (\x -> show x <> ";") xs) <> "]"
 \end{lstlisting}
 
 \subsection{Deriving}
@@ -962,8 +966,8 @@ data Tree a = Leaf a | Branch (Tree a) (Tree a)
 \end{lstlisting}
 
 Supported: \texttt{Show}, \texttt{Eq}, \texttt{Ord}, \texttt{Enum},
-\texttt{Bounded}, \texttt{Functor}, \texttt{ToJSON}, \texttt{FromJSON},
-and \texttt{LuaDict}.
+\texttt{Bounded}, \texttt{Functor}, \texttt{Generic}, \texttt{ToJSON},
+\texttt{FromJSON}, and \texttt{LuaDict}.
 Derived \texttt{show} output matches GHC exactly: strings are quoted
 and escaped by GHC's rules, lists and tuples separate with \texttt{,}
 and no space (\texttt{show [1,2]} is \texttt{"[1,2]"}), records show
@@ -985,9 +989,9 @@ interop --- see Section~\ref{sec:luadict}.
 \toprule
 \textbf{Class} & \textbf{Methods} \\
 \midrule
-\texttt{Show}        & \texttt{show :: a -> String} \\
+\texttt{Show}        & \texttt{show :: a -> String}, \texttt{showsPrec} \\
 \texttt{Eq}          & \texttt{(==), (/=) :: a -> a -> Bool} \\
-\texttt{Ord}         & \texttt{compare, (<), (>), (<=), (>=)} \\
+\texttt{Ord}         & \texttt{compare, (<), (>), (<=), (>=), max, min} \\
 \texttt{Enum}        & \texttt{succ, pred, toEnum, fromEnum, enumFrom, \ldots} \\
 \texttt{Bounded}     & \texttt{minBound, maxBound} \\
 \texttt{Read}        & \texttt{read :: String -> a} \\
@@ -995,9 +999,14 @@ interop --- see Section~\ref{sec:luadict}.
 \texttt{Fractional}  & \texttt{(/), recip, fromRational} \\
 \texttt{Real}        & (superclass marker: \texttt{(Num a, Ord a)}) \\
 \texttt{Integral}    & \texttt{quot, rem, div, mod, quotRem, divMod, toInteger} \\
-\texttt{Functor}     & \texttt{fmap :: (a -> b) -> f a -> f b} \\
+\texttt{Functor}     & \texttt{fmap :: (a -> b) -> f a -> f b}, \texttt{(<\$>)} \\
 \texttt{Applicative} & \texttt{pure, (<*>), liftA2, (*>), (<*)} \\
-\texttt{Monad}       & \texttt{(>>=), return} \\
+\texttt{Monad}       & \texttt{(>>=), (>>), return} \\
+\texttt{MonadFail}   & \texttt{fail :: String -> m a} \\
+\texttt{Foldable}    & \texttt{foldr, foldl, foldl'} \\
+\texttt{Traversable} & \texttt{traverse} \\
+\texttt{Semigroup}   & \texttt{(<>)} \\
+\texttt{Monoid}      & \texttt{mempty, mappend, mconcat} \\
 \bottomrule
 \end{tabular}
 
@@ -1337,8 +1346,9 @@ The consequences, stated plainly:
 \label{sec:stdlib}
 
 The standard library ships inside the compiler: each module's
-\texttt{.mll} source is compiled into the \texttt{mllc} binary with
-Rust's \texttt{include\_str!}, so an installed \texttt{mllc} is
+\texttt{.mll} source is compiled into the \texttt{mllc} library, and so
+into the \texttt{mll} binary, with
+Rust's \texttt{include\_str!}, so an installed \texttt{mll} is
 self-contained and needs no library directory on disk. A \texttt{-L}
 search path still takes precedence over the embedded copy, which lets
 you iterate on a module without rebuilding the compiler. The Prelude is
@@ -1362,6 +1372,9 @@ imported into every module automatically; the rest are brought in with
 \texttt{Data.List}        & List functions beyond the Prelude \\
 \texttt{Data.Maybe}       & \texttt{Maybe} helpers \\
 \texttt{Data.Map}         & Key/value maps over the HashMap type \\
+\texttt{Data.Set}         & Sets over the HashMap type \\
+\texttt{Data.IORef}       & Mutable cells in \texttt{IO} \\
+\texttt{Data.Generics}    & Datatype-generic representation (\texttt{deriving (Generic)}) \\
 \texttt{Data.Foldable}    & Foldable operations \\
 \texttt{Data.Traversable} & Traversable operations \\
 \texttt{Control.Monad}    & Monadic control helpers \\
@@ -1464,11 +1477,13 @@ Section~\ref{sec:json}.
 
 \subsection{Data and Control modules}
 
-\texttt{Data.List} adds list functions the Prelude omits:
-\texttt{sortBy}, \texttt{foldl'}, \texttt{nubBy}, \texttt{groupBy},
-\texttt{partition}, \texttt{intersperse}, \texttt{intercalate},
-\texttt{unfoldr}, \texttt{scanl}, \texttt{scanr}, \texttt{find}, and
-\texttt{drop}.
+\texttt{Data.List} adds list functions the Prelude omits: \texttt{find},
+\texttt{nubBy}, \texttt{groupBy}, \texttt{partition}, \texttt{unfoldr},
+\texttt{intersperse}, \texttt{intercalate}, \texttt{append} and
+\texttt{break'}.  It also re-exports the Prelude's list functions
+(\texttt{sortBy}, \texttt{foldl'}, \texttt{scanl}, \texttt{scanr},
+\ldots), so a selective import of those from \texttt{Data.List}
+resolves.
 
 \texttt{Data.Maybe} --- \texttt{maybe}, \texttt{fromMaybe},
 \texttt{isJust}, \texttt{isNothing}, \texttt{fromJust},
@@ -1483,8 +1498,15 @@ shadow the Prelude. It provides \texttt{empty}, \texttt{singleton},
 \texttt{size}, \texttt{keys}, \texttt{values}, \texttt{toList},
 \texttt{fromList}, \texttt{map}, \texttt{filter}, the
 \texttt{foldlWithKey} and \texttt{foldrWithKey} folds, and
-\texttt{union}, \texttt{intersection}, and \texttt{difference}. Keys
-must be primitive (see \emph{HashMap}).
+\texttt{union}, \texttt{intersection}, and \texttt{difference}, and
+\texttt{null}, \texttt{elems}, \texttt{findWithDefault},
+\texttt{insertWith} and \texttt{adjust}. Keys
+are the \texttt{Hashable} types (see \emph{HashMap}).
+\texttt{Data.Set} (\texttt{import qualified Data.Set as S}) is the same
+for sets: \texttt{empty}, \texttt{singleton}, \texttt{insert},
+\texttt{delete}, \texttt{member}, \texttt{size}, \texttt{null},
+\texttt{fromList}, \texttt{toList}, \texttt{union},
+\texttt{intersection}, \texttt{difference} and \texttt{filter}.
 
 \texttt{Data.Foldable} and \texttt{Data.Traversable} re-export the
 Foldable and Traversable operations --- \texttt{foldr},
@@ -1577,11 +1599,16 @@ is structural and recursive, at every depth:
     optional positional argument (previous subsection).
   \item A \texttt{String} always arrives as a native Lua string, however
     it was built --- a literal, a concatenation, or a JSON-decoded value.
-  \item Opaque values --- a type variable, a plain (non-\texttt{LuaDict})
-    ADT, a function, \texttt{LuaUserData} --- pass through unchanged, so a
-    value the host only stores and hands back (such as a fold's threaded
-    state) round-trips intact.
+  \item Opaque values --- \texttt{LuaUserData}, a newtype over it, and
+    the threaded state of a fold-style callback (a type variable, at
+    which any mata-ll value may stand; see \emph{Passing Callbacks to
+    Lua}) --- pass through unchanged, so a value the host only stores
+    and hands back round-trips intact.
 \end{itemize}
+
+A plain \texttt{data} type that does not derive \texttt{LuaDict} has no
+Lua form and is rejected in an FFI signature at compile time (see
+\emph{Exporting to Lua}).
 
 So a \texttt{HashMap String [Int]} reaches the host as a dictionary
 of arrays, and a record whose field is a list of records is fully
@@ -1629,8 +1656,8 @@ depth.
   \item A \texttt{Maybe} reached through this descent inverts the
     unwrapping on the way out: a present value decodes to \texttt{Just}
     (its payload recursively decoded), \texttt{nil} to \texttt{Nothing}.
-  \item Opaque values --- a type variable, a plain
-    (non-\texttt{LuaDict}) ADT, a function, \texttt{LuaUserData} --- pass
+  \item Opaque values --- \texttt{LuaUserData}, a newtype over it, and a
+    fold-style callback's threaded state --- pass
     through untouched, so a mata-ll value the host merely held and
     handed back round-trips intact.
 \end{itemize}
@@ -1653,8 +1680,8 @@ FFI result: declared Int but the host returned nil
 
 An FFI argument may itself have a function type: mata-ll hands one of
 its own functions to the host.  (The opposite direction --- Lua handing
-a function to mata-ll --- is \texttt{engage}; see \emph{Scoped Lua
-Callbacks}.)  The motivating case is a fold-style host API that calls
+a function to mata-ll --- is a callback argument of an exported
+function; see \emph{Scoped Lua Callbacks}.)  The motivating case is a fold-style host API that calls
 the callback once per item and threads its return value as the next
 state, such as a SQL driver folding over result rows:
 
@@ -1875,7 +1902,7 @@ passes are converted to mata-ll representations: Lua arrays become cons
 lists (recursively), Lua functions become callable callbacks, and
 scalars pass as-is.  The result is deep-converted to plain Lua data:
 thunks are forced, cons lists become 1-based arrays, \texttt{LuaDict}
-records stay name-keyed tables, tuples and plain ADTs become positional
+records stay name-keyed tables, tuples become positional
 tables, \texttt{Just x} is unwrapped to the bare \texttt{x} and
 \texttt{Nothing} becomes \texttt{nil}.
 
@@ -1898,10 +1925,10 @@ place is kept.
 \end{note}
 
 An export need not be a function.  A plain value --- a scalar, tuple,
-record, ADT, \texttt{Maybe}, or finite list --- appears in the
+\texttt{LuaDict} record, \texttt{Maybe}, or finite list --- appears in the
 module's return table as its forced, marshalled value, following the
 same conversions as a function result: a scalar crosses as a Lua
-number or string, a tuple or plain record as a positional table, a
+number or string, a tuple as a positional table, a
 \texttt{LuaDict} record as a name-keyed table.  An exported
 \texttt{IO} or \texttt{LuaIO} action appears as a Lua function that
 runs the action when called and returns its marshalled result.
@@ -1922,6 +1949,11 @@ uses something the marshaller cannot represent in Lua is rejected at
 compile time, with the offending sub-type named in the error:
 
 \begin{itemize}
+\item a \texttt{data} type that does not derive \texttt{LuaDict},
+  \texttt{Either} and \texttt{Ordering} included --- it has no Lua
+  form; use a
+  \texttt{LuaDict} record, \texttt{Any}, a tuple or a list (a newtype
+  over a type that crosses is accepted);
 \item a polymorphic type variable (\texttt{export ident :: a -> a})
   --- Lua has no representation for a polymorphic value;
 \item a class constraint (\texttt{Num a => \ldots}) --- a typeclass
@@ -2108,8 +2140,8 @@ The compiler enforces two rules on renames:
 Sum-type \emph{constructors} have a parallel rename ---
 \texttt{Con field-types as "name"} --- described with the JSON
 encoding conventions (Section~\ref{sec:conasrename}).  For a fielded
-constructor it drives only the JSON tag, since a fielded variant is a
-positional table at the Lua boundary with no name to change; for the
+constructor it drives only the JSON tag, since a fielded variant does
+not cross the Lua boundary; for the
 nullary constructors of a \texttt{LuaDict} enum it also sets the Lua
 boundary string (Section~\ref{sec:luadictenum} above).
 
@@ -2281,10 +2313,10 @@ construction, pattern matching, and the in-language representation are
 untouched.
 
 Whether the rename also reaches the Lua boundary depends on the
-representation.  A fielded variant is a positional table there, and a
-plain enum without \texttt{LuaDict} a positional integer, neither with
-a name for \texttt{as} to change --- so the JSON tag is the only
-surface those constructors are renamed on.  The exception is an
+representation.  A fielded variant and an enum without
+\texttt{LuaDict} do not cross the Lua boundary at all (a plain
+\texttt{data} type is rejected in an FFI signature) --- so the JSON tag
+is the only surface those constructors are renamed on.  The exception is an
 all-nullary constructor of a type deriving \texttt{LuaDict}, which is
 a plain string at the boundary (Section~\ref{sec:luadictenum}): there
 one \texttt{as} sets both the JSON tag and the Lua string.
@@ -2439,7 +2471,7 @@ Promote data constructors to the type level for compile-time safety:
 \begin{lstlisting}
 data AgendaState = Empty | NonEmpty
 
-data Agenda a (s :: AgendaState) where
+data Agenda a s where
     Nil   :: Agenda a 'Empty
     One   :: a -> Agenda a 'NonEmpty
     Cons  :: a -> Agenda a 'NonEmpty -> Agenda a 'NonEmpty
@@ -2448,6 +2480,10 @@ data Agenda a (s :: AgendaState) where
 submit :: Agenda String 'NonEmpty -> IO ()
 submit agenda = putStrLn "Submitted!"
 \end{lstlisting}
+
+The kind of \texttt{s} is inferred from the constructors' result types
+(\texttt{'Empty}, \texttt{'NonEmpty}); there is no kind-annotation
+syntax (\texttt{(s :: AgendaState)}).
 
 \subsection{Type Families}
 
@@ -2543,10 +2579,10 @@ of a \texttt{\%1} value is the double-close/double-free class of bug,
 and \emph{zero} uses leak the resource --- both are compile errors:
 
 \begin{lstlisting}
-data Conn = Conn Int
+data Conn = Conn
 
 close :: Conn %1 -> IO ()
-close (Conn fd) = putStrLn ("closed " <> show fd)
+close Conn = putStrLn "closed"
 
 good :: Conn %1 -> IO ()
 good c = close c            -- fine: exactly one use
@@ -2591,7 +2627,10 @@ forwarding through them is fine.
 
 Passing a \texttt{\%1} value to a function whose own arrow is a plain
 \texttt{->} is rejected --- the callee promises neither
-exactly-once nor even at-most-once. Conversely a \texttt{\%1} function
+exactly-once nor even at-most-once (so \texttt{show fd} does not consume
+a linear \texttt{fd}).  The exceptions are the Prelude's arithmetic,
+comparison and append operators and \texttt{pure}, \texttt{return} and
+\texttt{id}, which count as one use of an operand. Conversely a \texttt{\%1} function
 is not interchangeable with an unrestricted one (\texttt{map close
 conns} is a type error, as in GHC). Returning the value, storing it in
 a constructor or tuple exactly once, and consuming it through another
@@ -2607,21 +2646,28 @@ Multiplicities are a type-checking discipline only: they erase after
 checking, and the compiled Lua is byte-identical with or without the
 annotations.
 
-\emph{Boundary.} The checker's approximations err toward rejection,
-never toward accepting a double use or a leak, and scalars now get no
-exemption, so there is no remaining accept-direction gap. Two
-deviations from GHC's verdict remain. The Lua side of a \texttt{\%1}
-FFI signature is \emph{trusted}: mata-ll charges the argument once per
-call and cannot check what the host does with it --- the \texttt{\%1}
-is your assertion about the foreign function. And an unannotated
-\texttt{let}/\texttt{where} binding that is never forced consumes
-nothing (its thunk never runs under lazy evaluation), so mata-ll
-accepts \texttt{let u = t in useOnce t} where GHC's stricter typing
-rule rejects it --- more permissive than GHC, but it cannot leak or
-double-use at run time. Conservative rejections you may hit: a wildcard
+\emph{Boundary.} The checker's verdict differs from GHC's in both
+directions. Conservative rejections you may hit: a wildcard
 over a tainted scalar scrutinee (use a variable pattern instead), a
 discarded non-\texttt{()} result, and a record update over a record
-built from a linear value.
+built from a linear value. In the other direction mata-ll accepts what
+GHC rejects in five places. The Lua side of a \texttt{\%1}
+FFI signature is \emph{trusted}: mata-ll charges the argument once per
+call and cannot check what the host does with it --- the \texttt{\%1}
+is your assertion about the foreign function. An unannotated
+\texttt{let}/\texttt{where} binding that is never forced consumes
+nothing (its thunk never runs under lazy evaluation), so mata-ll
+accepts \texttt{let u = t in useOnce t}. The Prelude's operators and
+\texttt{pure}/\texttt{return}/\texttt{id} count as one use of an
+operand (\texttt{f x = x + 1} with a linear \texttt{x}). The
+continuation of a bind in \texttt{IO}, \texttt{LuaIO} or \texttt{ST}
+may consume a linear value (\texttt{putStrLn "x" >> close c}, or the
+same two statements in a \texttt{do} block). And a guard condition may consume one.
+Two of these can let a leak or a double use through, and both are known
+defects: an operator of a user instance that ignores an operand
+(\texttt{\_ == \_ = True}) leaks it unnoticed, and a guard that consumes
+a value and then fails hands it to the next equation, which consumes it
+again. \texttt{HASKDIFF.md} has the examples.
 
 %======================================================================
 \section{HashMap}
@@ -2635,14 +2681,18 @@ main = do
     let m = hmFromList [("a", 1), ("b", 2), ("c", 3)]
     putStrLn (show (hmLookup "b" m))  -- Just 2
     let m2 = hmInsert "d" 4 m
-    putStrLn (show (hmKeys m2))       -- [a, b, c, d]
+    putStrLn (show (hmKeys m2))       -- ["a","b","c","d"]
     putStrLn (show (hmMember "x" m))  -- False
 \end{lstlisting}
 
-Operations: \texttt{hmEmpty}, \texttt{hmInsert}, \texttt{hmLookup},
-\texttt{hmDelete}, \texttt{hmSize}, \texttt{hmKeys}, \texttt{hmValues},
-\texttt{hmMember}, \texttt{hmFromList}, \texttt{hmToList}.  Keys must
-be primitive (a \texttt{String} or a numeric type).
+The operations are \texttt{hmEmpty}, \texttt{hmInsert},
+\texttt{hmLookup}, \texttt{hmDelete}, \texttt{hmSize}, \texttt{hmKeys},
+\texttt{hmValues}, \texttt{hmMember}, \texttt{hmFromList} and
+\texttt{hmToList}.  A key is a
+\texttt{Hashable} type: \texttt{Int}, \texttt{Number}, \texttt{String},
+\texttt{Bool}, \texttt{ByteString}, and tuples, lists and \texttt{Maybe}
+of those (not \texttt{Integer}, and not a type of your own).  The
+enumerating operations return their elements in ascending key order.
 
 The \texttt{Data.Map} library module wraps the same type under the
 Haskell-compatible names (\texttt{empty}, \texttt{insert},
@@ -2746,14 +2796,37 @@ height (Node h _ _ _ _) = h
 node :: k -> v -> Dict k v -> Dict k v -> Dict k v
 node k v l r = Node (1 + max (height l) (height r)) k v l r
 
-insert :: k -> v -> Dict k v -> Dict k v
+rotateRight :: Dict k v -> Dict k v
+rotateRight (Node _ k v (Node _ lk lv ll lr) r) =
+    node lk lv ll (node k v lr r)
+rotateRight t = t
+
+rotateLeft :: Dict k v -> Dict k v
+rotateLeft (Node _ k v l (Node _ rk rv rl rr)) =
+    node rk rv (node k v l rl) rr
+rotateLeft t = t
+
+rebalance :: Dict k v -> Dict k v
+rebalance Empty = Empty
+rebalance (Node h k v l r)
+    | b > 1 && skew l < 0  = rotateRight (node k v (rotateLeft l) r)
+    | b > 1                = rotateRight (node k v l r)
+    | b < -1 && skew r > 0 = rotateLeft (node k v l (rotateRight r))
+    | b < -1               = rotateLeft (node k v l r)
+    | otherwise            = Node h k v l r
+  where
+    b = height l - height r
+    skew Empty = 0
+    skew (Node _ _ _ sl sr) = height sl - height sr
+
+insert :: Ord k => k -> v -> Dict k v -> Dict k v
 insert k v Empty = node k v Empty Empty
 insert k v (Node h nk nv left right)
     | k < nk    = rebalance (node nk nv (insert k v left) right)
     | k > nk    = rebalance (node nk nv left (insert k v right))
     | otherwise = Node h k v left right
 
-lookup' :: k -> Dict k v -> Maybe v
+lookup' :: Ord k => k -> Dict k v -> Maybe v
 lookup' _ Empty = Nothing
 lookup' k (Node _ nk nv left right)
     | k < nk    = lookup' k left
@@ -2767,7 +2840,7 @@ main = do
     putStrLn (show (lookup' "z" d))   -- Nothing
 \end{lstlisting}
 
-(Full rebalancing omitted for brevity --- see \texttt{experiments/dict.mll}.)
+(\texttt{experiments/dict.mll} has the same dictionary with deletion.)(Full rebalancing omitted for brevity --- see \texttt{experiments/dict.mll}.)
 
 %======================================================================
 \section{Complete Example: Lazy Fibonacci Export}
@@ -2818,8 +2891,9 @@ flip  :: (a -> b -> c) -> b -> a -> c
 -- Arithmetic (numeric-class methods)
 (+), (-), (*)      :: Num a => a -> a -> a
 negate, abs, signum :: Num a => a -> a
-(/), recip         :: Fractional a => a -> a  -- Number, not Int
-div, mod, quot, rem :: Integral a => a -> a -> a  -- Int
+(/)                :: Fractional a => a -> a -> a  -- Number
+recip              :: Fractional a => a -> a
+div, mod, quot, rem :: Integral a => a -> a -> a  -- Int, Integer
 
 -- Comparison (require Eq/Ord instances)
 (==), (/=) :: Eq a  => a -> a -> Bool
@@ -2835,21 +2909,21 @@ otherwise  :: Bool    -- = True
 -- List operations
 map       :: (a -> b) -> [a] -> [b]
 filter    :: (a -> Bool) -> [a] -> [a]
-foldl     :: (b -> a -> b) -> b -> [a] -> b
-foldr     :: (a -> b -> b) -> b -> [a] -> b
+foldl     :: Foldable t => (b -> a -> b) -> b -> t a -> b
+foldr     :: Foldable t => (a -> b -> b) -> b -> t a -> b
 head      :: [a] -> a
 tail      :: [a] -> [a]
 take      :: Int -> [a] -> [a]
 drop      :: Int -> [a] -> [a]
-length    :: [a] -> Int
+length    :: Foldable t => t a -> Int
 reverse   :: [a] -> [a]
-elem      :: Eq a => a -> [a] -> Bool
+elem      :: (Eq a, Foldable t) => a -> t a -> Bool
 zipWith   :: (a -> b -> c) -> [a] -> [b] -> [c]
-concatMap :: (a -> [b]) -> [a] -> [b]
+concatMap :: Foldable t => (a -> [b]) -> t a -> [b]
 (++)      :: [a] -> [a] -> [a]
 
--- String
-(<>)      :: String -> String -> String
+-- String and list append (instances: String, [a])
+(<>)      :: Semigroup a => a -> a -> a
 
 -- Tuple
 fst :: (a, b) -> a
@@ -2861,17 +2935,17 @@ error     :: String -> a
 undefined :: a
 
 -- Monadic
-when     :: Bool -> IO () -> IO ()
-mapM_    :: (a -> IO ()) -> [a] -> IO ()
-mapM     :: Monad m => (a -> m b) -> [a] -> m [b]
-sequence :: Monad m => [m a] -> m [a]
+when     :: Applicative f => Bool -> f () -> f ()
+mapM_    :: (Foldable t, Monad m) => (a -> m b) -> t a -> m ()
+mapM     :: (Traversable t, Monad m) => (a -> m b) -> t a -> m (t b)
+sequence :: (Traversable t, Monad m) => t (m a) -> m (t a)
 \end{lstlisting}
 
 \texttt{mapM}/\texttt{sequence} (and \texttt{forM = flip mapM} in
 \texttt{Control.Monad}) collect their results and work in any monad ---
 \texttt{IO}, \texttt{Maybe}, \texttt{Either}, or lists.  The
 underscore variants (\texttt{mapM\_}, \texttt{sequence\_},
-\texttt{forM\_}) discard the results and run in \texttt{IO}.
+\texttt{forM\_}) discard the results and work in any monad as well.
 
 \subsection{Types}
 

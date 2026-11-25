@@ -490,7 +490,7 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       ADDED 2026-09-09 with `floor` (all `Number -> Int`; Prelude `floor` is
       LMath's primitive, so the shapes agree and `import LMath` still
       compiles; case rounding.mll).
-- [ ] (details of the original drift list) SPEC.md ~210-218 and HASKDIFF.md
+- [x] (details of the original drift list) SPEC.md ~210-218 and HASKDIFF.md
       526-529: existential `show` promised (B2). ioloop.rs:301 hm-persistence comment (B1). HASKDIFF
       44-57 thunk-depth thresholds (B6). HASKDIFF 484 + Prelude.mll:150
       cite `repeat`, which does not exist. CAVEATS "rounding/truncation
@@ -1256,7 +1256,7 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       maximal munch, `\&`, string gaps, and `read . show == id` for the byte
       escapes, all asserted against the Report's byte values since GHC cannot
       run locally) and `string_escape_above_byte_range_is_rejected` (the
-      out-of-range `\256` rejection with its note) in `run_mll.rs`.
+      out-of-range `\256` rejection with its note) in `run_mll/`.
 
 - [x] **`String`-vs-list type errors now explain the opaque-String design.**
       String stays opaque — decided 2026-07-22: the `[Char]` fiction would buy
@@ -1276,7 +1276,7 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       unify failures. The pre-existing `type_errors_are_explained_not_cryptic`
       assertion that the note must NOT prescribe string ops was superseded by
       this deliberate change and updated in lockstep. Test:
-      `string_vs_list_mismatch_note_explains_the_design` in `run_mll.rs`
+      `string_vs_list_mismatch_note_explains_the_design` in `run_mll/`
       (asserts the opaque/`[Char]`, `<>`, and HASKDIFF.md content on
       `"a" ++ "b"`).
 
@@ -1313,7 +1313,7 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       every eligible case (shared shim
       `mll-tests/tests/ghc-golden/MllShim.hs`) and pins GHC's stdout as
       committed goldens; the `ghc_oracle_*` tests in
-      `mll-tests/tests/run_mll.rs` diff mata-ll's runtime output against
+      `mll-tests/tests/run_mll/` diff mata-ll's runtime output against
       them byte-exactly (254 cases; CI needs no GHC). Known differences are
       pinned and enumerated in `mll-tests/tests/ghc-golden/DIVERGENCES.md`;
       a fix or a drift on any of them fails the suite. (The three `show`
@@ -1502,9 +1502,9 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       scrutinee, non-`()` result discards, record updates on tainted records).
       Tests:
       linear_affine_basic.mll, linear_mult_poly.mll + the linear_rejects_* /
-      erasure tests in run_mll.rs.
+      erasure tests in run_mll/.
 
-- [x] Lambda-calculus reducer — examples/lambda.mll; untyped de Bruijn lambda calculus, capture-free substitution + index shifting, normal-order reduction (fuel-bounded), deriving Eq on recursive Term; Church-encoding oracle (identity, boolean not/and, succ/plus/mult). Targeted the laziness/forcing machinery and found NO bug — that area now handles its hardest workload cleanly. Test: example_lambda_reduction.
+- [x] Lambda-calculus reducer — experiments/lambda.mll; untyped de Bruijn lambda calculus, capture-free substitution + index shifting, normal-order reduction (fuel-bounded), deriving Eq on recursive Term; Church-encoding oracle (identity, boolean not/and, succ/plus/mult). Targeted the laziness/forcing machinery and found NO bug — that area now handles its hardest workload cleanly. Test: example_lambda_reduction.
 - [x] Forcing-gap audit: a thunk-valued field reached by projection/destructuring must be forced before structural use. Fixed two cases (record accessor result; nested case-pattern fields) and verified the rest force at the consumer (tuple-get via show, tuple/struct Eq, cons elements, newtype-in-arithmetic, if-conditions, ==). Audit also found that record accessors were not first-class.
 - [x] Record field accessors are first-class — emitted as real functions (with varargs forwarding) in addition to the inline `field r` fast-path, so `map field xs` and over-applied function-typed fields (`fnField r x`) work. Test: record_accessor_first_class.
 - [x] Record field accessors (person.name)
@@ -1644,7 +1644,7 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       SPEC.md's "cannot escape the branch" promise now holds; CAVEATS.md
       documents the remaining record restrictions. Tests:
       existential_constraints.mll and the existential_unpacking_* /
-      existential_* error-path tests in run_mll.rs.
+      existential_* error-path tests in run_mll/.
 - [x] **IO bind/`return` forces the bound value eagerly — fixed.**
       `_ <- return (error "x")`, a bare `return (error "x")` statement in
       a do-block, and `fmap f (return ⊥)` all raised, where GHC leaves the
@@ -1718,7 +1718,7 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       (hot path), and a mata-ll thunk round-tripping through the host as
       opaque state passes through untouched (laziness preserved).
       Test: ffi_decode_shape_mismatch_errors.
-- [x] Layout: a function whose first argument is on the next line (`f` then newline then `(arg)`) is now consumed as an application. The cross-line continuation no longer requires a same-line argument (has_args) — the block-column check alone keeps siblings from being grabbed, now that block_indent is tracked correctly. Test: first_argument_on_next_line. Found writing examples/lambda.mll.
+- [x] Layout: a function whose first argument is on the next line (`f` then newline then `(arg)`) is now consumed as an application. The cross-line continuation no longer requires a same-line argument (has_args) — the block-column check alone keeps siblings from being grabbed, now that block_indent is tracked correctly. Test: first_argument_on_next_line. Found writing experiments/lambda.mll.
 - [x] Layout: multi-line application-argument continuations now use the enclosing layout-block column (Haskell rule) instead of the function column. Introduced a `block_indent` field set at each block (top-level/clause, where, let, let-in-do, do, case, class/instance methods via parse_clause) to the block's item column; parse_expr_app gates cross-line continuation on `current_indent > block_indent`. So `f = foldr g 0` then `  [1,2,3]` now parses. Surfaced and fixed a 1-space misalignment in Data.List.sortBy that the old lenient rule had tolerated. Test: shallow_multiline_continuation. All 254 tests still pass.
 - [x] `$` operator emitted literally in Lua when inlined into ST action codegen path (should always desugar to function application)
 ## Recently completed
@@ -1809,11 +1809,11 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
 
 ## Example programs (compiler stress tests)
 
-- [x] Scheme interpreter — examples/scheme.mll; recursive Value/Expr/Env ADTs, closures-as-values, environment chaining, eval/apply, recursion via self-application; asserts results against known answers (test: example_scheme_eval). Monomorphizer handled it cleanly with no bugs.
-- [x] Red-black tree — examples/redblack.mll; Okasaki balance with doubly-nested constructor patterns, RB-invariant + in-order-sorted oracles (test: example_redblack_invariants). Surfaced and fixed a parser bug: nullary constructors were rejected as pattern arguments (`Box R n`).
-- [x] Type inference engine — examples/typeinfer.mll; Algorithm W (unify + occurs check + substitution composition), recursive Ty/Term ADTs, Either error plumbing, deriving Eq on Ty; normalized-type-string oracle (test: example_typeinfer_checks). Surfaced and fixed a codegen bug: `case` matching a nested pattern under a constructor whose payload was a thunk did not force the field before destructuring it (read thunk internals as field values).
-- [x] Ray tracer — examples/raytracer.mll; Vec3/Ray/Sphere records, ray-sphere intersection with nested lets, Lambertian shading + shadows, PPM P3 output; tolerance-based geometric oracle + sentinel pixels (test: example_raytracer_renders). Surfaced and fixed a codegen bug: record field projections were not forced, so thunk-valued fields (from non-cheap construction like `s * va v`) reached arithmetic as Lua tables.
-- [x] Huffman coding — examples/huffman.mll; recursive HTree ADT, sortBy-based tree build, code-table DFS, LBit bit-packing, ByteString roundtrip; self-checking via assert (test: example_huffman_roundtrip)
+- [x] Scheme interpreter — experiments/scheme.mll; recursive Value/Expr/Env ADTs, closures-as-values, environment chaining, eval/apply, recursion via self-application; asserts results against known answers (test: example_scheme_eval). Monomorphizer handled it cleanly with no bugs.
+- [x] Red-black tree — experiments/redblack.mll; Okasaki balance with doubly-nested constructor patterns, RB-invariant + in-order-sorted oracles (test: example_redblack_invariants). Surfaced and fixed a parser bug: nullary constructors were rejected as pattern arguments (`Box R n`).
+- [x] Type inference engine — experiments/typeinfer.mll; Algorithm W (unify + occurs check + substitution composition), recursive Ty/Term ADTs, Either error plumbing, deriving Eq on Ty; normalized-type-string oracle (test: example_typeinfer_checks). Surfaced and fixed a codegen bug: `case` matching a nested pattern under a constructor whose payload was a thunk did not force the field before destructuring it (read thunk internals as field values).
+- [x] Ray tracer — experiments/raytracer.mll; Vec3/Ray/Sphere records, ray-sphere intersection with nested lets, Lambertian shading + shadows, PPM P3 output; tolerance-based geometric oracle + sentinel pixels (test: example_raytracer_renders). Surfaced and fixed a codegen bug: record field projections were not forced, so thunk-valued fields (from non-cheap construction like `s * va v`) reached arithmetic as Lua tables.
+- [x] Huffman coding — experiments/huffman.mll; recursive HTree ADT, sortBy-based tree build, code-table DFS, LBit bit-packing, ByteString roundtrip; self-checking via assert (test: example_huffman_roundtrip)
 
 ## String types (design decision)
 

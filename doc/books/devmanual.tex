@@ -80,7 +80,7 @@
 \section{Introduction}
 
 MATA-LL is a Haskell-inspired language that compiles to standalone Lua files with
-no runtime dependencies.  The compiler is written in Rust (\textasciitilde30\,000
+no runtime dependencies.  The compiler is written in Rust (\textasciitilde75\,000
 lines) and targets both Lua~5.4 and LuaJIT.
 
 \begin{itemize}[nosep]
@@ -101,7 +101,7 @@ lines) and targets both Lua~5.4 and LuaJIT.
 \texttt{mllc/}       & Compiler library (core) \\
 \texttt{mll/}        & CLI binary \\
 \texttt{mll-repl/}   & Interactive REPL \\
-\texttt{mll-tests/}  & Test harness (880+ tests) \\
+\texttt{mll-tests/}  & Test harness (1900+ tests) \\
 \texttt{mllc-wasm/}  & WASM binding for browser playground \\
 \texttt{lib/}        & Standard library (\texttt{.mll} files) \\
 \texttt{examples/}   & Curated language showcases \\
@@ -115,12 +115,12 @@ lines) and targets both Lua~5.4 and LuaJIT.
 
 \begin{lstlisting}[language=bash]
 cargo build --release        # all crates
-cargo test                   # run 880+ tests (needs 32 MB stack)
+cargo test                   # run 1900+ tests
 cargo run -- file.mll --run  # compile and execute
 \end{lstlisting}
 
 The CLI binary (\texttt{mll}) embeds \texttt{mlua} with vendored Lua~5.4 for
-\texttt{-{}-run} mode.  The REPL uses LuaJIT via \texttt{mlua}.
+\texttt{-{}-run} mode.  The REPL embeds the same Lua~5.4.
 
 %----------------------------------------------------------------------
 \section{Compilation Pipeline}
@@ -130,8 +130,10 @@ The compiler transforms source through the following phases (in order; see
 
 \begin{enumerate}[nosep]
   \item \textbf{Lexing} --- layout-sensitive tokenization
-  \item \textbf{Parsing} --- recursive descent with operator-precedence climbing
-  \item \textbf{Import resolution} --- module loading and cycle detection
+  \item \textbf{Parsing} --- recursive descent; infix chains are left flat
+  \item \textbf{Import resolution} --- module loading and cycle detection,
+        binding of every name to its declaration, grouping of the infix
+        chains by the fixities of the operators they resolve to
   \item \textbf{Desugaring} --- do-notation to monadic bind chains
   \item \textbf{Type checking} --- HM unification + bidirectional checking
         (including kind inference)
@@ -139,6 +141,8 @@ The compiler transforms source through the following phases (in order; see
   \item \textbf{Verification} --- post-monomorphization invariant checks
         (\texttt{verify.rs}); a violation is a compiler bug, not a user error
   \item \textbf{Constant folding} --- compile-time reduction (\texttt{fold.rs})
+  \item \textbf{Newtype erasure} --- a saturated newtype constructor
+        application becomes its argument (\texttt{newtype\_erase.rs})
   \item \textbf{Splitting} --- bound the nesting depth of emitted Lua so its
         parser accepts it (\texttt{split.rs})
   \item \textbf{Dead-code elimination} --- drop unused prelude functions,
@@ -158,9 +162,11 @@ pub fn compile(
 ) -> Result<CompileResult, CompileError>
 \end{lstlisting}
 
-Returning \texttt{CompileResult \{ lua\_code, has\_main, exports, warnings \}}.
-The \texttt{warnings} are non-fatal diagnostics the frontend should surface;
-currently: the module has neither \texttt{main} nor any \texttt{export}, so
+Returning a \texttt{CompileResult} whose fields include \texttt{lua\_code},
+\texttt{has\_main}, \texttt{exports} and \texttt{warnings} (see
+\emph{Embedding the Compiler}).
+The \texttt{warnings} are non-fatal diagnostics the frontend should surface.
+One of them: the module has neither \texttt{main} nor any \texttt{export}, so
 dead-code elimination (rooted at exactly those two) removed every definition
 and the emitted Lua contains nothing to run or call.  A module-header export
 list (\texttt{module M (foo) where}) does not prevent this --- it scopes
@@ -294,17 +300,19 @@ do { let x = e; rest }     -- becomes: let x = e in rest
 \end{lstlisting}
 
 %----------------------------------------------------------------------
-\subsection{Type Checker (\texttt{mllc/src/typechecker.rs})}
+\subsection{Type Checker (\texttt{mllc/src/typechecker/})}
 
 Robinson unification with bidirectional checking.  Top-level definitions require
 explicit type signatures; local bindings are inferred.  Errors accumulate per
 definition: one run reports an error for each failing definition, while
-checking of a single definition stops at its first error.
+inference of a single definition stops at its first mismatch (the class
+constraints it leaves unsolved are each reported).
 
 Key capabilities:
 \begin{itemize}[nosep]
   \item Kind system (\texttt{typechecker/kind.rs}): \texttt{Type},
-        \texttt{Symbol}, \texttt{Arrow(k1, k2)}, with unification-based
+        \texttt{Symbol}, \texttt{Arrow(k1, k2)}, \texttt{Promoted(name)},
+        with unification-based
         inference (kind variables default to \texttt{Type})
   \item Typeclasses with superclass constraints and default methods
   \item GADTs with local type equalities introduced by pattern matching
@@ -314,8 +322,8 @@ Key capabilities:
   \item Type families (intrinsic and user-defined, closed)
   \item DataKinds (promoted constructors as type-level tags)
   \item Deriving: \texttt{Show}, \texttt{Eq}, \texttt{Ord}, \texttt{Enum},
-        \texttt{Bounded}, \texttt{Functor}, \texttt{ToJSON}, \texttt{FromJSON},
-        \texttt{LuaDict}
+        \texttt{Bounded}, \texttt{Functor}, \texttt{Generic}, \texttt{ToJSON},
+        \texttt{FromJSON}, \texttt{LuaDict}
 \end{itemize}
 
 \paragraph{Source positions.}
@@ -373,9 +381,10 @@ Collects \texttt{(function\_name, concrete\_type)} pairs and generates
 specialized copies with mangled names.  Typeclass method calls are resolved to
 concrete instance functions.
 
-When specialization count for a function exceeds 16, the monomorphizer falls back
-to dictionary-passing: the function receives a Lua table of method
-implementations as a parameter.
+A function keeps up to 17 specializations (\texttt{SPEC\_LIMIT} is 16, and
+the trip counts strictly more existing copies than that); at the 18th distinct
+instantiation the monomorphizer falls back to dictionary-passing: the function
+receives a Lua table of method implementations as a parameter.
 
 %----------------------------------------------------------------------
 \subsection{Demand Analysis (\texttt{mllc/src/demand.rs})}
@@ -398,10 +407,16 @@ and grouping are carried by structure.  The submodules by concern:
 (functions, clauses, where-binding groups), \texttt{pattern.rs}
 (pattern-match compilation), \texttt{expr.rs} (the main expression
 walk), \texttt{thunks.rs} and \texttt{strictness.rs} (eager-vs-thunk
-decisions), \texttt{action.rs} (IO/ST bind chains), \texttt{inline.rs},
+decisions), \texttt{action.rs} (IO/ST bind chains), \texttt{fuse.rs}
+(list-pipeline fusion), \texttt{inline.rs},
 \texttt{analysis.rs} (whole-program call-site and inlining analyses),
-\texttt{ffi.rs}, \texttt{names.rs}, \texttt{util.rs}, and
-\texttt{runtime.rs} + \texttt{runtime.lua} (the runtime prelude).
+\texttt{ffi.rs}, \texttt{names.rs}, \texttt{util.rs}, \texttt{opt.rs} and
+\texttt{annot.rs} (the optimization passes over the finished Lua tree) with
+their passes \texttt{thunklift.rs}, \texttt{tailloop.rs}, \texttt{ioloop.rs},
+\texttt{hoist.rs}, \texttt{frame.rs} and \texttt{upvalues.rs},
+\texttt{nesting.rs} (the hosts' nesting budgets, measured in test builds), and
+\texttt{runtime.rs} + \texttt{runtime.lua} + \texttt{runtime\_integer.lua}
+(the runtime prelude).
 Generated output is deterministic --- the same source compiles to
 byte-identical Lua, guarded by the \texttt{codegen\_is\_deterministic}
 test.
@@ -429,15 +444,15 @@ Key design decisions:
 \texttt{Int}, \texttt{Number}                & Native Lua integer / float \\
 \texttt{Integer} (arbitrary precision)  & Boxed base-\(2^{24}\) limb table \\
 Multi-constructor ADT \texttt{Con x y}  & \texttt{\{tag, x, y\}} \\
-Single-constructor, single-field        & Unwrapped (no table) \\
-Newtype                                 & Identity (zero-cost) \\
+Single-constructor \texttt{Con x y}     & \texttt{\{x, y\}} (no tag) \\
+Newtype                                 & The wrapped value itself \\
 Pure enum (\texttt{Red | Green | Blue}) & Integers 1, 2, 3 \\
 \texttt{Nothing}                        & \texttt{nil} \\
-\texttt{Just x}                         & \texttt{x} directly \\
+\texttt{Just x}                         & \texttt{\{x\}} with \texttt{\_\_just\_mt} \\
 Tuple \texttt{(a, b, c)}                & \texttt{\{a, b, c\}} (no tag) \\
 List \texttt{x : xs}                    & \texttt{\{x, xs\}} cons cell; \texttt{[]} = \texttt{nil} \\
 Thunk                                   & \texttt{\{fn, false\}} with \texttt{\_\_thunk\_mt} \\
-\texttt{HashMap}                        & Native Lua table \\
+\texttt{HashMap}                        & Handle onto a Lua table (persistent versions) \\
 \bottomrule
 \end{tabular}
 
@@ -467,7 +482,8 @@ end
 \subsection{Core System}
 
 Hindley--Milner with let-generalization.  Unification variables are \texttt{u32}
-IDs; skolem/rigid variables use \texttt{u32::MAX} range.  Substitutions are
+IDs (a variable written in a signature has the ID \texttt{u32::MAX}); a
+skolem/rigid variable is a node of its own, \texttt{Ty::Skolem}.  Substitutions are
 applied iteratively (not recursively) to avoid stack overflow on deeply nested
 bind chains.
 
@@ -501,12 +517,15 @@ Errors are dedicated \texttt{DiagnosticKind} variants
 \subsection{Typeclasses}
 
 Single-parameter typeclasses with superclass constraints.  Built-in classes:
-\texttt{Monad}, \texttt{Show}, \texttt{Eq}, \texttt{Ord}, \texttt{Enum},
-\texttt{Bounded}, \texttt{Read}, \texttt{Num}, \texttt{Fractional},
-\texttt{Real}, \texttt{Integral}, \texttt{Functor}, \texttt{Applicative}.
+\texttt{Functor}, \texttt{Applicative}, \texttt{Monad}, \texttt{Foldable},
+\texttt{Traversable}, \texttt{Show}, \texttt{Read}, \texttt{Eq}, \texttt{Ord},
+\texttt{Enum}, \texttt{Bounded}, \texttt{Hashable}, \texttt{Num},
+\texttt{Fractional}, \texttt{Real}, \texttt{Integral}.  (\texttt{Semigroup},
+\texttt{Monoid} and \texttt{MonadFail} are source classes in the Prelude.)
 
 Instance resolution key: \texttt{(class\_name, type\_name)} mapping to method
-function names.  Orphan instances are rejected.
+function names.  Orphan instances are rejected in the program's main module;
+imported modules may declare them.
 
 \subsection{GADTs}
 
@@ -520,7 +539,8 @@ Rank-2 function arguments work in general: a parameter of type
 \texttt{(forall a. a -> a)} may be instantiated at several types within
 the body.  The scope-sealing pattern is the primary motivating use:
 \begin{itemize}[nosep]
-  \item \texttt{LuaFunction s} --- scope safety for Lua callbacks
+  \item \texttt{(A -> LuaIO s R)}, a Lua callback handed to an exported
+        function --- scope safety for Lua callbacks
   \item \texttt{runST :: (forall s. ST s a) -> a} --- scoped mutation
 \end{itemize}
 
@@ -569,7 +589,8 @@ non-GADT phantom parameter's kind defaults to \texttt{Type}.
 \subsection{Linear Types}
 
 \texttt{Ty::Arrow} carries a \texttt{Mult} (\texttt{One},
-\texttt{Many}, or an inference variable \texttt{Var}) as its third
+\texttt{Many}, an inference variable \texttt{Var}, or a rigid signature
+variable \texttt{Rigid}) as its third
 field.  \texttt{Mult}'s \texttt{PartialEq}/\texttt{Hash} are
 deliberately identity-blind (any \texttt{Mult} equals any other), so a
 \texttt{\%1} arrow and a plain arrow are the SAME type for every
@@ -618,7 +639,7 @@ linear: dictionary-passing is introduced by the monomorphizer AFTER
 this pass, and class-method arrows default to \texttt{Many}.
 Everything erases after type checking --- the backend ignores the
 \texttt{Mult} field entirely and the emitted Lua is byte-identical
-with or without annotations (regression-tested in \texttt{run\_mll.rs},
+with or without annotations (regression-tested in \texttt{run\_mll/},
 \texttt{linear\_annotations\_erase\_to\_identical\_lua}).
 
 %----------------------------------------------------------------------
@@ -637,7 +658,7 @@ Method-call syntax uses a colon prefix.  Note the result is written
 \texttt{()}, not \texttt{IO ()} --- the \texttt{LuaIO} family itself
 supplies the \texttt{IO} wrapper:
 \begin{lstlisting}[language=MLL]
-fileWrite :: Handle -> String -> LuaIO ":write" ()
+fileWrite :: FileHandle -> String -> LuaIO ":write" ()
 \end{lstlisting}
 
 A top-level \texttt{Maybe} parameter becomes an optional Lua argument.  Outgoing
@@ -646,7 +667,8 @@ dual of the result decoder \texttt{\_\_mll\_ffi\_decode}: it descends into lists
 tuples, \texttt{LuaDict} records, \texttt{HashMap} values, and \texttt{Maybe}
 (unwrapping \texttt{Just}/\texttt{Nothing}), rebuilding fresh Lua values --- so
 any type the decoder converts on the way in is converted on the way out --- while
-leaving opaque values (type variables, plain ADTs, functions) raw.  Inside
+leaving opaque values (\texttt{LuaUserData}, the type variable of a fold's
+threaded state) raw.  Inside
 mata-ll Lua's \texttt{nil} represents the empty list, \texttt{Nothing} and
 \texttt{()} alike, so the marshaller never decides on \texttt{nil} itself: each
 nested value goes to the descriptor of its position's type, which makes an empty
@@ -669,6 +691,7 @@ handed to an exported function is wrapped by
 Prelude (auto-imported) & \texttt{lib/Prelude.mll} \\
 \texttt{ByteString}     & \texttt{lib/ByteString.mll} \\
 \texttt{LIO}            & \texttt{lib/LIO.mll} \\
+\texttt{LIOLinear}      & \texttt{lib/LIOLinear.mll} \\
 \texttt{LMath}          & \texttt{lib/LMath.mll} \\
 \texttt{LOS}            & \texttt{lib/LOS.mll} \\
 \texttt{LString}        & \texttt{lib/LString.mll} \\
@@ -676,9 +699,12 @@ Prelude (auto-imported) & \texttt{lib/Prelude.mll} \\
 \texttt{Regex}          & \texttt{lib/Regex.mll} \\
 \texttt{JSON}           & \texttt{lib/JSON.mll} \\
 \texttt{Data.Foldable}  & \texttt{lib/Data/Foldable.mll} \\
+\texttt{Data.Generics}  & \texttt{lib/Data/Generics.mll} \\
+\texttt{Data.IORef}     & \texttt{lib/Data/IORef.mll} \\
 \texttt{Data.List}      & \texttt{lib/Data/List.mll} \\
 \texttt{Data.Maybe}     & \texttt{lib/Data/Maybe.mll} \\
 \texttt{Data.Map}       & \texttt{lib/Data/Map.mll} \\
+\texttt{Data.Set}       & \texttt{lib/Data/Set.mll} \\
 \texttt{Data.Traversable} & \texttt{lib/Data/Traversable.mll} \\
 \texttt{Control.Monad}  & \texttt{lib/Control/Monad.mll} \\
 \bottomrule
@@ -713,12 +739,14 @@ Key intentional differences:
 %----------------------------------------------------------------------
 \section{Testing}
 
-Tests live in \texttt{mll-tests/tests/cases/} (\textasciitilde200 case files) and
-\texttt{mll-tests/tests/ghc/} (GHC compatibility tests).
+Tests live in \texttt{mll-tests/tests/cases/} (\textasciitilde600 case files),
+\texttt{mll-tests/tests/ghc/} (GHC compatibility tests) and
+\texttt{mll-tests/tests/programs/} (whole programs); the Rust side is the
+\texttt{run\_mll} test target, \texttt{mll-tests/tests/run\_mll/}.
 
 \begin{lstlisting}[language=Rust]
 mll_test!(basics, "basics.mll");            // no lib path
-mll_lib_test!(json_parse, "json.mll");      // with ../lib
+mll_lib_test!(json_codec, "json_codec.mll"); // with ../lib
 \end{lstlisting}
 
 Each test file uses an \texttt{assert :: Bool -> String -> IO ()} that prints
@@ -729,7 +757,8 @@ Run all tests:
 cargo test -p mll-tests
 \end{lstlisting}
 
-Tests run on 32\,MB stack threads (deeply nested ASTs from large list literals).
+Each test compiles on the compiler's calibrated stack
+(\texttt{mllc::with\_compiler\_stack}, see \emph{Embedding the Compiler}).
 
 \subsection{The GHC Differential Oracle}
 
@@ -738,14 +767,13 @@ The parity corpus is additionally checked against real GHC.
 of every eligible test case (through the shared shim
 \texttt{mll-tests/tests/ghc-golden/MllShim.hs}) and pins GHC's stdout as
 committed goldens in \texttt{mll-tests/tests/ghc-golden/}.  The
-\texttt{ghc\_oracle\_*} tests in \texttt{run\_mll.rs} then diff
+\texttt{ghc\_oracle\_*} tests in \texttt{run\_mll/} then diff
 mata-ll's runtime output against those goldens byte-exactly on every
 test run --- CI needs no GHC installed.  Known divergences are pinned
 (mata-ll's current output committed alongside GHC's) and enumerated in
-\texttt{mll-tests/tests/ghc-golden/DIVERGENCES.md}; every one reduces
-to three \texttt{show} behaviours (unquoted \texttt{String} show,
-\texttt{", "} list/tuple separators, \texttt{Number} formatted via
-\texttt{\%.14g}).  Both a silent drift and a silent fix fail the suite,
+\texttt{mll-tests/tests/ghc-golden/DIVERGENCES.md}; one is pinned, a
+\texttt{Data.Map} key written as \texttt{-0.0} that shows as \texttt{0.0}.
+Both a silent drift and a silent fix fail the suite,
 and \texttt{ghc\_oracle\_registry\_is\_complete} fails if a pinned
 divergence is missing from the record.
 
@@ -776,7 +804,8 @@ divergence is missing from the record.
 \texttt{mllc/src/lexer.rs}        & Layout-sensitive tokenizer \\
 \texttt{mllc/src/ast.rs}          & AST type definitions \\
 \texttt{mllc/src/parser.rs}       & Recursive-descent parser \\
-\texttt{mllc/src/modules.rs}      & Import resolution \\
+\texttt{mllc/src/modules.rs}      & Import resolution, name binding \\
+\texttt{mllc/src/fixity.rs}       & Fixities, grouping of infix chains \\
 \texttt{mllc/src/desugar.rs}      & Do-notation desugaring \\
 \texttt{mllc/src/typechecker/}    & Type inference and checking (directory) \\
 \quad \texttt{mod.rs}             & Checker core: environments, unification \\
@@ -784,17 +813,32 @@ divergence is missing from the record.
 \quad \texttt{solve.rs}           & Typeclass constraint solving \\
 \quad \texttt{derive.rs}          & \texttt{deriving (...)} implementations \\
 \quad \texttt{kind.rs}            & Kind inference and checking \\
+\quad \texttt{records.rs}         & Records: what a field label means \\
+\quad \texttt{prelude.rs}         & Builtin classes, instances, primitives \\
+\quad \texttt{ffi.rs}             & Export and FFI import validation \\
 \quad \texttt{usage.rs}           & Linear-usage pass (\texttt{\%1} arrows) \\
 \texttt{mllc/src/types.rs}        & Internal type representation \\
 \texttt{mllc/src/tir.rs}          & Typed intermediate representation \\
 \texttt{mllc/src/mono.rs}         & Monomorphization \\
 \texttt{mllc/src/verify.rs}       & Post-monomorphization invariant checks \\
+\texttt{mllc/src/strict\_fields.rs} & Strict constructor fields as \texttt{seq} \\
 \texttt{mllc/src/fold.rs}         & Constant folding \\
+\texttt{mllc/src/newtype\_erase.rs} & Newtype constructor erasure \\
 \texttt{mllc/src/split.rs}        & Expression splitting (Lua nesting limits) \\
 \texttt{mllc/src/dce.rs}          & Dead-code elimination \\
 \texttt{mllc/src/demand.rs}       & Demand/strictness analysis \\
+\texttt{mllc/src/intrinsics.rs}   & Runtime intrinsic tables \\
 \texttt{mllc/src/embed.rs}        & Source embedding for \texttt{-{}-recompile} \\
 \texttt{mllc/src/stdlib.rs}       & Embedded standard-library modules \\
+\bottomrule
+\end{tabular}
+
+\medskip
+
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{File} & \textbf{Purpose} \\
+\midrule
 \texttt{mllc/src/codegen/}        & Lua code generation (directory) \\
 \quad \texttt{mod.rs}             & \texttt{CodeGen} state, name resolution, locals \\
 \quad \texttt{lua.rs}             & The Lua AST the generators build, and its printer \\
@@ -805,6 +849,13 @@ divergence is missing from the record.
 \quad \texttt{thunks.rs}, \texttt{strictness.rs} & Eager-vs-thunk decisions \\
 \quad \texttt{action.rs}          & IO/ST actions and bind chains \\
 \quad \texttt{inline.rs}, \texttt{analysis.rs} & Inlining and call-site analyses \\
+\quad \texttt{fuse.rs}            & List-pipeline fusion \\
+\quad \texttt{opt.rs}, \texttt{annot.rs} & Passes over the Lua tree, and their stamps \\
+\quad \texttt{thunklift.rs}       & Opt pass 0: closure-free thunks \\
+\quad \texttt{tailloop.rs}, \texttt{ioloop.rs} & Opt passes 5, 6: self-recursion to loops \\
+\quad \texttt{hoist.rs}           & Opt pass 7: loop-invariant closures \\
+\quad \texttt{frame.rs}, \texttt{upvalues.rs} & Opt passes 8, 9: host budgets \\
+\quad \texttt{nesting.rs}         & Host nesting budgets (test builds) \\
 \quad \texttt{ffi.rs}             & FFI marshalling and boundary decoding \\
 \quad \texttt{names.rs}, \texttt{util.rs} & Identifier/string and shape helpers \\
 \quad \texttt{runtime.rs}, \texttt{runtime.lua} & Runtime prelude, on-demand selection \\
@@ -832,8 +883,9 @@ debug build even a \(\sim\)30-level operator spine --- an 8-line
 example program --- exceeds a default 2\,MB thread.
 
 \paragraph{Compilation is whole-program.}
-One root module per call: imports are resolved from the search path
-and merged into a single flat namespace, and the result is one
+One root module per call: imports are resolved from the search path,
+every module's names are bound in that module's own scope, the
+declarations are merged into one list, and the result is one
 self-contained Lua file (runtime included, no external
 \texttt{require}s).  There is no separate compilation and no linking;
 a library module compiled alone yields an empty shell plus a warning.
@@ -844,8 +896,10 @@ user manual's \emph{The Whole-Program Model}.
 \texttt{CompileResult} carries the Lua text (\texttt{lua\_code}) with
 byte offsets separating boilerplate, module body and entry point;
 \texttt{has\_main} and the \texttt{export} names; and non-fatal
-\texttt{warnings} (import-alias collisions, no-host-surface modules,
-literal patterns without a catch-all) that a front-end should
+\texttt{warnings} (a \texttt{module X} export entry or a \texttt{hiding}
+list that names nothing, no-host-surface modules,
+literal patterns without a catch-all, ignored pragmas, an instance that
+leaves a required method out) that a front-end should
 display --- the CLI prints them to stderr.
 
 %----------------------------------------------------------------------

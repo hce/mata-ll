@@ -192,7 +192,7 @@ every host, in every position. Lua 5.3+ has an integer subtype beside
 it; that subtype is `Int`'s, and a `Number` value never carries it: an
 integer-syntax literal at `Number` is lowered at compile time to the
 double GHC's `fromInteger` at Double denotes (`9007199254740993 ::
-Number` is `9007199254740992.0`, `-0 :: Number` is `-0.0`, and constant
+Number` is `9.007199254740992e15`, `-0 :: Number` is `-0.0`, and constant
 folding at `Number` is double arithmetic), `read` at `Number` reads
 integer syntax as a double (`read "-0"` is `-0.0`, `read "0x10"` is
 `16.0`), `fromInteger`/
@@ -347,8 +347,8 @@ tests).
 Import and export lists select a type's constructors and fields and a
 class's methods as in Haskell 2010: `T(..)` names all of them, a type or
 class written bare names it alone, a field or method may be named as a
-value, and a constructor cannot be imported by itself. An export list
-also takes an explicit `T(C, f)`; an import list takes `T(..)` only.
+value, a list `T(C, f)` names the constructors and fields it writes, and
+a constructor cannot be imported by itself.
 
 ## Every module has its own scope; four rules differ from GHC
 
@@ -664,8 +664,10 @@ types, `SomeException`, `IOException`, or `catches`.
 A failed match raises GHC's text without GHC's source location: a
 pattern binding whose pattern does not match raises `Non-exhaustive
 patterns in Just k` where GHC writes `FILE:5:7-35: Non-exhaustive
-patterns in Just k`, as a function without a matching equation raises
-`Non-exhaustive patterns in f`. (The do-bind failure below does carry
+patterns in Just k`, as a local function without a matching equation
+raises `Non-exhaustive patterns in f` (a top-level function's fall-off
+is the bare `Non-exhaustive patterns`, CAVEATS.md). (The do-bind
+failure below does carry
 its location: its text is the argument of `fail`, which a program can
 observe without an exception.)
 
@@ -703,6 +705,18 @@ its references denote, and `import Prelude hiding (fail)` is honoured;
 the do-bind desugaring reaches the Prelude's `fail` regardless, like the
 `>>=` it also writes.
 
+## A `do` statement is sequenced with `>>=`, not with the instance's `>>`
+
+Haskell 2010 §3.14 translates a statement without a binder, `e; rest`,
+to `e >> rest`. mata-ll translates it to `e >>= \_ -> rest`. The two
+agree for every instance that keeps the law `m >> k = m >>= \_ -> k`,
+the class default included. An instance that defines a `>>` of its own
+which differs from that — `_ >> k = k` in a writer-style monad whose
+`>>=` appends the logs — gives another result: `do tell "a"; tell "b"`
+yields the log `"b"` under GHC and `"ab"` here. A `>>` written in
+the program (`tell "a" >> tell "b"`) is the instance's own method, as in
+GHC.
+
 ## No deriving for all classes
 
 `deriving` supports `Show`, `Eq`, `Ord`, `Enum`, `Bounded`,
@@ -723,6 +737,14 @@ constructor `(->)` at two distinct variables), is rejected with
 "Cannot define an instance for 'a -> b'". Functions have no instance
 of any class here, and the solver treats a function type as a definite
 "no instance" rather than looking one up.
+
+The head's arguments must be distinct type variables, Haskell 2010's
+rule (§4.3.2): `instance Pretty [Int]` and `instance Pretty (Pair a a)`
+are rejected ("Instance head '[Int]' is too specific"), and there is one
+instance per class and head constructor. GHC accepts both forms, because
+its default language GHC2021 includes FlexibleInstances. An instance is
+chosen by the head constructor alone here; write the instance for `[a]`
+with the element's class in its context.
 
 ## Generics: `Data.Generics`, not `GHC.Generics`
 
@@ -779,14 +801,23 @@ in scope — the one for `k`, a captured existential's, or one composed
 for `[k]`, `(k, Maybe k)` and the like — so the maps it builds are the
 maps a specialised body reads, and the other way round (the
 `Data.Map`/`Data.Set` wrappers are exactly such bodies once a program
-uses them at more than 16 key types). A dictionary for a concrete type
+uses them at more than 17 key types). A dictionary for a concrete type
 is decided only once the set of dictionary-passing functions is final,
 so a method that switches to dictionary passing late is composed into
 every dictionary that names it, and a reference to such a method at a
 concrete type — a call, a function value, the element function of a
 list or Maybe comparison — is a function of that type that passes the
-dictionaries. The fallback has no known remaining gap. One limit is a
-documented deviation: more than 16 distinct
+dictionaries. One defect in the fallback is known and queued: a
+function-typed value handed from one dictionary-passing copy to another
+that sees it at a different number of arrows is called with the wrong
+number of arguments. The class default of `liftA2` does this with its
+two-argument function when it runs through a dictionary (`liftA2 (\x _
+-> x) a b` under `data SomeApp = forall f. Applicative f => SomeApp (f
+Int -> String) (f Int) (f Int)`, at a user instance that defines `pure`
+and `<*>` only), and the program stops with the Lua error
+"attempt to call a number value"; the specialised path is right, and so
+is an instance that defines `liftA2` itself. One limit is a
+documented deviation: more than 17 distinct
 widening shapes of one function — in practice only a polymorphic
 recursion whose result is a function at every level produces them
 (`f :: Int -> a -> a; f n x = f (n - 1) (\_ -> x) ()`, one arrow wider
@@ -1193,7 +1224,7 @@ absent is absent for a reason recorded elsewhere in this document: the
 re-exports the Prelude ones, so existing imports keep working:
 
     append  break'  find  unfoldr  intersperse  intercalate
-    partition  nubBy  groupBy  sortBy  foldl'
+    partition  nubBy  groupBy
 
 Other bundled modules, also explicitly imported: `Data.Map`, `Data.Maybe`,
 `Data.Foldable`, `Data.Traversable`, `Control.Monad`, `ByteString`, plus
@@ -1287,21 +1318,20 @@ generic over them, as in GHC. The differences:
   while mata-ll's `maximum` is one Foldable-generic function and cannot
   word the message per instance. Only a `catch` handler that inspects
   the text sees the difference.
-- **`foldl'` stays list-only** (in `Data.List`/`Data.Foldable`).
+- **`foldl'` is a `Foldable` method in the Prelude**, as in GHC (base
+  4.20 and later export it from the Prelude); `Data.List` and
+  `Data.Foldable` re-export it.
 - **`toList` is only in `Data.Foldable`**, matching GHC's Prelude
   (which does not export it either), so a program's own `toList` meets
   no Prelude name.
-- **`mempty`/`mappend` (Monoid) have `String` and `[a]` instances.**
-  `mappend` works on lists, but the `(<>)` operator on lists remains
-  an error directing you to `(++)` (see Strings above). The
-  `Semigroup`/`Monoid` *classes* and their `String`/`[a]` instances are
-  now ordinary declarations in `lib/Prelude.mll` (no longer
-  compiler-defined). An undetermined `mempty` is still a compile-time
-  ambiguity error, as in GHC — because a class method's class constraint
-  is synthesized for every source class now (see the next point). The
+- **`Semigroup` and `Monoid` have `String` and `[a]` instances.**
+  `(<>)`, `mappend`, `mempty` and `mconcat` work at both (`[1, 2] <>
+  [3]` is `[1,2,3]`); the classes and the two instances are ordinary
+  declarations in `lib/Prelude.mll`. An undetermined `mempty` is a
+  compile-time ambiguity error, as in GHC (see the next point). The
   `String` instance's append is the Lua string-concatenation primitive,
   because a mata-ll `String` is opaque and has no `(++)`; the list
-  instances use `(++)`.
+  instance uses `(++)`.
 - **Class methods carry their class constraint, including
   return-position-only methods.** A user class `class Default a where
   def :: a` behaves like GHC's: using `def` where nothing determines `a`
@@ -1341,13 +1371,6 @@ generic over them, as in GHC. The differences:
   with the three instances works with do-notation, `mapM`/`mapM_`,
   `when` and the rest, as under GHC; the program corpus
   (`mll-tests/tests/programs/state_monad.mll`) is the reference.
-- **`liftA2` is the Applicative method to reach for in generic
-  code.** A `f <$> x <*> y` chain routes a function *through* the
-  applicative (an `f (b -> c)` intermediate); at `f = IO` the runtime
-  cannot represent an action whose result is itself a function, so
-  generic code written that way fails at run time where GHC's would
-  work. `liftA2 g x y` keeps only fully-applied values in the
-  container and works everywhere (`traverse` is built on it).
 
 ## Existentials, and how far where-bindings generalize
 
@@ -1454,7 +1477,8 @@ the pattern: `P :: E a -> E a -> E (a, a)` matched in `showEv :: Show a
 and `show (ev x, ev y)` wants `Show (b, b)`. GHC rewrites the given
 `Show a` through the equality and solves it. mata-ll has no evidence
 for that wanted: `b` occurs in no type a caller fixes, so the clause is
-rejected as ambiguous ("nothing here determines the type '(b, b)'"), in
+rejected as ambiguous ("nothing here determines the type '(a, a)'" —
+the message spells the variable as the constructor's signature does), in
 a clause pattern and in a case alternative alike. Write the clause so
 the constraint is at a type the signature or an instance gives
 (`showEv (P x y) = … show (ev x) …` needs `Show b`, which GHC also
@@ -1486,10 +1510,12 @@ pass over the fully-substituted typed IR (0/1/ω use counting), not a
 re-threading of inference; it erases completely (the emitted Lua is
 byte-identical with or without the annotations).
 
-The deviations that remain are all in the **reject** direction — mata-ll
-rejects some programs GHC accepts, never the reverse — except one
-accept-direction relaxation that is sound under the lazy runtime, and
-the FFI trust boundary:
+The deviations that remain go both ways. GHC decides whether a use is
+linear by the arrow of the function the value is handed to; mata-ll's
+usage pass counts what the runtime does with the value. It therefore
+rejects some programs GHC accepts, and accepts the shapes listed below
+that GHC rejects — two of them at the price of a double use or a leak
+the checker does not see:
 
 - **FFI boundary trust (deliberate — the standing exception to parity).**
   The Lua side of a `%1` FFI declaration is trusted: mata-ll charges the
@@ -1504,7 +1530,7 @@ the FFI trust boundary:
   export` likewise admits only marshallable (FFI/`Storable`) types and
   rejects polymorphic or class-constrained foreign signatures; the
   concrete allowed set differs (mata-ll marshals lists, tuples, `Maybe`,
-  records and ADTs structurally, where GHC would require `Storable`
+  maps and `LuaDict` records structurally, where GHC would require `Storable`
   wrappers), but the principle — no polymorphism, no dictionaries, no
   unrepresentable handles across the boundary — is the same.
 - **Unannotated `let`/`where` that is never forced charges zero uses
@@ -1516,6 +1542,34 @@ the FFI trust boundary:
   twice and nothing leaks. This is more permissive than GHC, but it does
   not admit a double-use or a leak at run time — it reflects mata-ll's
   laziness where GHC's rule is syntactic.
+- **The Prelude's operators, `pure`, `return` and `id` consume an
+  operand once (accept direction).** `f :: Int %1 -> Int; f x = x + 1`,
+  `f h = return h` and `g h = id h` are accepted. GHC rejects all three:
+  base's `+`, `return` and `id` have unrestricted arrows, and a linear
+  value passed at one is used "many" times. The operators are `+`, `-`,
+  `*`, `/`, `^`, `==`, `/=`, `<`, `>`, `<=`, `>=`, `<>`, `++`, `div`,
+  `mod`, `rem` and `quot`. The rule reads the operator's name, not the
+  instance behind it, so it is wrong at an instance that ignores an
+  operand: with `instance Eq H where _ == _ = True`, `f :: H %1 ->
+  Bool; f h = h == H` is accepted although nothing consumes `h`.
+  That leak is a known defect.
+- **A bind in `IO`, `LuaIO s` or `ST s` runs its continuation once
+  (accept direction).** `f :: H %1 -> IO (); f h = putStrLn "x" >> close
+  h` (with `close :: H %1 -> IO ()`) and the same body as a `do` block
+  are accepted: the continuation of these three monads' `>>=` and `>>`
+  runs exactly once per run of the action. GHC rejects it, because
+  base's `>>=` takes its continuation at an unrestricted arrow. A
+  `Maybe` continuation, which `Nothing` skips, may not consume a linear
+  value; any other monad's continuation counts as used many times.
+- **A guard condition may consume (accept direction).** `f h | ok h = 1
+  | otherwise = 0` with `ok :: H %1 -> Bool` is accepted; GHC rejects
+  the use of a linear variable in a guard condition. Within one
+  equation the count is right
+  (a guard that consumes `h` and a body that consumes it again is a
+  double use and rejected), but each equation is checked by itself: in
+  `f h | ok h = 1` followed by `f h = use h`, a failed guard has
+  consumed `h` and the second equation consumes it again, and the pair
+  is accepted. That double use is a known defect.
 - **Conservative over-rejections (reject direction).** A wildcard over a
   *tainted scalar scrutinee* (`case useOnce t of 0 -> …; _ -> …`) is
   rejected by the blanket wildcard rule, although forcing the scrutinee
@@ -1528,9 +1582,9 @@ the FFI trust boundary:
   charged `%1` only when *both* operand arrows are literally `%1`; a rigid
   `%m` operand arrow charges ω.
 
-Because the only accept-direction difference is the operationally-sound
-lazy-`let` case, there is **no remaining accept-direction gap** where a
-double-use or a leak slips past the checker.
+Of the accept-direction rules, the lazy `let` and the three monads'
+binds admit no double use and no leak at run time. The operator rule
+and the guard rule each admit one, in the two shapes named above.
 
 ## Diagnostics name GHC's position, with three differences
 
@@ -1562,5 +1616,5 @@ missing instance arises from ("No instance for 'Num Bool'" at the `+`), the
   column for whatever follows a tab.
 
 One mistake is still reported once per constraint it leaves unsolved: `3 +
-4` as a statement of an `IO` block gives "No instance for 'Num (IO ())'"
-at the `3`, the `+` and the `4`, where GHC reports the first.
+4` as a statement of an `IO` block gives "No instance for 'Num (IO a)'"
+at the `+`, the `3` and the `4`, where GHC reports it once, at the `3`.
