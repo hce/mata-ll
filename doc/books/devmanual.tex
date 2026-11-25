@@ -424,7 +424,13 @@ test.
 Key design decisions:
 \begin{itemize}[nosep]
   \item Forward declarations packed into an \texttt{\_\_mll\_fn} table (avoids
-        Lua's 200-local limit)
+        Lua's 200-local limit).  The slot is the one place a module-level
+        definition is stored and the one thing a reference to it reads,
+        from every definition and from its own body; no definition is a
+        Lua global.  A local binder of the same spelling hides the slot
+        inside its lexical scope only (\texttt{local\_vars}, restored at
+        every scope exit), and a value that mentions its own name is an
+        ordinary thunk reading its own slot
   \item Local overflow uses a \texttt{\_v = \{\}} table when count exceeds
         \textasciitilde180
   \item Cheapness analysis determines whether expressions become thunks or

@@ -358,7 +358,6 @@ impl CodeGen {
             for (i, name) in all_fn_names.iter().enumerate() {
                 let slot = i + 1; // 1-based Lua indexing
                 self.fn_table.insert(name.clone(), slot);
-                self.forward_declared.insert(name.clone());
                 if !thunked_slots.contains(name) {
                     self.concrete_vars.insert(name.clone());
                 }

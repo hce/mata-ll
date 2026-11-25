@@ -89,22 +89,6 @@ impl ScopeSnapshot {
         cg.local_inline_fns = self.local_inline_fns;
         cg.local_fn_arity = self.local_fn_arity;
     }
-
-    /// Restores concreteness and the where-scope rows, deliberately KEEPING
-    /// `local_vars` and the slot counters (`local_count`, `var_slots`,
-    /// `var_slots_next`, `var_table_emitted`) as grown. Used by the
-    /// module-level value-binding arm of `function_stmts`: the binding's
-    /// `local` declaration persists at module scope, so its name must stay
-    /// registered as a local (later references use the bare name, not a
-    /// `fn_table` slot) and its slot stays counted.
-    pub(super) fn restore_keeping_locals(self, cg: &mut CodeGen) {
-        cg.concrete_vars = self.concrete_vars;
-        cg.local_strict_params = self.local_strict_params;
-        cg.local_demand_rows = self.local_demand_rows;
-        cg.local_inline_fns = self.local_inline_fns;
-        cg.local_fn_arity = self.local_fn_arity;
-    }
-
 }
 
 /// Narrow snapshot of name visibility (`local_vars`) and concreteness
@@ -242,10 +226,10 @@ impl CodeGen {
             // expression, so the slot is always thunked.
             return false;
         }
+        // No question about the binding's own name is asked here: a value
+        // that mentions itself is stored and read like every other (see
+        // the value-binding arm of function_stmts).
         let first_body = first.plain_body();
-        if expr_references_name(first_body, &func.name) {
-            return Self::is_cons_headed(first_body);
-        }
         first.where_binds.is_empty()
             && Self::is_cheap(first_body)
             && !Self::contains_trapping_op(first_body)
@@ -483,6 +467,17 @@ impl CodeGen {
             // zero-arg function (IO action / thunk)
             let is_io_action = matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _) | Ty::Forall(_, _));
 
+            // Which arm emits the value is decided by the value's own shape
+            // and never by whether it mentions the binding's name. A value
+            // that refers to itself (`xs = 1 : map (+ 1) xs`, `p = (1, \x ->
+            // fst p + x)`) is the one-element case of values that refer to
+            // each other, and needs nothing of its own: the reference is a
+            // read of the binding's slot like any other. Read at load time
+            // (outside a lambda) it disqualifies the eager arm exactly as a
+            // read of any other binding does (`expr_evaluates_global_ref`),
+            // so the value is suspended and the read happens when the thunk
+            // runs, after the slot is assigned; forced from inside its own
+            // evaluation it is the ⊥ GHC reports as `<<loop>>`.
             let mut stmts = Vec::new();
             let is_concrete;
             if is_io_action {
@@ -492,14 +487,9 @@ impl CodeGen {
                 // IIFEs.
                 let target = self.fn_target(&lua_name);
                 let demanded = self.clause_demanded(&clauses[0]);
-                // The where-locals live inside the emitted Lua function only.
-                // Contain their registration: this arm ends in
-                // restore_keeping_locals (the BINDING's module-scope name must
-                // persist), which would otherwise keep the where names in
-                // local_vars forever — and a where name that collides with a
-                // top-level binding would then shadow that binding's fn_table
-                // slot in every LATER emission (`lua_ref` emitted the bare
-                // name, a nil global).
+                // The where-locals live inside the emitted Lua function only;
+                // their registration ends with its body, before the
+                // definition's own target is written.
                 let where_scope = VarsSnapshot::capture(self);
                 let mut body = self.where_binds_stmts(&clauses[0], demanded);
                 // Direct-perform: the emitted function's body IS the action,
@@ -516,46 +506,6 @@ impl CodeGen {
                 where_scope.restore(self);
                 stmts.push(Stmt::Function { target, params: Vec::new(), body: Block(body) });
                 is_concrete = true;
-            } else if expr_references_name(clauses[0].plain_body(), &func.name) {
-                // Self-referencing value binding (e.g., infinite list).
-                // Use the bare name (not fn_table slot) so self-references
-                // resolve to this local binding, not a potentially missing
-                // slot. Bound like any binder (bind_local_name); the arms
-                // below state the binding's own claim.
-                self.bind_local_name(&lua_name);
-                if !self.forward_declared.contains(&lua_name) {
-                    stmts.push(Stmt::Local(vec![lua_name.clone()], None));
-                }
-                if Self::is_cons_headed(clauses[0].plain_body()) {
-                    // Cons-headed (`xs = 0 : xs`): the value is an eagerly built
-                    // cons cell whose TAIL self-reference `expr_lazy_ast` defers
-                    // into a thunk. The cell itself is a concrete value, so the
-                    // deferred self-reference reads it after assignment — the
-                    // binding's own claim, stated before its body is emitted.
-                    self.concrete_vars.insert(lua_name.clone());
-                    let rhs = self.expr_lazy_ast(clauses[0].plain_body());
-                    stmts.push(Stmt::Assign(lua_name.clone(), rhs));
-                    is_concrete = true;
-                } else {
-                    // General self-reference (`xs = myCons 0 xs`, `s = S 1 s`,
-                    // `xs = map (+1) (0:xs)`): the RHS is not a lazy constructor
-                    // application we can build eagerly, and reading the binding
-                    // by name in `local xs = f(xs)` reads `xs` BEFORE the
-                    // assignment completes (the Lua `local x = <reads x>`
-                    // gotcha), yielding a one-step or nil result. Emit the whole
-                    // RHS as a thunk so every self-reference resolves after the
-                    // binding is assigned. The self-reference INSIDE the thunk
-                    // must stay a bare (deferred) name, not `__force(xs)` — that
-                    // would force the in-progress thunk and loop — so the name
-                    // is claimed while the body is emitted; the binding's own
-                    // outcome (`is_concrete = false`, written back below)
-                    // withdraws it, so external uses of the thunked binding
-                    // force it.
-                    self.concrete_vars.insert(lua_name.clone());
-                    let rhs = self.expr_ast(clauses[0].plain_body());
-                    stmts.push(Stmt::Assign(lua_name.clone(), Expr::thunk(rhs)));
-                    is_concrete = false;
-                }
             } else if clauses[0].where_binds.is_empty() && Self::is_cheap(clauses[0].plain_body())
                 && !Self::contains_trapping_op(clauses[0].plain_body())
                 && !expr_evaluates_global_ref(clauses[0].plain_body()) {
@@ -579,8 +529,7 @@ impl CodeGen {
             } else {
                 // Value binding with where clause — wrap in thunked IIFE to scope the locals.
                 // Same containment as the IO arm above: the where names are
-                // locals of the IIFE, not of the module scope this arm's
-                // restore_keeping_locals preserves.
+                // locals of the IIFE.
                 let where_scope = VarsSnapshot::capture(self);
                 // The thunked IIFE is its own Lua function scope.
                 let spill = FnSpillScope::enter(self);
@@ -597,9 +546,21 @@ impl CodeGen {
                 is_concrete = false;
             }
             stmts.push(Stmt::Raw(String::new()));
-            // Keep locals and slot counters: the binding's `local` persists
-            // at module scope (see restore_keeping_locals).
-            scope.restore_keeping_locals(self);
+            // A value binding leaves NOTHING behind in the scope state: its
+            // value lives in the name's own definition target
+            // (`var_decl_stmt`: the `__mll_fn` slot of a source-level name,
+            // a module-scope `local` for a compiler-generated `__mll_` one,
+            // which `lua_ref` reads by its bare name without any
+            // registration), and that is what every reference to the name
+            // resolves to — from a definition emitted earlier, from one
+            // emitted later, and from the binding's own body. Every name
+            // its body bound was a local of that body. (This arm once kept `local_vars` as grown, for a
+            // binding that mentioned its own name and was written to a bare
+            // Lua name instead of its slot: later definitions then read the
+            // bare name, earlier ones the slot nobody assigned — and a
+            // binding whose body merely bound a LOCAL of its own spelling
+            // took the same path. Q83.)
+            scope.restore(self);
             // The forward-declaration seeding predicted this outcome from the
             // same predicate; a mismatch means an earlier-emitted reference
             // already chose its force wrongly — a wrongly-unforced (or

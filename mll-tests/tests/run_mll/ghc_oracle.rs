@@ -616,6 +616,7 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_case_alt_where, "cases", "case_alt_where.mll"),
         (ghc_oracle_block_semicolons, "cases", "block_semicolons.mll"),
         (ghc_oracle_checked_lambda_generator_order, "cases", "checked_lambda_generator_order.mll"),
+        (ghc_oracle_own_name_locals, "cases", "own_name_locals.mll"),
         (ghc_oracle_stress_many_functions, "cases", "stress_many_functions.mll"),
         (ghc_oracle_stress_many_instances, "cases", "stress_many_instances.mll"),
         (ghc_oracle_stress_nested_expr, "cases", "stress_nested_expr.mll"),

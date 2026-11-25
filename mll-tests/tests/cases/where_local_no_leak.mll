@@ -1,7 +1,7 @@
 -- A where-bound name inside a top-level VALUE binding is local to that
 -- binding's emitted closure. Regression: the value-binding emission
 -- kept the where names registered as Lua locals after the binding
--- (restore_keeping_locals keeps the module scope as grown), so a
+-- (that arm then left the scope state as its body had grown it), so a
 -- where name that collides with a top-level binding shadowed the
 -- top-level's fn-table slot in every LATER binding — `go def` below
 -- emitted the bare name `def` (a nil global) instead of the slot

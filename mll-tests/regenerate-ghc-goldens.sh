@@ -212,6 +212,7 @@ excluded_reason() {
         cases/RecDefs)                   echo "helper module (twinned for import, no main)";;
         cases/EmptyDefs)                 echo "helper module (twinned for import, no main)";;
         cases/SlashOps)                  echo "helper module (twinned for import, no main)";;
+        cases/OwnNameDefs)               echo "helper module (twinned for import, no main)";;
 
         *) : ;;
     esac
@@ -322,7 +323,7 @@ make_twin() { # $1 = source .mll, $2 = output .hs
 }
 
 # Helper modules must be importable by name from the twin directory.
-for helper in DiamondLeaf DiamondMid DiamondShared DiamondWest DiamondEast ExportHelper FixityOps OpsExports AliasCtor QualOps ReexInner ReexUmbrella ReexSelf ReexOuter ReexAlias PrivateHelperLib ScopeInner ScopeLeak ScopeMid ScopeLeft ScopeRight ScopeTake ScopeCfgA ScopeCfgB ScopeStack DesugarOwn NamesA NamesA_b FixityInner FixityOuter FixityPrivate FixityListed FixityHidden FixityQual FixityClass FixityUmbrella FixityByName FixityPow FixityTypeOps ConOpDefs RecDefs EmptyDefs SlashOps EntConA EntConB EntClassA EntClassB EntFieldA EntFieldB EntListA EntListB; do
+for helper in DiamondLeaf DiamondMid DiamondShared DiamondWest DiamondEast ExportHelper FixityOps OpsExports AliasCtor QualOps ReexInner ReexUmbrella ReexSelf ReexOuter ReexAlias PrivateHelperLib ScopeInner ScopeLeak ScopeMid ScopeLeft ScopeRight ScopeTake ScopeCfgA ScopeCfgB ScopeStack DesugarOwn NamesA NamesA_b FixityInner FixityOuter FixityPrivate FixityListed FixityHidden FixityQual FixityClass FixityUmbrella FixityByName FixityPow FixityTypeOps ConOpDefs RecDefs EmptyDefs SlashOps OwnNameDefs EntConA EntConB EntClassA EntClassB EntFieldA EntFieldB EntListA EntListB; do
     make_twin "$tests/cases/$helper.mll" "$gen/$helper.hs"
 done
 

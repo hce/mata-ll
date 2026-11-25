@@ -94,7 +94,17 @@ pub(super) fn expr_evaluates_global_ref(expr: &TExpr) -> bool {
     }
 }
 
-/// Does `expr` reference `name` anywhere (any depth, any position)?
+/// Does `expr` mention a variable SPELLED `name` anywhere (any depth, any
+/// position)? Scope is not modelled: an occurrence under a binder of the
+/// same spelling (a lambda parameter, a case alternative's pattern, a
+/// `let`) counts although it denotes that binder. The answer is therefore
+/// an over-approximation of "refers to the entity `name`", and a caller
+/// may rely on `false` only — every caller treats `true` as the cautious
+/// answer (declines an inline, emits a binding lazily). Nothing that
+/// decides where a definition is stored or what a reference reads may ask
+/// this: a module-level value was once emitted differently when it
+/// "referenced its own name", and a body that merely bound a local of
+/// that name was miscompiled (Q83).
 pub(super) fn expr_references_name(expr: &TExpr, name: &str) -> bool {
     match &expr.kind {
         TExprKind::Var(n) => n == name,

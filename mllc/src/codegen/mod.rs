@@ -207,8 +207,6 @@ struct CodeGen {
     /// (`ty_app_result_whnf`): a function whose result type is a newtype
     /// may return the wrapped value's raw thunk (a bare pattern variable).
     newtype_types: Vec<String>,
-    /// Names that have been forward-declared (skip `local` on definition)
-    forward_declared: std::collections::HashSet<String>,
     /// Variables known to hold concrete values (not thunks), skip __force
     concrete_vars: std::collections::HashSet<String>,
     /// While the fields of a constructor pattern are being tested: the
@@ -284,10 +282,19 @@ struct CodeGen {
     luadict_tag_index_types: std::collections::HashSet<String>,
     /// Function table: maps sanitized function names to __mll_fn[N] slots.
     /// Used to pack all forward-declared functions into a single table,
-    /// avoiding Lua's 200-local-variable limit.
+    /// avoiding Lua's 200-local-variable limit. The slot is the ONE place a
+    /// module-level definition is stored (`fn_target`, `var_decl_stmt`) and
+    /// the one thing a reference to it reads (`lua_ref`), whatever the
+    /// definition's body binds or mentions.
     fn_table: std::collections::HashMap<String, usize>,
-    /// Locally-bound variable names (params, let-binds, pattern-binds).
-    /// These shadow fn_table entries — lua_ref returns the bare name.
+    /// Locally-bound variable names (params, let-binds, pattern-binds) in
+    /// scope at the point of emission. These shadow fn_table entries —
+    /// lua_ref returns the bare name — for exactly as long as the binder's
+    /// lexical scope lasts: TIR keeps source spellings, so a local binder
+    /// and a module-level definition of one spelling are told apart by
+    /// scope alone, and every scope exit restores this set (ScopeSnapshot,
+    /// VarsSnapshot). Nothing in it survives the end of a module-level
+    /// definition's emission (`function_stmts`).
     local_vars: std::collections::HashSet<String>,
     /// Count of `local` declarations in the current function scope.
     /// Used to detect when we're approaching Lua's 200-local limit.
@@ -458,7 +465,6 @@ impl CodeGen {
             depth_error: None,
             internal_error: None,
             constructors: Vec::new(), newtypes: Vec::new(), newtype_types: Vec::new(),
-            forward_declared: std::collections::HashSet::new(),
             concrete_vars: std::collections::HashSet::new(),
             pattern_dict_paths: std::collections::HashMap::new(),
             chain_forced_locals: Vec::new(),
@@ -669,9 +675,10 @@ impl CodeGen {
     /// parameters, the guarded-case closure's `_cg` — counted as the
     /// function's first locals), and the sites whose binder is not a
     /// counted local call it directly — the `__mll_fu_*` fused-loop locals,
-    /// the fused IORef-modify lambda's parameter, the fused HashMap lookup's
-    /// `Just` binder, and a module-level value binding's forward declaration
-    /// (a slot, not a counted local).
+    /// the fused IORef-modify lambda's parameter and the fused HashMap
+    /// lookup's `Just` binder. A module-level definition is NOT a binder:
+    /// its name is never in `local_vars`, and every reference to it resolves
+    /// to its definition target (`lua_ref`).
     fn bind_local_name(&mut self, name: &str) {
         self.local_vars.insert(name.to_string());
         self.concrete_vars.remove(name);

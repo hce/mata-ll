@@ -629,6 +629,13 @@ mll_test!(block_semicolons, "block_semicolons.mll");
 // comprehension's generator before its later qualifiers, a list literal's
 // elements one by one — compute what they computed before.
 mll_test!(checked_lambda_generator_order, "checked_lambda_generator_order.mll");
+
+// A local binder and a module-level definition of one spelling are two
+// entities: a definition whose body binds a local of its own name, and a
+// value that mentions itself, are stored and read like every other —
+// from definitions before and after them, in the entry module and in an
+// imported one (Q83).
+mll_test!(own_name_locals, "own_name_locals.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");
@@ -1240,6 +1247,7 @@ fn mll_case_registry_is_complete() {
         "RecDefs.mll",
         "EmptyDefs.mll",
         "SlashOps.mll",
+        "OwnNameDefs.mll",
     ];
 
     let source = std::fs::read_to_string("tests/run_mll/registration.rs")

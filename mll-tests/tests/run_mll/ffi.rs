@@ -784,6 +784,58 @@ main = pure ()
     assert_eq!(labelled, "n=42!", "exports are ordinary names inside the module");
 }
 
+// An exported definition is stored like every other — in its own
+// definition slot — and the module's return table carries it under exactly
+// the declared name, whatever its body binds: a local of the export's own
+// name is a different entity, and a value that mentions itself is an
+// ordinary value. Neither may leave a Lua global behind (the defect wrote
+// such a definition to a bare global of its own name, where definitions
+// emitted before it never looked). (Q83)
+#[test]
+fn ffi_export_binding_a_local_of_its_own_name() {
+    let source = r#"
+export early :: [Int]
+early = map (+ 1) cyc ++ [ev, step 1]
+
+pr :: (Int, Int)
+pr = case (length [1, 2], length [3]) of (a, b) -> (a, b)
+
+export ev :: Int
+ev = case pr of (ev, _) -> ev + 1
+
+export cyc :: [Int]
+cyc = take 3 (1 : map (+ 1) cyc)
+
+export step :: Int -> Int
+step step = step + ev
+
+main :: IO ()
+main = pure ()
+"#;
+    let (lua, module) = compile_ffi_module(source);
+
+    let ev: i64 = module.get("ev").unwrap();
+    assert_eq!(ev, 3, "ev binds a local `ev` in a case alternative");
+
+    let cyc: Vec<i64> = module.get("cyc").unwrap();
+    assert_eq!(cyc, vec![1, 2, 3], "cyc mentions itself");
+
+    let step: mlua::Function = module.get("step").unwrap();
+    let result: i64 = step.call(4).unwrap();
+    assert_eq!(result, 7, "step's parameter is named `step`");
+
+    let early: Vec<i64> = module.get("early").unwrap();
+    assert_eq!(early, vec![2, 3, 4, 3, 4], "a definition written before them reads the same values");
+
+    for name in ["ev", "cyc", "step", "early", "pr"] {
+        let global: mlua::Value = lua.globals().get(name).unwrap();
+        assert!(
+            global.is_nil(),
+            "no definition may be written to a Lua global, but `{name}` is one"
+        );
+    }
+}
+
 #[test]
 fn ffi_export_string_functions() {
     let source = r#"

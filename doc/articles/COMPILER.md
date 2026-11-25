@@ -1452,6 +1452,36 @@ Responsibilities beyond the obvious translation:
   checked values only (Q44; the shape is pinned now). Which instance a
   method use was dispatched to is read off the argument types (an instance
   is decided by its head type), never off the name.
+- **Module-level definitions and local binders:** every module-level
+  definition — function, value, constructor function, instance method,
+  record accessor — has one definition target, a slot of the `__mll_fn`
+  table allocated by `module_stmts` before any body is emitted
+  (`fn_table`). The definition is written there (`fn_target`,
+  `var_decl_stmt`) and a reference reads it from there (`lua_ref`), from
+  a definition emitted earlier, from one emitted later and from the
+  definition's own body alike; no definition is a Lua global or a
+  module-scope `local`. TIR keeps source spellings for local binders, so
+  a local and a module-level definition of one spelling are told apart
+  by SCOPE: `local_vars` holds the binders in scope at the point of
+  emission, `lua_ref` and `is_local_shadowed` consult it first, and
+  every scope exit restores it — nothing a definition's body binds is in
+  the set once `function_stmts` returns (`ScopeSnapshot::restore` on
+  every exit). Which arm emits a value binding is decided by the shape
+  of its right-hand side alone (an action; cheap and reading no other
+  definition outside a lambda, built at load; otherwise a thunk, an
+  IIFE inside the thunk when it has a `where` block) and
+  `slot_always_whnf` mirrors exactly those arms. Whether the value
+  mentions its own name is not asked: a self-referential value is a
+  thunk whose body reads its own slot, the one-element case of values
+  that refer to each other, and a read of itself from inside its own
+  evaluation is the ⊥ GHC reports as `<<loop>>`. Until 2026-11 a
+  separate arm wrote a value that "referenced its own name" to a bare
+  global and compared spellings to decide; a body that merely bound a
+  local of that name took it too (Q83). `util::expr_references_name`,
+  which that arm used, compares spellings without regard to scope and
+  so over-approximates; for its remaining callers (the inline-candidate
+  tests, `strict_binding_safe`, the forced-first anchor) `true` is the
+  cautious answer.
 - **Where groups:** a clause's `where` group (`where_binds_stmts`) is
   emitted exactly once, by the emitter that has just bound the clause's
   pattern variables — `clause_intro_stmts` (pattern.rs) for every

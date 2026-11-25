@@ -44,6 +44,63 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A top-level value that mentions its own name is stored like every
+  other definition** (silent wrong output). For
+
+      pr :: ([Int], [Int])
+      pr = case (0 : map (+ 1) od, map (+ 1) ev) of (a, b) -> (a, b)
+      ev :: [Int]
+      ev = case pr of (ev, _) -> ev
+      od :: [Int]
+      od = case pr of (_, od) -> od
+      main :: IO ()
+      main = print (take 4 ev, take 4 od)
+
+  GHC prints `([0,2,4,6],[1,3,5,7])` and mata-ll printed `([0],[])`,
+  without a diagnostic. In Haskell a local binder and a top-level
+  definition of one spelling are two entities, the local one visible in
+  its binder's scope only (Haskell 2010 §3.12, §3.13), and a value that
+  refers to itself is an ordinary recursive binding (§4.4.3). The code
+  generator had a separate arm for a top-level VALUE whose body
+  "references its own name" (`function_stmts`, function.rs), and that
+  arm was wrong in five ways, all gone with it:
+  - it wrote the value to a bare Lua GLOBAL of the definition's name
+    instead of its definition slot, and kept the name registered as a
+    local for the rest of the module — so definitions emitted after it
+    read the global and definitions emitted BEFORE it read the slot
+    nobody assigned (`ys = map (+ 1) xs` written above `xs = map (+ 1)
+    (0 : xs)` was `[]`; GHC: `[2,3,4,5…]`);
+  - the test for "references its own name" compared spellings without
+    regard to scope, so a body that only BINDS a local of that name — in
+    a case alternative, a `let`, a `where`, a lambda, a `do` bind, a
+    generator, a field pattern, a lazy pattern, a pattern binding, a
+    local function — took the arm too (the program above);
+  - it dropped the definition's `where` block (`xs = take 5 (zipWith (+)
+    ys (0 : xs)) where ys = …` read `ys` as a nil global);
+  - it claimed the self-reference to be an evaluated value while the body
+    was emitted, so a use under a lambda skipped its force (`p = (1, \x ->
+    fst p + x)`: "attempt to perform arithmetic on a table value");
+  - a value of the form `h : t` was built when the module loads, reading
+    whatever `h` mentions at that moment — a definition written further
+    down was still unassigned (`zs = n : map (+ 1) zs` above `n = length
+    [1, 2, 3]`: "arithmetic on a nil value").
+
+  A value that mentions itself now has no arm of its own. It is the
+  one-element case of values that refer to each other: stored in its
+  definition slot, read through the slot from everywhere including its
+  own body, built at load only under the rule every value is (cheap and
+  reading no other definition outside a lambda) and suspended otherwise,
+  so the self-reference is read when the suspension runs. Nothing a
+  definition's body binds stays registered after the definition
+  (`ScopeSnapshot::restore`; the variant that kept the locals is gone),
+  and no definition is written to a Lua global. The same holds in an
+  imported module, in class and instance methods, and for `export`ed
+  names, whose Lua-visible name is the declared one. A self-referential
+  list of the form `h : t` is now a suspension forced at its first use
+  instead of a cell built at load; its elements and sharing are the
+  same. (Fresh-eyes Q83; GHC-goldened case `own_name_locals` with helper
+  module `OwnNameDefs`, and `ffi_export_binding_a_local_of_its_own_name`.)
+
 - **A type error is reported where it is** (wrong position). For
 
       f :: Maybe Int -> Int

@@ -13,9 +13,8 @@
 //! arm. The bulky App/InfixApp arm BODIES live in `try_*_app` /
 //! `*_infix_ast` helpers split out only for readability; the dispatch
 //! itself stays in this one match.
-//! `expr_lazy_ast` builds self-referencing definitions with lazy cons
-//! tails (`__mll_lazy_cons`); `literal_ast` renders literals through the
-//! canonical string quoting in names.rs.
+//! `literal_ast` renders literals through the canonical string quoting in
+//! names.rs.
 
 use crate::tir::*;
 use crate::types::Ty;
@@ -2671,50 +2670,6 @@ impl CodeGen {
                 Self::ffi_result_ast(&res, call)
             }
         }
-    }
-
-    /// Is `expr` a cons application at its head (`x : xs`, either the infix
-    /// form or `App(App(Con ":"), _)`)? A cons-headed self-referential CAF is
-    /// built eagerly with a deferred tail (`expr_lazy_ast`); any other head is
-    /// thunked so the by-name self-reference resolves after assignment.
-    pub(super) fn is_cons_headed(expr: &TExpr) -> bool {
-        match &expr.kind {
-            TExprKind::InfixApp { op, .. } => op == ":",
-            TExprKind::App(f, _) => matches!(&f.kind,
-                TExprKind::App(c, _) if matches!(&c.kind, TExprKind::Con(n) if n == ":")),
-            TExprKind::Paren(inner) => Self::is_cons_headed(inner),
-            _ => false,
-        }
-    }
-
-    /// Generate an expression with lazy cons tails for a self-referencing
-    /// definition: each cons wraps its tail in a thunk via __mll_lazy_cons.
-    pub(super) fn expr_lazy_ast(&mut self, expr: &TExpr) -> Expr {
-        // Check for infix cons: x : rest
-        if let TExprKind::InfixApp { op, lhs, rhs } = &expr.kind
-            && op == ":" {
-                // A cons head is a lazy position here too — weigh it like any
-                // argument so a possibly-⊥ element in a self-referential list
-                // (`xs = error "boom" : xs`) is suspended, not run at
-                // construction. Same rule as the other three `:` sites.
-                let head = self.arg_ast(lhs, false);
-                let tail = self.expr_lazy_ast(rhs);
-                return Expr::call_named("__mll_lazy_cons", vec![head, Expr::inline_fn0(tail)]);
-            }
-        // Check for App(App(Con(":"), head), tail)
-        if let TExprKind::App(func, tail) = &expr.kind
-            && let TExprKind::App(con, head) = &func.kind
-                && let TExprKind::Con(name) = &con.kind
-                    && name == ":" {
-                        let head_e = self.arg_ast(head, false);
-                        let tail_e = self.expr_lazy_ast(tail);
-                        return Expr::call_named(
-                            "__mll_lazy_cons",
-                            vec![head_e, Expr::inline_fn0(tail_e)],
-                        );
-                    }
-        // Not a cons — fall through to normal gen
-        self.expr_ast(expr)
     }
 
     pub(super) fn literal_ast(&self, lit: &TLiteral) -> Expr {
