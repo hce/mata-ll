@@ -860,16 +860,65 @@ constant folding (§7) can then recognize them.
   (`SpecKind::ListEq` & co.) carries by name. The same stub is what a
   dictionary-passing method resolves to at a concrete type after the
   trip (`specialize_instance_fn`). The
-  one use neither shared form can serve is an arity-widening one (a
-  result type variable instantiated to a function type — the N-ary
-  convention emits one parameter per arrow of the declared type, and the
-  body's own calls count arrows from the type they can see), so a widening
-  use keeps a copy keyed by its arrow shape (`arity_shape`,
-  `widening_copy`): an ordinary specialization of a shared function, a
-  dictionary-passing copy of a dictionary-passing one. One copy per shape
-  bounds them; more than 17 shapes of one function (a polymorphic
-  recursion returning a function at every level) is a compile error, the
-  one case with nothing to fall back to. The dictionary convention: one
+  one use neither shared form can serve is an arity-widening one. A
+  function value of type `T` is one Lua function of as many parameters
+  as the GROUND type `T` has arrows, wherever it was made; a body
+  compiled with a type variable unknown counts no arrow that variable
+  hides — it emits one parameter per arrow of the declared type, calls a
+  function it was handed with the arguments the type it can see calls
+  for, and builds its own lambdas at the arrows it can see. So two
+  instantiations may share a body only if they agree on the arrows of
+  every variable in an ARROW-EXPOSED position of the declared type
+  (`exposes_arrow`): the result of an arrow at any depth — the function's
+  own result (`apply (\x y -> …) 1 2`: more arguments than the shared
+  copy has parameters), the result of a function it is handed (`two ::
+  (a -> b) -> a -> [b]` at `b := Int -> Int` calls a two-parameter
+  function with one argument) or returns (`konst :: a -> [b -> a]`) —
+  and an argument of a data type that puts its parameter in such a place
+  (`tycon_arrow_params`: `data Fn a b = Fn (a -> b)` exposes `b`; the
+  least fixpoint over the constructors' field types; a type variable in
+  head position, `f a`, exposes every argument, since `f` may be such a
+  type). An arrow's argument, a list element, a tuple component and an
+  action's result carry the value as it is. The declared type is the
+  whole interface between the copy and its users, so a variable exposed
+  nowhere in it can be a function type without either side noticing. A
+  use that binds an exposed, unconstrained variable to a function type
+  (`arity_widening`; no class has an instance at a function type, so a
+  constrained variable is never bound to one) keeps a copy keyed by its
+  arrow shape (`arity_shape`, `widening_copy`): an ordinary
+  specialization of a shared function, a dictionary-passing copy of a
+  dictionary-passing one (`widened_dict_callee` — a call site inside a
+  dictionary-form body, a stub and a reverted call site take it as the
+  main walk does), the copy at the shape for an instance method that is
+  shared past its cap (`shared_method_at`). One copy per shape bounds
+  them; more than 17 shapes of one function (a polymorphic recursion
+  that uses itself at a function type one arrow longer at every level)
+  is a compile error, the one case with nothing to fall back to.
+  A DICTIONARY cannot be copied per use — the body that reads a method
+  from it does not know which instance it holds — so the same rule is
+  kept from the other side: a dictionary carries each method once per
+  arrow shape the program reads it at (`method_shapes`). A
+  dictionary-routed use that binds one of the method's own variables to
+  a function type in an exposed position of the class signature
+  (`method_shape`: `b` in `fmap :: (a -> b) -> f a -> f b`, `a` in
+  `pure :: a -> f a`) reads the field of that shape — the signature with
+  each such variable replaced by the spine of its binding, `(a -> _s0 ->
+  _s1) -> f a -> f (_s0 -> _s1)` — and every dictionary of the class has
+  the field: a static table holds the instance method specialized at the
+  shape (`shape_impl`; the plain implementation where the instance's own
+  type hides the variable, as `IO` does; a function of the shape's type
+  around a runtime definition such as the list's `map`, whose call
+  codegen adapts with `adapt_runtime_args`), a composed dictionary the
+  instance's dictionary form compiled at the shape
+  (`add_shape_dictform`, `generate_dictform`). The reading body is itself
+  compiled at one shape of its own variables, so the shape of each of
+  its method uses is static, and a call into compiled code goes through
+  no adapter. A new shape is
+  part of the dictionary phase's state, the phase runs until none is
+  added, and a composed dictionary built earlier takes its instance's
+  final method list when the phase ends (`SpecKind::DictCtor::head`,
+  `fill_dict_demands`). The shapes of one method are capped like a
+  function's copies, with the same diagnostic. The dictionary convention: one
   parameter per constraint of
   the **superclass closure** of the declared context (`superclass_closure`
   in `mono.rs`; `Ord a` gives an `Ord` and an `Eq` dictionary, in that
@@ -1148,7 +1197,10 @@ constant folding (§7) can then recognize them.
   VALUE for a nullary one — a CAF slot, a thunk until forced
   (`SpecKind::DictCtor` builds the field by `method_field_arity`:
   the class signature's arrow spine plus the method's own dictionary
-  parameters). Every dictionary read (`DictAccess`/`DictMethod`)
+  parameters). A method has one field under its own name and one per
+  arrow shape it is read at (`method_shapes`, above), named by the
+  shape and built by the same rule from the signature at that shape.
+  Every dictionary read (`DictAccess`/`DictMethod`)
   carries that verdict as `nullary`, and the backend's WHNF and
   cheapness judgments (`is_cheap_with`, `expr_yields_whnf`) treat a
   nullary read like a variable read — forced where WHNF is required,
@@ -1596,9 +1648,20 @@ Responsibilities beyond the obvious translation:
   inside its own — starts whole. `main` is skipped when the module is
   loaded via `require` (library use).
 - **Calling convention:** a function value of type `T` is a Lua function
-  of `count_arrows(T)` parameters, applied to all of them in one call;
-  monomorphization gives each instantiation its own copy, so compiled
-  code meets the convention at every call site. A definition with fewer
+  of `count_arrows(T)` parameters, applied to all of them in one call —
+  `T` being the value's ground type, whoever looks at it. Compiled code
+  meets the convention at every call site because every body knows the
+  arrows of the types it handles: monomorphization gives each
+  instantiation its own copy, and the bodies it shares — a function
+  past the specialization cap, a dictionary-passing function, a method
+  read from a dictionary — are shared only between instantiations that
+  agree on the arrows of every type variable the body can observe (§4:
+  the arrow-shape copies and the per-shape dictionary fields). Two
+  kinds of polymorphic value are compiled once and used at types chosen
+  where no copy can be made, and are outside that guarantee: a local
+  binding left polymorphic, and a function over an existential's or a
+  higher-rank parameter's hidden type that carries no class (HASKDIFF.md,
+  "Function-typed type variables"). A definition with fewer
   patterns than arrows and a function-valued body declares the missing
   parameters as padding (`_etaN`) and applies each clause or guard result
   to them (`eta_call_ast`); the padding is an argument of the match

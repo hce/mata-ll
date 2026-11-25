@@ -783,12 +783,14 @@ copy — which is meant to stay correct at any number of types: the
 dictionary-passing form carries every dictionary the declared context
 entails, superclasses included, but pays a runtime dictionary
 indirection where the first 17 got fully specialised code. A use that
-widens the function's arity (a result type variable instantiated to a
-function type, `apply (\x y -> x + y) 1 2` against `apply :: (a -> b)
--> a -> b`) is the one shape neither shared form can serve — every
-mata-ll function is one Lua function with one parameter per arrow of
-its type — so such a use keeps a copy per arrow shape, one per shape
-rather than per type. Method
+binds a type variable to a function type where the function's body can
+tell (`apply (\x y -> x + y) 1 2` against `apply :: (a -> b) -> a ->
+b`, `two (\x y -> x + y) 1` against `two :: (a -> b) -> a -> [b]`) is
+the one shape neither shared form can serve — every mata-ll function is
+one Lua function with one parameter per arrow of its type — so such a
+use keeps a copy per arrow shape, one per shape rather than per type,
+and a dictionary holds a class method once per arrow shape the program
+reads it at (see "Function-typed type variables" below). Method
 dispatch in the fallback is the same decision the specialising path
 makes, for every form a method use takes (named, infix on either
 operand, first-class, prefix negation, an overloaded literal): a
@@ -807,28 +809,78 @@ so a method that switches to dictionary passing late is composed into
 every dictionary that names it, and a reference to such a method at a
 concrete type — a call, a function value, the element function of a
 list or Maybe comparison — is a function of that type that passes the
-dictionaries. One defect in the fallback is known and queued: a
-function-typed value handed from one dictionary-passing copy to another
-that sees it at a different number of arrows is called with the wrong
-number of arguments. The class default of `liftA2` does this with its
-two-argument function when it runs through a dictionary (`liftA2 (\x _
--> x) a b` under `data SomeApp = forall f. Applicative f => SomeApp (f
-Int -> String) (f Int) (f Int)`, at a user instance that defines `pure`
-and `<*>` only), and the program stops with the Lua error
-"attempt to call a number value"; the specialised path is right, and so
-is an instance that defines `liftA2` itself. One limit is a
-documented deviation: more than 17 distinct
-widening shapes of one function — in practice only a polymorphic
-recursion whose result is a function at every level produces them
-(`f :: Int -> a -> a; f n x = f (n - 1) (\_ -> x) ()`, one arrow wider
-per level) — is rejected with an error naming the mechanism, because
-no finite set of copies serves it and the shared copy cannot take the
-extra arguments; GHC's curried calls need no copies there. A derived
+dictionaries. A derived
 instance of a parameterized type takes
 part like a written one: `deriving` records GHC's derived context (the
 class at each parameter that occurs in a field, nothing for a phantom
 parameter), and the fallback composes the instance's dictionary from
 it.
+
+## Function-typed type variables: one compiled copy per arrow shape
+
+GHC's functions are curried: a value of type `a -> b` is called with one
+argument whatever `b` turns out to be. A mata-ll function value is one
+Lua function with one parameter per arrow of its type, so code that is
+compiled once for several types must know how many arrows each of its
+type variables hides. It does: wherever one compiled body serves more
+than one type — a function past the specialization cap, a
+dictionary-passing function, a class method read from a dictionary (an
+existential's captured dictionary, a class-constrained function past
+the cap, a polymorphic recursion, an instance with a context) — the
+compiler keeps one copy of the body per ARROW SHAPE of its type
+variables, and a dictionary one field per method and shape. `fmap (\x
+y -> x + y) xs`, `pure f <*> a <*> b`, `liftA2`'s and `*>`'s class
+defaults, `foldr (\x k acc -> …) id t z`, `traverse` at a function
+result and `m >>= \f -> …` print what GHC prints through every one of
+those paths, below the cap and above it — at a user type that gives
+only the minimal methods, Maybe, list, `Either e`, a State-like and a
+Reader-like newtype over a function, and an instance with a context
+(the cases `function_values_shared_copies` and
+`function_values_through_dictionaries`, each with its `_past_cap`
+twin).
+
+Two deviations remain.
+
+**More than 17 arrow shapes of one function or method is a compile
+error.** In practice only a polymorphic recursion that uses itself at a
+function type one arrow longer at every level gets there:
+
+    f :: Int -> a -> a
+    f 0 x = x
+    f n x = f (n - 1) (\_ -> x) ()
+
+    grow :: Functor f => Int -> f a -> (f a -> String) -> String
+    grow 0 x sh = sh x
+    grow n x sh = grow (n - 1) (fmap (\a _ -> a) x)
+                       (\y -> sh (fmap (\g -> g ()) y))
+
+Both are rejected with "is used at more than 16 distinct function-type
+shapes" and a note naming the mechanism, because no finite set of
+copies serves them; GHC's curried calls need no copies and it runs
+both. Restructure the recursion so the arity does not grow.
+
+**Three kinds of polymorphic value are compiled once and used at types
+no copy can be made for, and a function type there is a known, queued
+defect** — the program compiles and stops with a Lua error (such as
+"attempt to perform arithmetic on a nil value") at the first call that
+crosses:
+
+- a local binding left polymorphic, used at a function type: `let g =
+  \f x -> f x in g (\a b -> a + b) 1 2` (GHC: 3). A local is one Lua
+  closure; bind at the top level.
+- a hidden type without a class, in the result of a function the
+  package carries: `data T = forall b. T (Int -> b) (b -> String)`
+  packed as `T (\x y -> x + y) (\g -> show (g 10))` and used as `k (f
+  1)`. The match's body is compiled once, for every package. A hidden
+  type with a class is never a function type, and a constructor class's
+  hidden type (`forall f. Applicative f => …`) is served through its
+  dictionary as above.
+- a higher-rank parameter used at a function type: `app :: (forall b.
+  (Int -> b) -> b) -> Int`, `app g = g (\x y -> x + y) 5`, called as
+  `app (\k -> k 1)`.
+
+Give the hidden or quantified type a non-function shape (wrap the
+function in a `data` type) and all three run as in GHC.
 
 ## Orphan instances: only the top-level module is checked
 

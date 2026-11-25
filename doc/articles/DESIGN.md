@@ -400,6 +400,17 @@ sound:
   call protocol — the callee may never demand one (a decoder's type
   proxy), and evaluating a possibly-⊥ argument eagerly would raise
   where GHC would not.
+- A function value is one Lua function with a parameter per arrow of its
+  ground type, so a shared body — a dictionary-passing function, the
+  generic copy of a constraint-free one, a method read from a
+  dictionary — serves only instantiations that agree on the arrows of
+  every type variable it can observe. A use that binds such a variable
+  to a function type (`fmap (\x y -> …) xs`: `b := c -> d`) takes a copy
+  of the body compiled for that arrow shape, one per shape rather than
+  per type, and a dictionary holds each method once per arrow shape the
+  program reads it at; the reading body knows the shape of its use
+  statically, so compiled code is called without an adapter
+  (COMPILER.md §4).
 
 This gives zero-overhead dispatch for the common shallow cases and
 bounded, correct-at-any-scale overhead past the guard.

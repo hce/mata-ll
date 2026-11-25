@@ -387,6 +387,37 @@ pub struct Monomorphizer {
     /// `gToJSON :: Rep a -> Json` dispatches on `Rep T`, which must reduce to
     /// the synthesized representation before its `GToJSON` instance is found.
     ty_families: TyFamilies,
+    /// The arrow shapes at which class methods are used THROUGH A
+    /// DICTIONARY, in first-use order: (class, method, the method's class
+    /// signature at the shape, the dictionary field that holds the
+    /// method at that shape) — see `method_shape`. A dictionary field is
+    /// one Lua function, compiled with the method's own type variables
+    /// unknown; a use that binds one of them to a function type where the
+    /// implementation can tell (`fmap (\x y -> …) xs`: `b := c -> d`)
+    /// needs the implementation compiled with that knowledge, exactly as
+    /// a shared function's widening use needs its arrow-shape copy
+    /// (`arity_widening`). A dictionary cannot be copied per use — the
+    /// reader does not know which instance it holds — so it carries the
+    /// method once per shape the PROGRAM reads it at: every dictionary of
+    /// the class gets one more field per entry here (`build_concrete_dict`,
+    /// `ensure_dictform`), and the reader picks the field of its shape.
+    method_shapes: Vec<(String, String, Ty, String)>,
+    /// Per data type, per type parameter: can a function type at that
+    /// parameter change the parameter count of a function value stored in
+    /// or taken by a value of the type (`exposes_arrow`)? `data Fn a b = Fn
+    /// (a -> b)` is `[false, true]` — a `Fn Int (Int -> Int)` holds a
+    /// two-parameter function — and `data Pair a b = Pair a b` is `[false,
+    /// false]`: its fields hold a `b` as an opaque value whatever it is.
+    /// The least fixpoint over the constructors' declared field types
+    /// (`tycon_arrow_params`); a type constructor without an entry (an
+    /// abstract builtin, a type variable in head position) is read as
+    /// exposing every argument.
+    tycon_arrow_params: HashMap<String, Vec<bool>>,
+    /// The declared type variables of each polymorphic function that sit
+    /// in an arrow-exposed position of its declared type (`exposes_arrow`)
+    /// — the memo of `arity_widening`, which every use of a polymorphic
+    /// function asks. A declared type never changes once registered.
+    exposed_vars: std::cell::RefCell<HashMap<String, std::rc::Rc<HashSet<String>>>>,
 }
 
 impl Monomorphizer {
@@ -591,6 +622,131 @@ impl Monomorphizer {
             cur_dict_env: None,
             lit_pat_consts: HashMap::new(),
             ty_families: checker.get_ty_families().clone(),
+            method_shapes: Vec::new(),
+            tycon_arrow_params: Self::tycon_arrow_params(checker),
+            exposed_vars: Default::default(),
+        }
+    }
+
+    /// `tycon_arrow_params`' table: for every data type the checker knows
+    /// the constructors of, which of its parameters occur in an
+    /// arrow-exposed position of a field (`exposes_arrow`). A parameter
+    /// handed on to another data type is exposed when that type exposes
+    /// the position, so the table is the least fixpoint, reached from
+    /// "nothing is exposed"; the flags only ever turn on, and there is one
+    /// per parameter, so the iteration ends. A parameter is identified by
+    /// its position in the constructor's RESULT type, which for a GADT
+    /// constructor need not be a bare variable (`C :: (Int -> x) -> T
+    /// (Maybe x)`): a position is exposed when any exposed variable of the
+    /// constructor occurs in its argument.
+    fn tycon_arrow_params(checker: &Checker) -> HashMap<String, Vec<bool>> {
+        fn result_args(ty: &Ty) -> Vec<&Ty> {
+            let mut args = Vec::new();
+            let mut head = ty;
+            while let Ty::App(f, a) = head {
+                args.push(a.as_ref());
+                head = f;
+            }
+            args.reverse();
+            args
+        }
+        let mut table: HashMap<String, Vec<bool>> = HashMap::new();
+        for info in checker.get_constructors().values() {
+            let n = result_args(&info.result_type).len();
+            let flags = table.entry(info.type_name.clone()).or_default();
+            if flags.len() < n {
+                flags.resize(n, false);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for info in checker.get_constructors().values() {
+                let mut exposed: HashSet<String> = HashSet::new();
+                for field in &info.field_types {
+                    Self::exposes_arrow(&table, field, false, &mut exposed);
+                }
+                if exposed.is_empty() {
+                    continue;
+                }
+                let hit: Vec<bool> = result_args(&info.result_type).iter()
+                    .map(|arg| arg.free_vars().iter().any(|v| exposed.contains(&v.name)))
+                    .collect();
+                let flags = table.get_mut(&info.type_name).expect("seeded above");
+                for (i, hit) in hit.into_iter().enumerate() {
+                    if hit && !flags[i] {
+                        flags[i] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return table;
+            }
+        }
+    }
+
+    /// Collect into `out` the type variables of `ty` that sit in an
+    /// ARROW-EXPOSED position: one where binding the variable to a function
+    /// type changes how many parameters some function value of the whole
+    /// type has. Under the N-ary convention a value of type `T` is a Lua
+    /// function of as many parameters as `T` has arrows, so the positions
+    /// are exactly the results of arrows — `b` in `a -> b`, at any depth —
+    /// and the arguments of a data type that puts its parameter there
+    /// (`tycon_arrow_params`; `exposed` says whether the position being
+    /// walked is one). Everywhere else a value of the variable's type is
+    /// carried as it is — an arrow's argument, a list element, a tuple
+    /// component, the result of an action — and nothing that handles it
+    /// can tell a function from a number. A type constructor that is not a
+    /// known data type (a type variable in head position: `f a` may be a
+    /// `Fn Int a`; an abstract builtin) exposes every argument, the
+    /// answer that is right whatever it turns out to be.
+    fn exposes_arrow(
+        tycons: &HashMap<String, Vec<bool>>,
+        ty: &Ty,
+        exposed: bool,
+        out: &mut HashSet<String>,
+    ) {
+        match ty {
+            Ty::Var(v) => {
+                if exposed {
+                    out.insert(v.name.clone());
+                }
+            }
+            Ty::Arrow(from, to, _) => {
+                Self::exposes_arrow(tycons, from, false, out);
+                Self::exposes_arrow(tycons, to, true, out);
+            }
+            Ty::List(t) | Ty::IO(t) | Ty::LuaIO(_, t) => Self::exposes_arrow(tycons, t, false, out),
+            Ty::Tuple(ts) => {
+                for t in ts {
+                    Self::exposes_arrow(tycons, t, false, out);
+                }
+            }
+            Ty::Forall(_, t) => Self::exposes_arrow(tycons, t, exposed, out),
+            Ty::App(..) => {
+                let mut args: Vec<&Ty> = Vec::new();
+                let mut head = ty;
+                while let Ty::App(f, a) = head {
+                    args.push(a);
+                    head = f;
+                }
+                args.reverse();
+                // The constructor spellings of the sugared forms above
+                // (`[] a`, `IO a`, `LuaIO s a`, `ST s a` — what a class
+                // signature over `f` becomes at these instances) hold
+                // their argument the same way.
+                let opaque = matches!(head, Ty::Con(n) if matches!(n.as_str(), "[]" | "IO" | "LuaIO" | "ST"));
+                let flags = match head {
+                    Ty::Con(name) => tycons.get(name),
+                    _ => None,
+                };
+                for (i, arg) in args.iter().enumerate() {
+                    let here = !opaque
+                        && flags.is_none_or(|fl| fl.get(i).copied().unwrap_or(true));
+                    Self::exposes_arrow(tycons, arg, here, out);
+                }
+            }
+            Ty::Con(_) | Ty::Unit | Ty::Skolem(..) | Ty::Promoted(_) => {}
         }
     }
 
@@ -721,7 +877,9 @@ impl Monomorphizer {
         // counted in `dict_passing_counts` for constrained and
         // constraint-free functions alike, so the state covers the purge
         // of a shared function's copies too.)
-        if !self.dict_passing_fns.is_empty() || !self.dict_demands.is_empty() {
+        if !self.dict_passing_fns.is_empty() || !self.dict_demands.is_empty()
+            || !self.method_shapes.is_empty()
+        {
             let mut rewritten: HashSet<String> = HashSet::new();
             loop {
                 // (a) Rewrite the bodies of newly flagged dict-passing
@@ -821,10 +979,14 @@ impl Monomorphizer {
     /// dictionaries) and the set of functions that tripped the cap (a trip
     /// purges copies and redirects their uses — for constrained and
     /// constraint-free functions alike, `dict_passing_counts` records
-    /// both). Each grows monotonically and is bounded by the module's
-    /// functions, so the phase's loop terminates.
-    fn dictionary_phase_state(&self) -> (usize, usize) {
-        (self.dict_passing_fns.len(), self.dict_passing_counts.len())
+    /// both) — and the set of arrow shapes methods are read at through a
+    /// dictionary (`method_shapes`: a new shape adds a field to every
+    /// dictionary of its class, the tables decided before it included).
+    /// Each grows monotonically and is bounded — by the module's
+    /// functions, and by the per-method shape limit — so the phase's
+    /// loop terminates.
+    fn dictionary_phase_state(&self) -> (usize, usize, usize) {
+        (self.dict_passing_fns.len(), self.dict_passing_counts.len(), self.method_shapes.len())
     }
 
     /// Move every function generated so far into `result_fns`, each given
@@ -890,6 +1052,29 @@ impl Monomorphizer {
             );
             return self.fill_dict_demands(table);
         }
+        // A composed dictionary built before the last method shape was
+        // registered: its instance's method list has the field since
+        // (`register_method_shape` extends every instance's list).
+        let expr = match expr.kind {
+            TExprKind::SpecCall {
+                original,
+                specialized: SpecKind::DictCtor { class, head: Some(head), methods },
+                args,
+            } => {
+                let methods = self.dictform_impls.get(&(class.clone(), head.clone()))
+                    .cloned()
+                    .unwrap_or(methods);
+                TExpr {
+                    kind: TExprKind::SpecCall {
+                        original,
+                        specialized: SpecKind::DictCtor { class, head: Some(head), methods },
+                        args,
+                    },
+                    ty: expr.ty,
+                }
+            }
+            kind => TExpr { kind, ty: expr.ty },
+        };
         expr.map_children(&mut |c| self.fill_dict_demands(c))
     }
 
@@ -1835,24 +2020,40 @@ impl Monomorphizer {
             // A still-polymorphic use — a sibling method called from a
             // body that stays polymorphic, the dictionary form of its own
             // instance (`foldl f z p = foldr (\x k acc -> …) id p z` at `b
-            // := acc -> acc`) — is served by the generic copy, except
-            // where the use WIDENS the method's arity: the generic copy
-            // is emitted at the declared arrow count and the N-ary
-            // convention breaks there (`arity_only_fns`), so a foldr-only
-            // Foldable reached through an existential called a
-            // three-parameter continuation with two arguments. Exactly
-            // as the main walk does for a plain function, a widening use
-            // whose residual variables are dead specializes at the
-            // canonicalized type — the copy at the right arrow count. A
-            // live residual (a constrained variable nobody instantiated)
-            // keeps the generic copy, as there.
+            // := acc -> acc`) — is served by the generic copy, with two
+            // exceptions, each for a use whose residual variables are
+            // dead (a live residual — a constrained variable nobody
+            // instantiated — keeps the generic copy, as in the main
+            // walk); both specialize at the canonicalized type, exactly
+            // as the main walk does for a plain function.
+            //
+            // A use that WIDENS the method's arity (`arity_widening`):
+            // the generic copy counts no arrow a type variable hides, so
+            // a foldr-only Foldable reached through an existential
+            // called a three-parameter continuation with two arguments,
+            // and the class default `liftA2 f x y = fmap f x <*> y` at a
+            // user instance called a two-parameter `f` with one (Q60).
+            //
+            // A use that binds every variable the instance's context
+            // constrains while the method's own variables stay open —
+            // the entry of `Monad (Wrap Maybe)`'s static dictionary for
+            // `>>= :: Wrap Maybe a -> (a -> Wrap Maybe b) -> Wrap Maybe
+            // b`: the generic copy dispatches the inner `>>=` at an
+            // unknown `f`, erased, and only a copy at `f := Maybe` runs
+            // Maybe's.
             if !self.dict_passing_fns.contains(base)
-                && !self.arity_only_fns.contains(base)
-                && self.arity_widening(base, fn_ty)
+                && (self.arity_widening(base, fn_ty) || !self.live_vars(base).is_empty())
                 && self.residual_vars_dead(base, fn_ty)
             {
-                let canon = Self::canonicalize_vars(fn_ty);
-                if let Some(spec) = self.specialize_at(base, &canon) {
+                // A method past its cap without a context is shared like
+                // any constraint-free function, and its widening uses
+                // take the copy at their arrow shape as that one's do.
+                let spec_ty = if self.arity_only_fns.contains(base) {
+                    self.arity_shape(base, fn_ty)
+                } else {
+                    Self::canonicalize_vars(fn_ty)
+                };
+                if let Some(spec) = self.specialize_at(base, &spec_ty) {
                     return spec;
                 }
             }
@@ -1867,7 +2068,7 @@ impl Monomorphizer {
         // each deriving constructor, gFields over each S1 field, …) died
         // with a nil call as soon as the program passed the cap.
         if self.arity_only_fns.contains(base) {
-            return base.to_string();
+            return self.shared_method_at(base, fn_ty);
         }
         // A dictionary-passing method at a ground type is its stub: a
         // plain function of that type, right wherever the resolved name
@@ -1882,9 +2083,29 @@ impl Monomorphizer {
             return spec;
         }
         // The request tripped the cap — this instantiation is the one that
-        // crossed it — or found the shape copies exhausted: whatever
-        // serves the method now.
+        // crossed it: whatever serves the method now, decided as for a
+        // use that comes after the trip.
+        if self.arity_only_fns.contains(base) {
+            return self.shared_method_at(base, fn_ty);
+        }
         self.ground_form_or_base(base, fn_ty)
+    }
+
+    /// What serves a ground use of a SHARED instance method (constraint-free,
+    /// past its cap — `arity_only_fns`): its generic copy, except at a
+    /// use that binds one of the method's own variables to a function type
+    /// where the body can tell (`arity_widening`) — `fmap (\x y -> …) (Box
+    /// 1)` after `fmap` at Box passed the cap, `pure (\x y -> …)` at a
+    /// type whose `pure` builds a function. The generic copy counts no
+    /// arrows it cannot see; such a use takes the copy at its arrow shape,
+    /// as a shared function's does in the main walk.
+    fn shared_method_at(&mut self, base: &str, fn_ty: &Ty) -> String {
+        if self.arity_widening(base, fn_ty)
+            && let Some(copy) = self.widening_copy(base, fn_ty)
+        {
+            return copy;
+        }
+        base.to_string()
     }
 
     /// The name a dictionary-passing method resolves to at `fn_ty`: its
@@ -2146,19 +2367,22 @@ impl Monomorphizer {
             file: None,
             notes: vec![
                 format!(
-                    "a use that instantiates a result type variable of '{}' to a \
-                     function type needs a copy of it with that many parameters \
-                     (mata-ll compiles every function as one Lua function with \
-                     one parameter per arrow of its type, and GHC's curried \
-                     calls need no such copy); one copy per distinct shape is \
-                     kept, up to the specialization limit of {}. Past it there \
-                     is nothing to fall back to: the shared generic copy cannot \
-                     take the extra arguments.",
+                    "a use that binds a type variable of '{}' to a function \
+                     type, where its body can tell, needs a copy of it \
+                     compiled for that many arrows (mata-ll compiles every \
+                     function as one Lua function with one parameter per \
+                     arrow of its type, and GHC's curried calls need no such \
+                     copy); one copy per distinct shape is kept — for a class \
+                     method read through a dictionary, one dictionary field \
+                     per shape — up to the specialization limit of {}. Past \
+                     it there is nothing to fall back to: the shared generic \
+                     copy counts no arrow it cannot see.",
                     name, SPEC_LIMIT),
-                "this many shapes is almost always a polymorphic recursion whose \
-                 result is a function at every level. Restructure the \
-                 recursion so its arity does not grow, or wrap the widened \
-                 uses in a function with a fixed type.".to_string(),
+                "this many shapes is almost always a polymorphic recursion that \
+                 uses itself at a function type one arrow longer at every \
+                 level. Restructure the recursion so its arity does not \
+                 grow, or wrap the widened uses in a function with a fixed \
+                 type.".to_string(),
             ],
             baseline: false, excerpt: None, names: None,
         });
@@ -3714,6 +3938,9 @@ impl Monomorphizer {
                     // run()'s worklist rewrites it too (same discovery as
                     // the call arm below).
                     self.dict_passing_fns.insert(name.clone());
+                    // At a type that widens its arity, the callee is its
+                    // dictionary-passing copy at that arrow shape.
+                    let name = self.widened_dict_callee(&name, &ty);
                     let constraints = self.fn_constraints
                         .get(&name).cloned().unwrap_or_default();
                     let decl_ty = self.poly_fns.get(&name).map(|f| f.ty.clone());
@@ -3775,6 +4002,12 @@ impl Monomorphizer {
                         if call_name != *func_name {
                             self.dict_passing_fns.insert(call_name.clone());
                         }
+                        // At a type that widens its arity (the head node
+                        // carries the callee's instantiated type), the
+                        // callee is its dictionary-passing copy at that
+                        // arrow shape — the recursion included.
+                        let head_ty = Self::app_head(&expr).ty.clone();
+                        let call_name = self.widened_dict_callee(&call_name, &head_ty);
                         let (_, args) = Self::split_app_chain(expr);
                         // The call may be at a CHANGED type — a recursion at
                         // `[a]`, a sibling at this instance's `C1 c f`. Bind
@@ -3996,9 +4229,20 @@ impl Monomorphizer {
         match expr.kind {
             TExprKind::App(_, _) => {
                 let head_name = Self::app_head_name(&expr);
+                // A call whose type still holds type variables is rewritten
+                // too when they are all DEAD for the callee
+                // (`residual_vars_dead`, read on the callee's own
+                // instantiated type, which the head node carries): every
+                // dictionary is built for the binding of a constrained
+                // variable, and those bindings are ground. Such a call sits
+                // in a copy compiled for an arrow shape rather than a type
+                // (`bind_List` at `[_s0] -> (_s0 -> [_s1 -> _s2]) -> …`
+                // calling a dictionary-passing `concatMap` at the list).
                 if let Some(call_name) = head_name
                     && self.dict_passing_fns.contains(&call_name)
-                        && !self.locals.contains(&call_name) && !self.is_polymorphic(&ty)
+                        && !self.locals.contains(&call_name)
+                        && (!self.is_polymorphic(&ty)
+                            || self.residual_vars_dead(&call_name, &Self::app_head(&expr).ty))
                         && self.fn_constraints.contains_key(&call_name) {
                             let n_args = Self::app_chain_len(&expr);
                             if self.dictify_feasible(&call_name, n_args, &ty) {
@@ -4022,7 +4266,7 @@ impl Monomorphizer {
                     && self.fn_constraints.get(name).is_some_and(|c| !c.is_empty()) =>
             {
                 let name = name.clone();
-                if self.is_polymorphic(&ty) {
+                if self.is_polymorphic(&ty) && !self.residual_vars_dead(&name, &ty) {
                     // No concrete type to build the dictionaries at. GHC
                     // would pass dictionaries at runtime; mata-ll builds
                     // them at compile time, so this use cannot be compiled —
@@ -4067,15 +4311,72 @@ impl Monomorphizer {
         self.arity_widening(name, use_ty)
     }
 
-    /// Does this use instantiate `name` at MORE arrows than its declared
-    /// type has — i.e. a result type variable became a function? Such a use
-    /// cannot be served by any copy compiled at fewer arrows: the emitted
-    /// parameter list and every call inside the body count arrows from the
-    /// type they can see, and the two views disagree exactly here (the
-    /// 76923e0 invariant).
+    /// Does this use of `name` bind one of its type variables to a function
+    /// type where the body can tell — so that no copy compiled without
+    /// that knowledge can serve it? The N-ary convention makes a function
+    /// value of type `T` one Lua function of as many parameters as `T` has
+    /// arrows, counted on the GROUND type: `\x y -> x + y` handed to `two
+    /// :: (a -> b) -> a -> [b]` at `b := Int -> Int` is a two-parameter
+    /// function, and a `two` compiled with `b` unknown calls it with one
+    /// argument (`f x` — the 76923e0 invariant: the emitted parameter
+    /// lists and every call inside a body count arrows from the types the
+    /// body can see). A body may therefore be shared between two
+    /// instantiations only if they agree on the arrows of every variable
+    /// in an arrow-exposed position of the declared type
+    /// (`exposes_arrow`): the function's own result (`apply (\x y -> …) 1
+    /// 2` against `apply :: (a -> b) -> a -> b`: more arguments than the
+    /// shared copy has parameters), the result of a function it is handed
+    /// or returns, a data type's parameter that sits in such a place.
+    /// The declared type is the whole interface between the copy and its
+    /// users, so a variable that is exposed nowhere in it can be a
+    /// function type without any party noticing (`const 0 id`, the
+    /// elements of `length [f, g]`). A constrained variable is never bound
+    /// to a function type — no class has an instance at one (`InstHead`).
+    /// The spine test is kept beside the exposure test for a use the
+    /// declared type cannot be matched against.
     fn arity_widening(&self, name: &str, use_ty: &Ty) -> bool {
-        self.poly_fns.get(name).is_some_and(|f|
-            Self::spine_arrow_count(use_ty) > Self::spine_arrow_count(&f.ty))
+        let Some(f) = self.poly_fns.get(name) else { return false };
+        if Self::spine_arrow_count(use_ty) > Self::spine_arrow_count(&f.ty) {
+            return true;
+        }
+        let exposed = self.exposed_vars_of(name, &f.ty);
+        if exposed.is_empty() {
+            return false;
+        }
+        let live = self.live_vars(name);
+        let mut images: HashMap<String, Ty> = HashMap::new();
+        Self::collect_subst_by_name(&f.ty, use_ty, &mut images);
+        exposed.iter().any(|v| !live.contains(v) && matches!(images.get(v), Some(Ty::Arrow(..))))
+    }
+
+    /// The arrow-exposed variables of `name`'s declared type `decl`
+    /// (`exposes_arrow`), memoized per function.
+    fn exposed_vars_of(&self, name: &str, decl: &Ty) -> std::rc::Rc<HashSet<String>> {
+        if let Some(known) = self.exposed_vars.borrow().get(name) {
+            return known.clone();
+        }
+        let mut exposed: HashSet<String> = HashSet::new();
+        Self::exposes_arrow(&self.tycon_arrow_params, decl, false, &mut exposed);
+        let exposed = std::rc::Rc::new(exposed);
+        self.exposed_vars.borrow_mut().insert(name.to_string(), exposed.clone());
+        exposed
+    }
+
+    /// The declared variables of `name` its context constrains — directly,
+    /// or as part of a compound constraint argument (`GEncode (Rep a)`).
+    /// They reach the body through a dictionary, so they are never erased
+    /// from a shape (`arity_shape`) and never dead (`residual_vars_dead`).
+    fn live_vars(&self, name: &str) -> HashSet<String> {
+        let mut live: HashSet<String> = HashSet::new();
+        if let Some(cs) = self.fn_constraints.get(name) {
+            live.extend(cs.iter().map(|c| c.type_var.clone()));
+        }
+        if let Some(args) = self.fn_constraint_args.get(name) {
+            for (_, arg) in args {
+                live.extend(arg.free_vars().into_iter().map(|v| v.name));
+            }
+        }
+        live
     }
 
     /// The arrow shape of a use of shared (`arity_only_fns`) or
@@ -4098,15 +4399,7 @@ impl Monomorphizer {
     fn arity_shape(&self, name: &str, use_ty: &Ty) -> Ty {
         let fallback = Self::canonicalize_vars(use_ty);
         let Some(poly_fn) = self.poly_fns.get(name) else { return fallback };
-        let mut live: HashSet<String> = HashSet::new();
-        if let Some(cs) = self.fn_constraints.get(name) {
-            live.extend(cs.iter().map(|c| c.type_var.clone()));
-        }
-        if let Some(args) = self.fn_constraint_args.get(name) {
-            for (_, arg) in args {
-                live.extend(arg.free_vars().into_iter().map(|v| v.name));
-            }
-        }
+        let live = self.live_vars(name);
         let mut images: HashMap<String, Ty> = HashMap::new();
         Self::collect_subst_by_name(&poly_fn.ty, use_ty, &mut images);
         let mut images: Vec<(String, Ty)> = images.into_iter().collect();
@@ -4199,15 +4492,7 @@ impl Monomorphizer {
         if residual.is_empty() {
             return true;
         }
-        let mut live: HashSet<String> = HashSet::new();
-        if let Some(cs) = self.fn_constraints.get(name) {
-            live.extend(cs.iter().map(|c| c.type_var.clone()));
-        }
-        if let Some(args) = self.fn_constraint_args.get(name) {
-            for (_, arg) in args {
-                live.extend(arg.free_vars().into_iter().map(|v| v.name));
-            }
-        }
+        let live = self.live_vars(name);
         let mut images: HashMap<String, Ty> = HashMap::new();
         Self::collect_subst_by_name(&poly_fn.ty, use_ty, &mut images);
         let mut accounted: HashSet<TyVar> = HashSet::new();
@@ -4352,6 +4637,21 @@ impl Monomorphizer {
         }
     }
 
+    /// The dictionary-passing function that serves a use of
+    /// dictionary-passing `name` at `use_fn_ty`: its copy at the use's
+    /// arrow shape where the use widens its arity (`arity_widening`,
+    /// `widening_copy`), `name` itself otherwise — also when the shape
+    /// copies are exhausted, which the trip reported.
+    fn widened_dict_callee(&mut self, name: &str, use_fn_ty: &Ty) -> String {
+        if self.dict_passing_fns.contains(name)
+            && self.arity_widening(name, use_fn_ty)
+            && let Some(copy) = self.widening_copy(name, use_fn_ty)
+        {
+            return copy;
+        }
+        name.to_string()
+    }
+
     /// Build a SATURATED use of dict-passing `call_name` from `args` (the
     /// supplied application spine — possibly empty, for a first-class
     /// reference) at concrete node type `node_ty`. The emitted DictCall's
@@ -4363,6 +4663,15 @@ impl Monomorphizer {
     /// an unsaturated direct call would misalign values against dictionary
     /// slots (too few) or drop arguments (too many).
     fn dictify_use(&mut self, call_name: &str, mut args: Vec<TExpr>, node_ty: Ty) -> TExpr {
+        // A use that widens the function's arity is served by the
+        // dictionary-passing copy at its arrow shape (`widening_copy`),
+        // whichever way the use got here — the main walk names the copy
+        // itself, but a stub of a purged copy (`dict_stub`) and a call
+        // site reverted to the original after a trip arrive by the
+        // original's name.
+        let use_fn_ty = Ty::fun(
+            &args.iter().map(|a| a.ty.clone()).collect::<Vec<_>>(), node_ty.clone());
+        let call_name = &self.widened_dict_callee(call_name, &use_fn_ty);
         let constraints = self.fn_constraints.get(call_name).cloned().unwrap_or_default();
         let poly_fn_ty = self.poly_fns.get(call_name).map(|f| f.ty.clone());
         let n_params = self.dict_fn_arity(call_name).unwrap_or(args.len());
@@ -4592,6 +4901,13 @@ impl Monomorphizer {
                 && let Some((_, dictform, _)) = methods.iter().find(|(m, _, _)| m == method_name)
             {
                 method_impls.push((method_name.clone(), dictform.clone()));
+                // Its fields at the arrow shapes it is read at are the
+                // instance's dictionary forms at those shapes.
+                for (_, field) in self.shapes_of(class_name, method_name) {
+                    if let Some((_, dictform, _)) = methods.iter().find(|(m, _, _)| *m == field) {
+                        method_impls.push((field, dictform.clone()));
+                    }
+                }
                 continue;
             }
             // Implementations already generated for this exact type (tuple/
@@ -4660,7 +4976,14 @@ impl Monomorphizer {
                     method_name.clone()
                 }
             };
-            method_impls.push((method_name.clone(), impl_name));
+            // The method once more per arrow shape it is read at through
+            // a dictionary (`method_shapes`).
+            method_impls.push((method_name.clone(), impl_name.clone()));
+            for (shape, field) in self.shapes_of(class_name, method_name) {
+                let shaped = self.shape_impl(
+                    method_name, method_sig, &class_info.type_var, &shape, concrete_ty, &impl_name);
+                method_impls.push((field, shaped));
+            }
         }
         let spec = SpecKind::Dict {
             class: class_name.to_string(),
@@ -4717,7 +5040,14 @@ impl Monomorphizer {
         ev: &DictEnv,
     ) -> TExprKind {
         let binding = self.class_var_binding(method, use_ty);
-        let nullary = self.method_is_nullary(method);
+        // The field read: the method's own, or — at a use that binds one
+        // of the method's type variables to a function type where an
+        // implementation can tell — the field of that arrow shape.
+        let (field, nullary) = match self.method_shape(class_name, method, use_ty) {
+            Some((field, shape)) => (field, self.method_field_arity(method, &shape) == 0),
+            None => (method.to_string(), self.method_is_nullary(method)),
+        };
+        let method_field = field.as_str();
         let access = match binding {
             Some(Ty::Var(v)) => {
                 let param = ev.env
@@ -4727,7 +5057,7 @@ impl Monomorphizer {
                 match param {
                     Some(p) => TExprKind::DictAccess {
                         dict_param: p,
-                        method_name: method.to_string(),
+                        method_name: method_field.to_string(),
                         nullary,
                     },
                     None => TExprKind::Var(method.to_string()),
@@ -4740,7 +5070,7 @@ impl Monomorphizer {
             Some(Ty::Skolem(_, id)) => match self.skolem_dict_for(class_name, id) {
                 Some(binder) => TExprKind::DictMethod {
                     dict: Box::new(TExpr::new(TExprKind::Var(binder), Ty::Unit)),
-                    method_name: method.to_string(),
+                    method_name: method_field.to_string(),
                     nullary,
                 },
                 None => TExprKind::Var(method.to_string()),
@@ -4757,14 +5087,14 @@ impl Monomorphizer {
                 {
                     TExprKind::DictAccess {
                         dict_param: param.clone(),
-                        method_name: method.to_string(),
+                        method_name: method_field.to_string(),
                         nullary,
                     }
                 } else {
                     let dict = self.build_dict_expr(class_name, &bound, ev);
                     TExprKind::DictMethod {
                         dict: Box::new(dict),
-                        method_name: method.to_string(),
+                        method_name: method_field.to_string(),
                         nullary,
                     }
                 }
@@ -4775,7 +5105,7 @@ impl Monomorphizer {
                 match ev.class_to_dict.get(class_name) {
                     Some(p) => TExprKind::DictAccess {
                         dict_param: p.clone(),
-                        method_name: method.to_string(),
+                        method_name: method_field.to_string(),
                         nullary,
                     },
                     None => TExprKind::Var(method.to_string()),
@@ -4805,6 +5135,246 @@ impl Monomorphizer {
             applied = TExpr::new(TExprKind::App(Box::new(applied), Box::new(dict)), Ty::Unit);
         }
         applied.kind
+    }
+
+    /// The arrow shape of a dictionary-routed use of `method` at `use_ty`,
+    /// when it has one: the dictionary field of that shape and the
+    /// method's class signature at it. `None` for a use every
+    /// implementation's plain field serves.
+    ///
+    /// The rule is `arity_widening`'s, read on the method's class
+    /// signature: a use has a shape when it binds one of the method's OWN
+    /// type variables to a function type and that variable sits in an
+    /// arrow-exposed position of the signature (`exposes_arrow`) — `b` in
+    /// `fmap :: (a -> b) -> f a -> f b`, `a` in `pure :: a -> f a` (an `f`
+    /// may be a function-holding type), `c` in `liftA2`. The class
+    /// variable and the variables of the method's own constraints are
+    /// never bound to a function type (no class has an instance at one).
+    /// The shape is the signature with each such variable replaced by the
+    /// spine of its binding — `(a -> _s0 -> _s1) -> f a -> f (_s0 -> _s1)`
+    /// — which is all an implementation can observe of it: how many more
+    /// arguments a value of the variable's type takes. So the shapes of a
+    /// method are few, and the reading body, which is itself compiled at
+    /// one shape of its own variables, knows the shape of each of its
+    /// method uses statically.
+    fn method_shape(&mut self, class_name: &str, method: &str, use_ty: &Ty) -> Option<(String, Ty)> {
+        let info = self.classes.get(class_name)?;
+        let (_, decl_ty) = info.methods.iter().find(|(n, _)| n == method)?;
+        let decl_ty = decl_ty.clone();
+        let mut exposed: HashSet<String> = HashSet::new();
+        Self::exposes_arrow(&self.tycon_arrow_params, &decl_ty, false, &mut exposed);
+        exposed.remove(&info.type_var);
+        if let Some(own) = self.method_dict_constraints.get(method) {
+            for c in own {
+                exposed.remove(&c.type_var);
+            }
+        }
+        if exposed.is_empty() {
+            return None;
+        }
+        let blanked = self.blank_family_apps(&decl_ty);
+        let mut images: HashMap<String, Ty> = HashMap::new();
+        Self::collect_subst_by_name(&blanked, use_ty, &mut images);
+        let mut widened: Vec<(String, Ty)> = exposed.into_iter()
+            .filter_map(|v| match images.get(&v) {
+                Some(image @ Ty::Arrow(..)) => Some((v, image.clone())),
+                _ => None,
+            })
+            .collect();
+        if widened.is_empty() {
+            return None;
+        }
+        // Deterministic: the spine variables are numbered over the
+        // widened variables in name order.
+        widened.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut fresh = 0u32;
+        let mut shape = decl_ty;
+        for (v, image) in &widened {
+            let spine = Self::spine_skeleton(image, &mut fresh);
+            shape = Self::subst_ty_by_name(&shape, v, &spine);
+        }
+        let field = self.register_method_shape(class_name, method, &shape)?;
+        Some((field, shape))
+    }
+
+    /// `ty` with every application of the list or IO constructor in its
+    /// sugared form (`[] a` is `[a]`, `Ty::app`'s normalization) — what a
+    /// class signature over `f` must be put in after `f := []` before it is
+    /// matched against an implementation's declared type, which spells the
+    /// list type the sugared way.
+    fn sugared(ty: &Ty) -> Ty {
+        match ty {
+            Ty::App(f, a) => Ty::app(Self::sugared(f), Self::sugared(a)),
+            Ty::Arrow(a, b, m) => Ty::Arrow(Box::new(Self::sugared(a)), Box::new(Self::sugared(b)), *m),
+            Ty::List(a) => Ty::List(Box::new(Self::sugared(a))),
+            Ty::IO(a) => Ty::IO(Box::new(Self::sugared(a))),
+            Ty::LuaIO(s, a) => Ty::LuaIO(s.clone(), Box::new(Self::sugared(a))),
+            Ty::Forall(v, a) => Ty::Forall(v.clone(), Box::new(Self::sugared(a))),
+            Ty::Tuple(es) => Ty::Tuple(es.iter().map(Self::sugared).collect()),
+            Ty::Var(_) | Ty::Con(_) | Ty::Unit | Ty::Skolem(..) | Ty::Promoted(_) => ty.clone(),
+        }
+    }
+
+    /// `ty`'s arrow spine over fresh variables: `(Int -> Int) -> Bool ->
+    /// String` becomes `_s0 -> _s1 -> _s2`. See `method_shape`.
+    fn spine_skeleton(ty: &Ty, fresh: &mut u32) -> Ty {
+        let mut next = || {
+            let n = *fresh;
+            *fresh += 1;
+            Ty::Var(TyVar { name: format!("_s{n}"), id: n })
+        };
+        match ty {
+            Ty::Arrow(_, to, m) => {
+                let from = next();
+                Ty::Arrow(Box::new(from), Box::new(Self::spine_skeleton(to, fresh)), *m)
+            }
+            _ => next(),
+        }
+    }
+
+    /// The registered arrow shapes of `method` (`method_shapes`), each
+    /// with its dictionary field, in registration order.
+    fn shapes_of(&self, class_name: &str, method: &str) -> Vec<(Ty, String)> {
+        self.method_shapes.iter()
+            .filter(|(c, m, _, _)| c == class_name && m == method)
+            .map(|(_, _, shape, field)| (shape.clone(), field.clone()))
+            .collect()
+    }
+
+    /// The dictionary field of `method` at `shape`, registering the shape
+    /// on its first use: every instance of the class whose dictionary
+    /// forms exist already gets the method's form at the shape now
+    /// (`add_shape_dictform`), an instance whose forms are made later
+    /// gets it then (`ensure_dictform`), and a static table is built with
+    /// one entry per registered shape (`build_concrete_dict`) by the pass
+    /// of `run`'s dictionary phase that follows — a registration changes
+    /// `dictionary_phase_state`. `None`, with one diagnostic per method,
+    /// past `SPEC_LIMIT` shapes: the limit that bounds the arrow-shape
+    /// copies of a function bounds a method's fields, for the same
+    /// reason — only a recursion that widens the shape at every level
+    /// gets there, and it has no finite set of fields.
+    fn register_method_shape(&mut self, class_name: &str, method: &str, shape: &Ty) -> Option<String> {
+        if let Some((_, _, _, field)) = self.method_shapes.iter()
+            .find(|(c, m, s, _)| c == class_name && m == method && s == shape)
+        {
+            return Some(field.clone());
+        }
+        if self.shapes_of(class_name, method).len() > SPEC_LIMIT {
+            self.push_arity_shape_limit_error(method);
+            return None;
+        }
+        let field = self.mangle_name(method, shape);
+        self.method_shapes.push((
+            class_name.to_string(), method.to_string(), shape.clone(), field.clone()));
+        // Sorted: the forms are emitted in the order they are generated.
+        let mut heads: Vec<InstHead> = self.dictform_impls.keys()
+            .filter(|(c, _)| c == class_name)
+            .map(|(_, h)| h.clone())
+            .collect();
+        heads.sort();
+        for head in heads {
+            self.add_shape_dictform(class_name, &head, method, shape, &field);
+        }
+        Some(field)
+    }
+
+    /// The implementation a STATIC dictionary of ground `concrete_ty`
+    /// holds for `method` at arrow `shape` (`method_shapes`); `plain` is
+    /// the implementation its plain field holds.
+    ///
+    /// Where the instance's own type hides the widened variables —
+    /// `>>=` at `b := c -> d` is `IO a -> (a -> IO b) -> IO b` for IO, and
+    /// an action's result is carried as it is — the plain implementation
+    /// is right at every shape. Otherwise it is the instance method
+    /// specialized at the shape, by the resolver every method use goes
+    /// through (`resolve_at_type`; the variables left in the shape are
+    /// dead, so the copy is the one `specialize_instance_fn` keys by the
+    /// canonical type). An implementation with no mata-ll body to copy
+    /// (the list instance's `fmap` is the runtime's `map`) is wrapped in
+    /// a function of the shape's type instead: the call inside it is an
+    /// ordinary call of a runtime definition at a use that widens its
+    /// function parameter, which codegen adapts where it emits it
+    /// (`adapt_runtime_args`).
+    fn shape_impl(
+        &mut self,
+        method: &str,
+        method_sig: &Ty,
+        class_var: &str,
+        shape: &Ty,
+        concrete_ty: &Ty,
+        plain: &str,
+    ) -> String {
+        if !concrete_ty.free_vars().is_empty() {
+            return plain.to_string();
+        }
+        let mut images: HashMap<String, Ty> = HashMap::new();
+        Self::collect_subst_by_name(method_sig, shape, &mut images);
+        let at_instance = Self::subst_ty_by_name(method_sig, class_var, concrete_ty);
+        let mut exposed: HashSet<String> = HashSet::new();
+        Self::exposes_arrow(&self.tycon_arrow_params, &at_instance, false, &mut exposed);
+        if !exposed.iter().any(|v| matches!(images.get(v), Some(Ty::Arrow(..)))) {
+            return plain.to_string();
+        }
+        let use_ty = Self::sugared(&Self::subst_ty_by_name(shape, class_var, concrete_ty));
+        let Some(head) = InstHead::of(concrete_ty) else { return plain.to_string() };
+        let Some(base) = self.instance_methods.get(&(method.to_string(), head)).cloned() else {
+            return plain.to_string();
+        };
+        if self.poly_fns.contains_key(&base) {
+            return self.resolve_at_type(method, concrete_ty, &use_ty)
+                .unwrap_or_else(|| plain.to_string());
+        }
+        if crate::codegen::first_class_op_lowered(&base) {
+            return plain.to_string();
+        }
+        // Named like a dictionary form — `map_·shape·…`: the stem a pass
+        // reads off a generated name (`ast::minted_parts`) must not be
+        // the runtime definition's own.
+        let stem = crate::ast::minted(&format!("{}_", base), "shape");
+        let memo = (stem.clone(), use_ty.clone());
+        if let Some(known) = self.generated_impls.get(&memo) {
+            return known.clone();
+        }
+        let wrapper = self.mangle_name(&stem, &use_ty);
+        self.generated_impls.insert(memo, wrapper.clone());
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut rest = &use_ty;
+        while let Ty::Arrow(from, to, _) = rest {
+            params.push((format!("_a{}", params.len()), (**from).clone()));
+            rest = to;
+        }
+        let mut body = TExpr::new(TExprKind::Var(base), use_ty.clone());
+        for (p, pty) in &params {
+            let applied = match &body.ty {
+                Ty::Arrow(_, to, _) => (**to).clone(),
+                other => other.clone(),
+            };
+            body = TExpr::new(
+                TExprKind::App(
+                    Box::new(body),
+                    Box::new(TExpr::new(TExprKind::Var(p.clone()), pty.clone())),
+                ),
+                applied,
+            );
+        }
+        self.generated.push(TFunction {
+            name: wrapper.clone(),
+            ty: use_ty.clone(),
+            clauses: vec![TClause {
+                span: None,
+                patterns: params.iter()
+                    .map(|(p, pty)| TPattern::Var(p.clone(), pty.clone()))
+                    .collect(),
+                guards: vec![],
+                body: Some(body),
+                where_binds: vec![],
+            }],
+            specialized: true,
+            spec_origin: None,
+            dict_params: vec![],
+            derived_strict: false,
+        });
+        wrapper
     }
 
     /// Is the instance method for `class_name` at `ty`'s head constructor
@@ -4962,7 +5532,11 @@ impl Monomorphizer {
         Some(TExpr::new(
             TExprKind::SpecCall {
                 original: format!("__dict_{}", class_name),
-                specialized: SpecKind::DictCtor { class: class_name.to_string(), methods },
+                specialized: SpecKind::DictCtor {
+                    class: class_name.to_string(),
+                    head: Some(head),
+                    methods,
+                },
                 args: sub_dicts,
             },
             Ty::Unit,
@@ -5129,7 +5703,7 @@ impl Monomorphizer {
         Some(TExpr::new(
             TExprKind::SpecCall {
                 original: format!("__dict_{}", class),
-                specialized: SpecKind::DictCtor { class: class.to_string(), methods },
+                specialized: SpecKind::DictCtor { class: class.to_string(), head: None, methods },
                 args: sub_dicts,
             },
             Ty::Unit,
@@ -5568,91 +6142,189 @@ impl Monomorphizer {
         // instance) builds this same dictionary recursively.
         self.dictform_impls.insert(key.clone(), names.clone());
 
-        // The dictform's own dictionary parameters are current while its
-        // bodies are rewritten — BOTH routing tables: the plain per-class
-        // parameters and the compound-constraint triples. An instance
-        // context is plain (`Class var`), so the dictform has no compound
-        // triples; leaving the ENCLOSING dict-passing function's triples in
-        // place (as this once did) would route a compound method use inside
-        // the instance body to a parameter that does not exist here.
-        let saved_dict_params = std::mem::take(&mut self.cur_dict_params);
-        let saved_dict_by_arg = std::mem::take(&mut self.cur_dict_by_arg);
         for (method, base, dictform) in work {
-            let Some(mut f) = self.poly_fns.get(&base).cloned() else {
+            if !self.generate_dictform(&class_info, &inst, &ctx, &method, &base, &dictform, None) {
                 // Near-dead (the pre-scan above verified every base), but
                 // a bail here must UNSEED the cache: leaving the seed would
                 // make a later query hand out method names whose dictforms
                 // were never generated — a nil lua_ref at runtime.
                 self.dictform_impls.remove(&key);
-                self.cur_dict_params = saved_dict_params;
-                self.cur_dict_by_arg = saved_dict_by_arg;
                 return None;
-            };
-            // The instance context's dictionaries, then the method's own.
-            let mut constraints = ctx.clone();
-            if let Some(extra) = self.method_dict_constraints.get(&method) {
-                constraints.extend(extra.iter().cloned());
             }
-            // Each constraint named after the variable as the BODY spells
-            // it: the context names the instance head's variables (`a`,
-            // `b`), the method's type carries the checker's own (`a2114`,
-            // or `_inst196` in a synthesized default method), and the
-            // evidence table is read by name. With the declared names a
-            // use at `b` missed the table and fell to the first dictionary
-            // of the class: `instance (Show a, Show b) => Show (Pair a b)`
-            // showed `y` with `x`'s dictionary ("attempt to mod a
-            // 'string'" on `Pair 1 "a"`). The method's variables are
-            // matched the same way, through the class's declared method
-            // type (families blanked — see `class_var_binding`).
-            let mut spelled: HashMap<String, String> = HashMap::new();
-            if let Some((_, decl_ty)) = class_info.methods.iter().find(|(n, _)| *n == method) {
-                let decl_ty = self.blank_family_apps(decl_ty);
-                let mut by_decl: HashMap<String, Ty> = HashMap::new();
-                Self::collect_subst_by_name(&decl_ty, &f.ty, &mut by_decl);
-                if let Some(inst_ty) = by_decl.get(&class_info.type_var) {
-                    let mut by_head: HashMap<String, Ty> = HashMap::new();
-                    Self::collect_subst_by_name(&inst.target_type, inst_ty, &mut by_head);
-                    spelled.extend(by_head.into_iter()
-                        .filter_map(|(v, t)| match t { Ty::Var(b) => Some((v, b.name)), _ => None }));
-                }
-                spelled.extend(by_decl.into_iter()
-                    .filter(|(v, _)| *v != class_info.type_var)
+        }
+        // The methods once more at each arrow shape the program reads
+        // them at through a dictionary, so far (`method_shapes`; a shape
+        // registered later extends this instance's list itself).
+        let shapes: Vec<(String, Ty, String)> = self.method_shapes.iter()
+            .filter(|(c, _, _, _)| c == class_name)
+            .map(|(_, m, shape, field)| (m.clone(), shape.clone(), field.clone()))
+            .collect();
+        for (method, shape, field) in shapes {
+            self.add_shape_dictform(class_name, head, &method, &shape, &field);
+        }
+        self.dictform_impls.get(&key).cloned()
+    }
+
+    /// Give the dictionary forms of instance (class, head) the entry for
+    /// `method` at arrow `shape` under dictionary field `field`
+    /// (`method_shapes`): the method's dictionary form compiled at the
+    /// shape (`generate_dictform`), or — for a method that is its own
+    /// dictionary form, having no mata-ll body over the instance's
+    /// context — what a static table would hold (`shape_impl`). No-op for
+    /// an instance without dictionary forms, or one that has the field.
+    fn add_shape_dictform(
+        &mut self,
+        class_name: &str,
+        head: &InstHead,
+        method: &str,
+        shape: &Ty,
+        field: &str,
+    ) {
+        let key = (class_name.to_string(), head.clone());
+        let Some(names) = self.dictform_impls.get(&key) else { return };
+        if names.iter().any(|(m, _, _)| m == field) {
+            return;
+        }
+        let Some(inst) = self.instances.get(&key).cloned() else { return };
+        let Some(ctx) = inst.context.clone() else { return };
+        let Some(class_info) = self.classes.get(class_name).cloned() else { return };
+        let Some((_, method_sig)) = class_info.methods.iter().find(|(n, _)| n == method) else { return };
+        let Some(base) = inst.method_fns.get(method).cloned() else { return };
+        let arity = self.method_field_arity(method, shape);
+        if !self.poly_fns.contains_key(&base) {
+            let head_ty = match head {
+                InstHead::Con(n) => Ty::Con(n.clone()),
+                InstHead::List => Ty::Con("[]".into()),
+                InstHead::Tuple(_) | InstHead::Unit => return,
+            };
+            let shaped = self.shape_impl(
+                method, method_sig, &class_info.type_var, shape, &head_ty, &base);
+            if let Some(names) = self.dictform_impls.get_mut(&key) {
+                names.push((field.to_string(), shaped, arity));
+            }
+            return;
+        }
+        let plain = crate::ast::minted(&format!("{}_", base), "dictform");
+        let dictform = self.mangle_name(&plain, shape);
+        // Listed before it is generated, like the plain forms: its body
+        // may read the class at this instance's own type.
+        if let Some(names) = self.dictform_impls.get_mut(&key) {
+            names.push((field.to_string(), dictform.clone(), arity));
+        }
+        self.generate_dictform(&class_info, &inst, &ctx, method, &base, &dictform, Some(shape));
+    }
+
+    /// Generate `dictform`, the dictionary form of instance method `base`
+    /// (`ensure_dictform`): the method's body with the instance context's
+    /// dictionaries, then the method's own, as leading parameters. With a
+    /// `shape` (`method_shapes`), the body is first put at that arrow
+    /// shape of the method's own type variables — each variable the shape
+    /// binds to a function spine substituted in the copy, as
+    /// `widening_copy` does for a function — so its calls and the
+    /// functions it builds count the arrows the shape's readers count.
+    /// False when the method has no polymorphic original.
+    fn generate_dictform(
+        &mut self,
+        class_info: &ClassInfo,
+        inst: &InstanceInfo,
+        ctx: &[TyConstraint],
+        method: &str,
+        base: &str,
+        dictform: &str,
+        shape: Option<&Ty>,
+    ) -> bool {
+        let Some(mut f) = self.poly_fns.get(base).cloned() else { return false };
+        // The instance context's dictionaries, then the method's own.
+        let mut constraints = ctx.to_vec();
+        if let Some(extra) = self.method_dict_constraints.get(method) {
+            constraints.extend(extra.iter().cloned());
+        }
+        // Each constraint named after the variable as the BODY spells
+        // it: the context names the instance head's variables (`a`,
+        // `b`), the method's type carries the checker's own (`a2114`,
+        // or `_inst196` in a synthesized default method), and the
+        // evidence table is read by name. With the declared names a
+        // use at `b` missed the table and fell to the first dictionary
+        // of the class: `instance (Show a, Show b) => Show (Pair a b)`
+        // showed `y` with `x`'s dictionary ("attempt to mod a
+        // 'string'" on `Pair 1 "a"`). The method's variables are
+        // matched the same way, through the class's declared method
+        // type (families blanked — see `class_var_binding`).
+        let mut spelled: HashMap<String, String> = HashMap::new();
+        if let Some((_, decl_ty)) = class_info.methods.iter().find(|(n, _)| *n == method) {
+            let decl_ty = self.blank_family_apps(decl_ty);
+            let mut by_decl: HashMap<String, Ty> = HashMap::new();
+            Self::collect_subst_by_name(&decl_ty, &f.ty, &mut by_decl);
+            if let Some(inst_ty) = by_decl.get(&class_info.type_var) {
+                let mut by_head: HashMap<String, Ty> = HashMap::new();
+                Self::collect_subst_by_name(&inst.target_type, inst_ty, &mut by_head);
+                spelled.extend(by_head.into_iter()
                     .filter_map(|(v, t)| match t { Ty::Var(b) => Some((v, b.name)), _ => None }));
             }
-            for c in constraints.iter_mut() {
-                if let Some(body_name) = spelled.get(&c.type_var) {
-                    c.type_var = body_name.clone();
+            spelled.extend(by_decl.into_iter()
+                .filter(|(v, _)| *v != class_info.type_var)
+                .filter_map(|(v, t)| match t { Ty::Var(b) => Some((v, b.name)), _ => None }));
+            // The shape's function spines, substituted for the method's
+            // own variables under the names the body spells them by.
+            if let Some(shape) = shape {
+                let mut by_shape: HashMap<String, Ty> = HashMap::new();
+                Self::collect_subst_by_name(&decl_ty, shape, &mut by_shape);
+                let mut target = f.ty.clone();
+                let mut widened: Vec<(&String, &Ty)> = by_shape.iter()
+                    .filter(|(_, image)| matches!(image, Ty::Arrow(..)))
+                    .collect();
+                widened.sort_by(|a, b| a.0.cmp(b.0));
+                for (v, image) in widened {
+                    if let Some(body_name) = spelled.get(v) {
+                        target = Self::subst_ty_by_name(&target, body_name, image);
+                    }
                 }
+                let subst = Self::compute_body_subst(&f, &target);
+                f.ty = target;
+                f.clauses = f.clauses.into_iter().map(|c| c.apply_subst(&subst)).collect();
             }
-            let (dict_params, ev) = Self::dict_param_tables(&constraints);
-            self.cur_dict_params = dict_params.clone();
-            f.name = dictform.clone();
-            // Ordinary monomorphization first: ground method uses and helper
-            // calls resolve as usual; still-polymorphic method uses stay
-            // deferred (bare Vars) for the dictionary rewrite below —
-            // in_dictform keeps the arbitrary-specialization fallback from
-            // welding one type's spec into this shared body.
-            let saved_in_dictform = std::mem::replace(&mut self.in_dictform, true);
-            f = self.mono_function(f);
-            self.in_dictform = saved_in_dictform;
-            f.dict_params = dict_params;
-            f.specialized = true;
-            // The SCOPED walk: a clause binder named like a method of the
-            // class (`describe (Box label other) = …` under a class with a
-            // `label` method) is that binder, not a dictionary access —
-            // the same discipline as `rewrite_dict_passing_fn` (T12).
-            let saved_dict_env = self.cur_dict_env.replace(ev.clone());
-            for clause in f.clauses.iter_mut() {
-                self.map_clause_exprs_scoped(clause, &mut |m, e| {
-                    m.rewrite_dict_expr(e, "", &ev)
-                });
-            }
-            self.cur_dict_env = saved_dict_env;
-            self.generated.push(f);
         }
+        for c in constraints.iter_mut() {
+            if let Some(body_name) = spelled.get(&c.type_var) {
+                c.type_var = body_name.clone();
+            }
+        }
+        let (dict_params, ev) = Self::dict_param_tables(&constraints);
+        // The dictform's own dictionary parameters are current while its
+        // body is rewritten — BOTH routing tables: the plain per-class
+        // parameters and the compound-constraint triples. An instance
+        // context is plain (`Class var`), so the dictform has no compound
+        // triples; leaving the ENCLOSING dict-passing function's triples in
+        // place (as this once did) would route a compound method use inside
+        // the instance body to a parameter that does not exist here.
+        let saved_dict_params = std::mem::replace(&mut self.cur_dict_params, dict_params.clone());
+        let saved_dict_by_arg = std::mem::take(&mut self.cur_dict_by_arg);
+        f.name = dictform.to_string();
+        // Ordinary monomorphization first: ground method uses and helper
+        // calls resolve as usual; still-polymorphic method uses stay
+        // deferred (bare Vars) for the dictionary rewrite below —
+        // in_dictform keeps the arbitrary-specialization fallback from
+        // welding one type's spec into this shared body.
+        let saved_in_dictform = std::mem::replace(&mut self.in_dictform, true);
+        f = self.mono_function(f);
+        self.in_dictform = saved_in_dictform;
+        f.dict_params = dict_params;
+        f.specialized = true;
+        // The SCOPED walk: a clause binder named like a method of the
+        // class (`describe (Box label other) = …` under a class with a
+        // `label` method) is that binder, not a dictionary access —
+        // the same discipline as `rewrite_dict_passing_fn` (T12).
+        let saved_dict_env = self.cur_dict_env.replace(ev.clone());
+        for clause in f.clauses.iter_mut() {
+            self.map_clause_exprs_scoped(clause, &mut |m, e| {
+                m.rewrite_dict_expr(e, "", &ev)
+            });
+        }
+        self.cur_dict_env = saved_dict_env;
+        self.generated.push(f);
         self.cur_dict_params = saved_dict_params;
         self.cur_dict_by_arg = saved_dict_by_arg;
-        Some(names)
+        true
     }
 }
 

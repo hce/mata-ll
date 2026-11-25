@@ -636,6 +636,22 @@ mll_test!(checked_lambda_generator_order, "checked_lambda_generator_order.mll");
 // from definitions before and after them, in the entry module and in an
 // imported one (Q83).
 mll_test!(own_name_locals, "own_name_locals.mll");
+
+// A function value is one Lua function with a parameter per arrow of its
+// ground type, and every body that handles one knows that count: a
+// polymorphic function that binds a type variable to a function type is
+// compiled for that arrow shape wherever its body can tell, and a
+// dictionary holds a class method once per arrow shape it is read at.
+// Shared functions and class methods (fmap, pure, <*>, liftA2, *>, <*,
+// >>=, foldr, traverse, a user class's) at lambdas, sections,
+// constructors and partial applications of one to four parameters,
+// through specialized code, class-constrained functions, existential
+// and composed dictionaries and polymorphic recursion — each program
+// once below the specialization cap and once above it (Q60).
+mll_test!(function_values_shared_copies, "function_values_shared_copies.mll");
+mll_test!(function_values_shared_copies_past_cap, "function_values_shared_copies_past_cap.mll");
+mll_test!(function_values_through_dictionaries, "function_values_through_dictionaries.mll");
+mll_test!(function_values_through_dictionaries_past_cap, "function_values_through_dictionaries_past_cap.mll");
 mll_test!(let_recursive_groups, "let_recursive_groups.mll");
 mll_test!(let_pattern_recursive, "let_pattern_recursive.mll");
 mll_test!(exceptions, "exceptions.mll");

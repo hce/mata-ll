@@ -822,7 +822,19 @@ pub enum SpecKind {
     /// VALUE — built by calling the dictform with the dictionaries at
     /// construction time — because every dictionary consumer reads nullary
     /// fields as values (static dictionaries store the resolved CAF), F23.
-    DictCtor { class: String, methods: Vec<(String, String, usize)> },
+    ///
+    /// `head` names the instance the dictionary is composed from (`None`
+    /// for a structural shape's synthesized dictionary): the method list
+    /// of an instance grows while the monomorphizer runs — a method used
+    /// through a dictionary at a new arrow shape adds a field to every
+    /// dictionary of its class (`Monomorphizer::method_shapes`) — so the
+    /// list a node was built with is brought up to date from the
+    /// instance's once the dictionary phase is final.
+    DictCtor {
+        class: String,
+        head: Option<crate::types::InstHead>,
+        methods: Vec<(String, String, usize)>,
+    },
     /// A demand for the dictionary of a GROUND type: the placeholder the
     /// monomorphizer's rewrite passes leave at the site, replaced by the
     /// `Dict` or `DictCtor` it decides on once its fixpoint is final —

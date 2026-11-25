@@ -7600,6 +7600,45 @@ main = print (f 3 (7 :: Int))
     ]);
 }
 
+// The same ladder through a class method: each level maps a function one
+// arrow longer over the functor (`fmap (\a _ -> a) x` binds `fmap`'s `b`
+// to `() -> a`, and the next level's `a` is that type), so `grow` wants a
+// copy per arrow shape of `a`, each copy reads `fmap` from the dictionary
+// at a longer shape, and every Functor dictionary would need a field per
+// shape without end. The limit that bounds a function's arrow-shape
+// copies bounds a method's dictionary fields; past it the program is
+// rejected with the same diagnosis. GHC accepts it (curried calls need no
+// copy) and prints 7 — HASKDIFF.md, "Function-typed type variables". Before the
+// dictionary fields were kept per shape this compiled, and the one field
+// called the two-parameter function with one argument ("attempt to call
+// a table value").
+#[test]
+fn method_arrow_shape_ladder_past_the_limit_is_rejected() {
+    let source = r#"
+data Box a = Box a
+
+instance Functor Box where
+  fmap f (Box a) = Box (f a)
+
+unbox :: Box a -> a
+unbox (Box a) = a
+
+grow :: Functor f => Int -> f a -> (f a -> String) -> String
+grow 0 x sh = sh x
+grow n x sh = grow (n - 1) (fmap (\a _ -> a) x) (\y -> sh (fmap (\g -> g ()) y))
+
+main :: IO ()
+main = putStrLn (grow 3 (Box (7 :: Int)) (\b -> show (unbox b)))
+"#;
+    expect_compile_error(source, &[], &[
+        "'grow' is used at more than 16 distinct function-type shapes",
+        "'fmap' is used at more than 16 distinct function-type shapes",
+        "note:",
+        "one dictionary field per shape",
+        "polymorphic recursion",
+    ]);
+}
+
 // A use of a class method emits that class's constraint for EVERY builtin
 // class. Enum, Bounded, Functor, Applicative and Monad methods used to
 // emit none, so the ambiguity check, the missing-context check and the

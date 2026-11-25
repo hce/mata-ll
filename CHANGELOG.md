@@ -44,6 +44,107 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A function-typed value keeps its parameter count through every
+  compiled body that is shared between types** (crash). For
+
+      data Box a = Box a
+      instance Functor Box where
+        fmap f (Box a) = Box (f a)
+      instance Applicative Box where
+        pure = Box
+        Box f <*> Box a = Box (f a)
+      data SomeApp = forall f. Applicative f => SomeApp (f Int -> String) (f Int) (f Int)
+      run :: SomeApp -> String
+      run (SomeApp sh a b) = sh (liftA2 (\x _ -> x) a b)
+      showBox :: Box Int -> String
+      showBox (Box n) = show n
+      main :: IO ()
+      main = putStrLn (run (SomeApp showBox (Box 1) (Box 2)))
+
+  GHC prints `1` and mata-ll stopped with "attempt to call a number
+  value". A function value of type `T` is one Lua function with a
+  parameter per arrow of `T`, counted on the ground type: the lambda is
+  a function of two parameters. A body compiled with a type variable
+  unknown counts no arrow the variable hides, and `liftA2`'s class
+  default `fmap f x <*> y` uses `fmap` at `b := b' -> c`: the one copy of
+  Box's `fmap` that served every polymorphic use called the lambda with
+  one argument, and `<*>` then called the number it got back. The
+  compiler already kept a copy of a shared body per ARROW SHAPE, but
+  asked for one only where the function's own result became a function
+  (`apply (\x y -> …) 1 2`: more arguments than parameters); a function
+  type bound to any other variable the body can observe went to the
+  shape-blind copy. That was every such use of a function past the
+  specialization cap (`two :: (a -> b) -> a -> [b]` at `b := Int ->
+  Int`), of a dictionary-passing function, of an instance method from
+  a polymorphic body, and of every class method read from a dictionary:
+  `fmap (\x y -> …) xs`, `pure f <*> a <*> b`, the defaults of `liftA2`,
+  `*>` and `<*`, `m >>= \f -> …`, `foldr (\x k acc -> …) id t z`,
+  `traverse` at a function result — in a class-constrained function
+  past the cap, under an existential's dictionary, in a polymorphic
+  recursion, in an instance with a context.
+
+  The rule is now stated once and asked everywhere a body is shared.
+  A type variable is ARROW-EXPOSED in a declared type where binding it
+  to a function type changes the parameter count of some function
+  value of that type (`exposes_arrow`): the result of an arrow at any
+  depth, and an argument of a data type that puts its parameter there
+  (`tycon_arrow_params`, the least fixpoint over the constructors'
+  fields; `f a` with a type variable in head position exposes `a`). A
+  use that binds an exposed variable to a function type
+  (`arity_widening`) takes the copy of the body at its arrow shape —
+  for a shared function, a dictionary-passing function (whichever way
+  the use reaches it: the main walk, a call inside a dictionary-form
+  body, a stub, a call site reverted at a trip — `widened_dict_callee`),
+  an instance method that is shared past its cap (`shared_method_at`),
+  and the use that itself trips the cap. A dictionary cannot be copied
+  per use, since its reader does not know the instance, so it now holds
+  each method once per arrow shape the program reads it at
+  (`method_shapes`): a dictionary-routed use at a function-typed
+  variable of the method reads the field of its shape (`method_shape`),
+  a static dictionary holds the instance method specialized at that
+  shape (`shape_impl`; the plain implementation where the instance's
+  type hides the variable, a function of the shape's type around a
+  runtime definition such as the list's `map`), and a composed one the
+  instance's dictionary form compiled at it (`add_shape_dictform`,
+  `generate_dictform`). The reading body is compiled at one shape of
+  its own variables, so the shape of each use is known statically: a
+  call into compiled code goes through no adapter and allocates nothing
+  it did not allocate before (a runtime definition behind a field is
+  adapted as at a direct use), and specialized code is unchanged. A new shape is part of the dictionary
+  phase's fixpoint, and a composed dictionary takes its instance's
+  final method list when the phase ends (`SpecKind::DictCtor::head`).
+
+  Two things changed with it. A call of a dictionary-passing function
+  at a type whose remaining variables are all dead for it — the call
+  `concatMap f xs` inside a copy of the list's `>>=` compiled for an
+  arrow shape — gets its dictionaries (they are built for the ground
+  bindings of the constrained variables); the call-site rewrite passed
+  over every call whose type still held a variable, which a copy
+  compiled for a shape rather than a type always does. And the static
+  dictionary of
+  an instance with a context at a ground type holds methods
+  specialized at the context's bindings: `Monad (Wrap Maybe)` under
+  `instance Monad f => Monad (Wrap f)` held the generic `>>=`, whose
+  inner `>>=` at the unknown `f` was erased ("attempt to index a
+  function value" on `m >>= \x -> return (x + 1)` through an
+  existential's dictionary).
+
+  More than 17 arrow shapes of one function or method — a polymorphic
+  recursion that uses itself at a function type one arrow longer at
+  every level — is a compile error naming the mechanism, as it was for
+  a function; GHC needs no copies and accepts it. Three kinds of
+  polymorphic value are compiled once and used at types no copy can be
+  made for, and still call a function at the wrong parameter count
+  when such a type is a function type: a local binding left polymorphic
+  (Q17), a hidden type without a class in the result of a function an
+  existential package carries (`data T = forall b. T (Int -> b) (b ->
+  String)`), and a higher-rank parameter used at a function type
+  (HASKDIFF.md, "Function-typed type variables"). (Fresh-eyes Q60;
+  GHC-goldened cases `function_values_shared_copies` and
+  `function_values_through_dictionaries`, each with a `_past_cap` twin
+  that prints the same lines above the specialization cap, and
+  `method_arrow_shape_ladder_past_the_limit_is_rejected`.)
+
 - **A top-level value that mentions its own name is stored like every
   other definition** (silent wrong output). For
 

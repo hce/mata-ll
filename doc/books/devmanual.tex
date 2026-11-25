@@ -384,7 +384,31 @@ concrete instance functions.
 A function keeps up to 17 specializations (\texttt{SPEC\_LIMIT} is 16, and
 the trip counts strictly more existing copies than that); at the 18th distinct
 instantiation the monomorphizer falls back to dictionary-passing: the function
-receives a Lua table of method implementations as a parameter.
+receives a Lua table of method implementations as a parameter.  A function
+without a class context has no dictionary form and falls back to its one
+generic copy.
+
+A function value is one Lua function with one parameter per arrow of its
+ground type, so a body that serves several types must agree with its users
+on the arrows of every type variable it can observe.  Such a variable is one
+in an \emph{arrow-exposed} position of the declared type
+(\texttt{exposes\_arrow}): the result of an arrow at any depth, or an
+argument of a data type that puts its parameter there
+(\texttt{tycon\_arrow\_params}; a type variable in head position exposes
+every argument).  A use that binds an exposed variable to a function type
+(\texttt{arity\_widening}) is served by a copy of the body at that
+\emph{arrow shape} (\texttt{arity\_shape}, \texttt{widening\_copy}) --- one
+per shape, not per type --- for a shared function, a dictionary-passing
+function and an instance method alike.  A dictionary cannot be copied per
+use, so it holds each method once per arrow shape the program reads it at
+(\texttt{method\_shapes}, \texttt{method\_shape}): the reading body, itself
+compiled at one shape, picks the field of the shape of its use, a static
+table holds the instance method specialized at that shape
+(\texttt{shape\_impl}) and a composed dictionary the instance's dictionary
+form compiled at it (\texttt{add\_shape\_dictform}).  A call into compiled
+code goes through no adapter (a runtime definition behind a field, such as
+the list's \texttt{map}, is adapted as at a direct use).  More than 17 shapes of one function or method is a compile error
+(a polymorphic recursion whose function type grows at every level).
 
 %----------------------------------------------------------------------
 \subsection{Demand Analysis (\texttt{mllc/src/demand.rs})}
