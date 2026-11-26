@@ -1,0 +1,40 @@
+(T (Just 1),T [True],T (Right 2),U (Just 1) [Just 2],R {rf = [Red], rn = -1})
+(False,False,False,True)
+(GT,True,GT,T [Green])
+(T (Just 2),U ["1","2"] (Just ["3"]),N [False])
+(W<Just 1>,True,GT,N (Just Red),True)
+<T [Red,Green]>
+GT
+T [Red] False GT R {rf = Just Red, rn = 1} False <T (Just Red)> (W<[Red]>,True,N [Red],N (Just Red))
+T ["s"] False GT R {rf = Just "s", rn = 1} False <T (Just "s")> (W<["s"]>,True,N ["s"],N (Just "s"))
+T (Just Red) U [Red] (Just [Red]) (True,GT) (GT,W<[Red]>,False,True)
+T (Just [[1]]) U [[[1]]] (Just [[[1]]]) (True,GT) (GT,W<[[[1]]]>,False,True)
+Just 1 | Just 1 | (EQ,True,Just 1)
+T T Just 1 | T (T (Just 1)) | (EQ,True,T (T (Just 1)))
+T T Just 2
+T [Red]
+T [[Red]]
+T [[[Red]]]
+T [[[[Red]]]]
+T [[[[[Red]]]]]
+T [[[[[[Red]]]]]]
+T [[[[[[[Red]]]]]]]
+T [[[[[[[[Red]]]]]]]]
+T [[[[[[[[[Red]]]]]]]]]
+T [[[[[[[[[[Red]]]]]]]]]]
+T [[[[[[[[[[[Red]]]]]]]]]]]
+T [[[[[[[[[[[[Red]]]]]]]]]]]]
+T [[[[[[[[[[[[[Red]]]]]]]]]]]]]
+T [[[[[[[[[[[[[[Red]]]]]]]]]]]]]]
+T [[[[[[[[[[[[[[[Red]]]]]]]]]]]]]]]
+T [[[[[[[[[[[[[[[[Red]]]]]]]]]]]]]]]]
+T [[[[[[[[[[[[[[[[[Red]]]]]]]]]]]]]]]]]
+T [[[[[[[[[[[[[[[[[[Red]]]]]]]]]]]]]]]]]]
+(T (Just [Red]),T (Just (Just Red)),T (Just ()),T (Just "s"),T (Just True),T (Just LT),T (Just 1))
+(True,False,True,False,True)
+(True,False,True,False)
+(True,False,True,False)
+(True,False,True,False,True)
+(LT,LT,LT,LT,LT,LT)
+(LT,LT,LT,LT,LT,LT)
+(LT,LT,LT,LT,LT,LT)

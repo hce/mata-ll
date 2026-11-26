@@ -1,0 +1,37 @@
+int: raised
+int-neg: raised
+integer: raised
+integer-neg: raised
+number: 1.5
+number-neg: raised
+bool: True
+string: "s"
+unit: ()
+list: [1]
+tuple: (1,True)
+nothing: Nothing
+just: raised
+ordering: LT
+left: raised
+enum: Red
+sum-nullary: SC
+sum-con: raised
+op-nullary: OpN
+op: raised
+rec-nullary: RN
+rec: raised
+newtype: raised
+param-nullary: BN
+param: raised
+written: V1
+dict-int: raised
+dict-enum: Green
+dict-con: raised
+dict-list: [BN,Box Red]
+some-enum: Green
+some-nullary: BN
+some-con: raised
+some-written: V2
+some-list: [Just Red]
+shows: RedSA 1
+value-undef: raised

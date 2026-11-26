@@ -44,6 +44,69 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **Derived instances are the instances GHC derives** (wrong results,
+  crashes and wrong rejections; review ids U1, U3, U16, U17, Q27, Q103,
+  Q104).
+  - *Derived Functor* (U3, U16). `data C a = C (a, a) Int deriving
+    (Functor)`: `fmap f (C undefined 3)` had a tuple field of two undefined
+    components where GHC's is an undefined tuple — the derive built the
+    tuple from projections of the unevaluated field; it is GHC's `case t
+    of (x, y) -> (f x, f y)` now. `data Cont a = Cont ((a -> Int) -> Int)
+    deriving (Functor)` was rejected with "GHC rejects this deriving for
+    the same reason"; GHC accepts it. The generator follows GHC's by field
+    shape and flips direction at every function argument, so only the bare
+    parameter under an odd number of them is refused. `data T f a = T (f
+    a) deriving (Functor)` had no context, and wherever its `fmap` was not
+    specialized (polymorphic recursion, the 17-type limit) it called an
+    unbound Lua global `fmap`: the derived fmap uses the class method at
+    each type constructor it maps through, the instance is `Functor f =>
+    Functor (T f)`, and a field type without a Functor instance is
+    reported at the declaration whether the instance is declared before
+    or after it.
+  - *Derived contexts* (U1's mechanism, Q27). The context of a derived
+    instance was "the class at every parameter that occurs in a field";
+    it is GHC's inference now — the class at every field type and every
+    superclass at the head, reduced through the instances of the program,
+    all derived contexts solved together. `data T a = T (Ph a) deriving
+    Show` over a phantom `Ph` shows at `T (Int -> Int)`; `data P a = P
+    deriving Show`: `print P` is no longer "ambiguous" (a type variable
+    that no constraint asks anything of is not ambiguous anywhere: the
+    check reads the constraint's residual, as GHC does). The value methods
+    `minBound`/`maxBound` of a parameterized product (U1) were already
+    right at 762b43a and are pinned in the dictionary-passing world.
+  - *Contexts at an applied type variable.* `data T f a = T (f a)
+    deriving (Show, Eq, Ord)` has GHC's context `Show (f a)`. It was
+    registered with the ill-kinded `Show f`: `show` worked when
+    specialized, `==` was refused at the use ("no instance 'Eq Maybe'"),
+    and a dictionary-passing body crashed in Lua. An instance context now
+    holds the class at a head variable applied to arguments, derived or
+    written (`instance Show (f a) => Show (T f a)`, under the Paterson
+    conditions), with one dictionary per constraint in the instance's
+    dictionary form. Two defects of the existing function contexts of that
+    form (`showT :: Show (f a) => …`) are fixed with it: a call from a
+    dictionary-passing body handed the callee the enclosing body's first
+    dictionary of the class, and `f a` at `f := []` reached dictionary
+    construction as an application of the list constructor ("cannot build
+    the 'Eq' dictionary for type '[] a'"). A derived context GHC does not
+    infer (`Show (f Int)`, `Show (f (Fix f))`) is rejected at the
+    declaration, as under GHC.
+  - *Newtypes* (U17). A newtype derived `Show`, `Eq` and `Ord` only. It
+    derives by the rules of a one-constructor `data` type: also `Bounded`,
+    `Functor`, `Generic`, and `ToJSON`/`FromJSON` as the wrapped type's
+    codec. Its derived `==`, `compare`, `<`… and `showsPrec` claimed to
+    evaluate their operands; matching a newtype constructor evaluates
+    nothing, so they are as strict as the wrapped type's methods and no
+    stricter. `Enum`, `LuaDict` and other classes on a newtype are rejected
+    with the true reason (GHC2021's GeneralizedNewtypeDeriving accepts
+    them; see HASKDIFF).
+  - *showsPrec* evaluates its precedence only where GHC's does: not for a
+    nullary constructor, `Bool`, `String`, a list, a tuple, `Nothing` or a
+    non-negative `Number` (`showsPrec undefined Red ""` is `"Red"`).
+  - *Empty types* (Q103, Q104). `deriving (LuaDict)` on a type without
+    constructors was accepted and meant nothing; it is rejected. The
+    derived `Show`/`Eq`/`Ord`/`Functor` methods of such a type were
+    already GHC's and are pinned.
+
 - **A `case` that no alternative matches fails, wherever the compiler
   puts it** (silent wrong result, or a crash far from the cause). For
 

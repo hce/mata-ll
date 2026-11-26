@@ -2379,7 +2379,11 @@ impl CodeGen {
                 // __mll_shows_prec(d, show(x), s): the precedence rule over
                 // the shape's typed show.
                 let show_ref = self.spec_ref(show);
-                let d = self.expr_ast(&args[0]);
+                // The precedence is a LAZY position: the rule reads it
+                // only where it could write a parenthesis, so it is
+                // handed over as it is, never forced here (a list's or a
+                // `Nothing`'s showsPrec does not evaluate it under GHC).
+                let d = self.arg_ast(&args[0], false);
                 let x = self.expr_ast(&args[1]);
                 let s = self.expr_ast(&args[2]);
                 Expr::call_named(

@@ -78,75 +78,52 @@ impl Checker {
         );
     }
 
-    /// The context of a derived instance of `class` at `T a b …` — GHC's
-    /// rule: the instance wants `class` at every field type, which for a
-    /// field over a parameter (`a`, `[a]`, `Maybe a`) simplifies to
-    /// `class v`; so `class v` for each type parameter that occurs in a
-    /// field type, in parameter order, and nothing for a phantom parameter
-    /// (`data Tagged t = Tagged Int` at `Tagged Meters` needs no `Show
-    /// Meters`). The one rule for what a derived instance demands: the
-    /// solver reads it like a written context (`instance_context_demands`)
-    /// and the monomorphizer builds the instance's dictionary form from it.
-    fn derived_context(
-        &self,
-        class: &str,
-        type_vars: &[String],
-        constructors: &[Constructor],
-    ) -> Vec<TyConstraint> {
-        let field_tys: Vec<Ty> = constructors.iter()
-            .flat_map(|c| self.derived_field_tys(c))
-            .collect();
-        type_vars.iter()
-            .filter(|v| field_tys.iter().any(|t| Self::ty_mentions_var(t, v)))
-            .map(|v| TyConstraint { class_name: class.to_string(), type_var: v.clone() })
-            .collect()
-    }
-
-    /// Register a derived instance with its context, and the context as the
-    /// declared function context (`fn_contexts`) of each of its method
-    /// functions — the record a written instance's methods get from
-    /// `check_instance`, and what the monomorphizer's dictionary-passing
-    /// fallback builds a method's dictionary parameters from when the
-    /// method itself passes the specialization limit (T2).
+    /// Register a derived instance. Its context starts EMPTY and is
+    /// inferred in pass 4b (`infer_derived_contexts`), when the written
+    /// instances a field type may resolve through are registered too:
+    /// GHC's rule is that the instance wants the class at every type in
+    /// `demands`, and the context is what that simplifies to through the
+    /// instances — `Show a` for a field `a`, `[a]` or `Maybe a`, nothing
+    /// for a field `Proxy a` whose own instance asks nothing of `a`. The
+    /// inferred context is what the solver reads like a written one
+    /// (`instance_context_demands`), and it becomes the declared function
+    /// context (`fn_contexts`) of each method function — the record a
+    /// written instance's methods get from `check_instance`, and what the
+    /// monomorphizer builds the instance's dictionary form from (T2): a
+    /// method that is a VALUE of a parameterized type (`minBound :: P a`)
+    /// and a method that maps through a parameter (`fmap` over a field
+    /// `f a`) reach their field instances through it and through nothing
+    /// else.
     ///
-    /// `type_name` and `fields` feed the instance's deferred checks
+    /// `type_name` and `demands` feed the instance's deferred checks
     /// (`DerivedObligation`): the superclass requirement every derived
     /// instance has, and the per-field requirement of the structural
-    /// derives (`fields` empty for the others). The check itself waits for
-    /// pass 4b (`check_derived_obligations`), when the written instances
-    /// a derived one may lean on are registered too.
+    /// derives (`demands` empty for the others).
     fn register_derived_instance(
         &mut self,
         class_name: String,
         target_type: Ty,
         method_fns: HashMap<String, String>,
-        context: Vec<TyConstraint>,
         type_name: &str,
-        fields: Vec<(String, Ty)>,
+        demands: Vec<DerivedDemand>,
     ) {
+        let mut fns: Vec<String> = method_fns.values().cloned().collect();
+        fns.sort();
+        fns.dedup();
         self.derived_obligations.push(DerivedObligation {
             class: class_name.clone(),
             target: target_type.clone(),
-            context: context.clone(),
             type_name: type_name.to_string(),
             decl_idx: self.cur_decl_idx,
-            fields,
+            demands,
+            method_fns: fns,
         });
-        if !context.is_empty() {
-            let declared: Vec<(String, Ty)> = context.iter().map(|c| (
-                c.class_name.clone(),
-                Ty::Var(TyVar { name: c.type_var.clone(), id: u32::MAX }),
-            )).collect();
-            for mangled in method_fns.values() {
-                self.fn_contexts.insert(mangled.clone(),
-                    FnContext { declared: declared.clone(), ..FnContext::default() });
-            }
-        }
         self.register_instance(InstanceInfo {
             class_name,
             target_type,
             method_fns,
-            context: Some(context),
+            context: Some(vec![]),
+            applied: vec![],
             derived: true,
         });
     }
@@ -260,12 +237,16 @@ impl Checker {
         }
     }
 
-    /// Every (constructor, field type) a structural derive walks — what
-    /// the derived instance demands the class of (GHC: "arising from the
-    /// first field of 'P' (type 'A')"), checked by `DerivedObligation`.
-    fn derived_field_obligations(&self, constructors: &[Constructor]) -> Vec<(String, Ty)> {
+    /// Every field a structural derive walks, as the requirement it makes
+    /// of the field's type — the derived class at that type (GHC: "arising
+    /// from the first field of 'P' (type 'A')"), see `DerivedObligation`.
+    fn derived_field_demands(&self, constructors: &[Constructor]) -> Vec<DerivedDemand> {
         constructors.iter()
-            .flat_map(|c| self.derived_field_tys(c).into_iter().map(move |t| (c.name.clone(), t)))
+            .flat_map(|c| self.derived_field_tys(c).into_iter().map(move |t| DerivedDemand {
+                con: c.name.clone(),
+                field_ty: t.clone(),
+                at: t,
+            }))
             .collect()
     }
 
@@ -339,6 +320,20 @@ impl Checker {
         // degenerate one-variant case. Ordering (`Ord`/`Enum`/`Bounded`) still
         // follows declaration order; the tag is boundary-only.
         // Nullary AS REGISTERED (derived_is_nullary), not as parsed.
+        // A type without constructors has nothing to lay out: LuaDict
+        // names the Lua form of each constructor — one string per nullary
+        // constructor, one table for a record — and no value of this type
+        // can cross the boundary in either direction (a host string would
+        // have no constructor to become). "Every constructor is nullary"
+        // holds of it vacuously, which registered it as a string enum
+        // with no strings (Q103); refused like its Generic and JSON
+        // derives.
+        if constructors.is_empty() {
+            reject(self,
+                "a type with no constructors has no Lua form".to_string(),
+                "LuaDict gives each constructor its form at the Lua boundary (a string for a nullary constructor, a table keyed by field name for a record), and this type has none: no value of it can be passed to the host or received from it. LuaDict is a mata-ll deriving with no GHC counterpart.");
+            return;
+        }
         let all_nullary = constructors.iter().all(|c| self.derived_is_nullary(c));
         if all_nullary {
             // The effective tags become the wire values, so — exactly like the
@@ -736,17 +731,20 @@ impl Checker {
             specialized: false,
             spec_origin: None,
             dict_params: vec![],
-            // Strict in all three: the precedence is compared, the value
-            // shown (a derived show matches on it), the tail concatenated.
-            derived_strict: true,
+            // No claim: the value is shown and the tail concatenated on
+            // every path, but the precedence is read only where a
+            // parenthesis could be written — GHC's `showsPrec d Red` has
+            // no `showParen` and never looks at `d` — so the analysis
+            // reads the row off the body (the runtime rule's own row, and
+            // the `d > p` of an operator constructor's alternative).
+            derived_strict: false,
         };
 
         // Register the instance
         let mut method_fns = HashMap::new();
         method_fns.insert("show".to_string(), mangled.clone());
         method_fns.insert("showsPrec".to_string(), shows_prec_mangled);
-        let context = self.derived_context("Show", type_vars, constructors);
-        self.register_derived_instance("Show".to_string(), result_type.clone(), method_fns, context, type_name, self.derived_field_obligations(constructors));
+        self.register_derived_instance("Show".to_string(), result_type.clone(), method_fns, type_name, self.derived_field_demands(constructors));
 
         vec![TFunction {
             name: mangled,
@@ -934,8 +932,7 @@ impl Checker {
         let mut method_fns = HashMap::new();
         method_fns.insert("==".to_string(), mangled.clone());
         method_fns.insert("/=".to_string(), ne_mangled);
-        let context = self.derived_context("Eq", type_vars, constructors);
-        self.register_derived_instance("Eq".to_string(), result_type.clone(), method_fns, context, type_name, self.derived_field_obligations(constructors));
+        self.register_derived_instance("Eq".to_string(), result_type.clone(), method_fns, type_name, self.derived_field_demands(constructors));
 
         vec![TFunction {
             name: mangled,
@@ -1276,8 +1273,7 @@ impl Checker {
         method_fns.insert("compare".to_string(), minted("ord_compare_", type_name));
         method_fns.insert("max".to_string(), minted("ord_max_", type_name));
         method_fns.insert("min".to_string(), minted("ord_min_", type_name));
-        let context = self.derived_context("Ord", type_vars, constructors);
-        self.register_derived_instance("Ord".to_string(), result_type, method_fns, context, type_name, self.derived_field_obligations(constructors));
+        self.register_derived_instance("Ord".to_string(), result_type, method_fns, type_name, self.derived_field_demands(constructors));
 
         functions
     }
@@ -1726,7 +1722,7 @@ impl Checker {
         method_fns.insert("enumFromTo".to_string(), enum_from_to_name);
         method_fns.insert("enumFromThenTo".to_string(), enum_from_then_to_name);
         // An enumeration has no fields, so the derived context is empty.
-        self.register_derived_instance("Enum".to_string(), result_type, method_fns, vec![], type_name, vec![]);
+        self.register_derived_instance("Enum".to_string(), result_type, method_fns, type_name, vec![]);
 
         functions
     }
@@ -1786,8 +1782,7 @@ impl Checker {
             let mut method_fns = HashMap::new();
             method_fns.insert("minBound".to_string(), minted("minBound", type_name));
             method_fns.insert("maxBound".to_string(), minted("maxBound", type_name));
-            let context = self.derived_context("Bounded", type_vars, constructors);
-            self.register_derived_instance("Bounded".to_string(), result_type, method_fns, context, type_name, field_tys.iter().map(|t| (con_key.clone(), t.clone())).collect());
+            self.register_derived_instance("Bounded".to_string(), result_type, method_fns, type_name, self.derived_field_demands(constructors));
             return functions;
         }
         if !is_enum || constructors.is_empty() {
@@ -1846,7 +1841,7 @@ impl Checker {
         method_fns.insert("minBound".to_string(), min_name);
         method_fns.insert("maxBound".to_string(), max_name);
         // An enumeration has no fields, so the derived context is empty.
-        self.register_derived_instance("Bounded".to_string(), result_type, method_fns, vec![], type_name, vec![]);
+        self.register_derived_instance("Bounded".to_string(), result_type, method_fns, type_name, vec![]);
 
         functions
     }
@@ -1866,239 +1861,197 @@ impl Checker {
         }
     }
 
-    /// Generate the expression that maps a field VALUE through the functor
-    /// function — recursing structurally, GHC-style, so the function reaches
-    /// every occurrence of the class variable no matter how deeply nested
-    /// (`Maybe [a]` maps the list's elements, `[Rose a]` maps each subtree,
-    /// tuples map their relevant components, and a covariant function field
-    /// `Int -> a` post-composes). Positions a Functor cannot map — the class
-    /// variable in a function ARGUMENT (contravariant) or in a non-last
-    /// argument of a type constructor — are reported as errors, exactly the
-    /// cases GHC's DeriveFunctor rejects.
+    /// `ty` with the type variable named `var` replaced by `with` — the
+    /// type a derived `fmap` gives a field once its elements are mapped.
+    fn replace_ty_var(ty: &Ty, var: &str, with: &Ty) -> Ty {
+        let go = |t: &Ty| Self::replace_ty_var(t, var, with);
+        match ty {
+            Ty::Var(tv) if tv.name == var => with.clone(),
+            Ty::Var(_) | Ty::Con(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => ty.clone(),
+            Ty::Arrow(a, b, m) => Ty::Arrow(Box::new(go(a)), Box::new(go(b)), m.clone()),
+            Ty::App(a, b) => Ty::App(Box::new(go(a)), Box::new(go(b))),
+            Ty::List(a) => Ty::List(Box::new(go(a))),
+            Ty::IO(a) => Ty::IO(Box::new(go(a))),
+            Ty::LuaIO(x, a) => Ty::LuaIO(x.clone(), Box::new(go(a))),
+            // A quantifier that rebinds the name hides it.
+            Ty::Forall(v, _) if v.name == var => ty.clone(),
+            Ty::Forall(v, a) => Ty::Forall(v.clone(), Box::new(go(a))),
+            Ty::Tuple(es) => Ty::Tuple(es.iter().map(go).collect()),
+        }
+    }
+
+    /// The expression that maps `value`, a field (or a part of one) of
+    /// type `ty`, through the functor function `_f :: a -> b` — GHC's
+    /// derived `fmap`, shape by shape (GHC.Tc.Deriv.Functor):
     ///
-    /// `value` must be a pure, cheaply duplicable expression (a variable or a
-    /// projection of one); tuple fields duplicate it per component.
+    ///   * a type without the parameter: the value itself;
+    ///   * the parameter: `_f value`;
+    ///   * a tuple: `case value of (y1, …, yn) -> (map y1, …, map yn)` —
+    ///     a `case`, so the mapped field is as defined as the tuple is
+    ///     (`fmap f (C undefined)` has an undefined tuple field; built
+    ///     from projections it was a tuple of two undefined components);
+    ///   * a function `s -> t`: `\b -> map_t (value (comap_s b))` — the
+    ///     result mapped as it is, the argument mapped the OTHER way;
+    ///   * a type constructor applied to the parameter in its last
+    ///     argument (`[t]`, `Maybe t`, `T x t`, `f t`): `fmap (\y -> map
+    ///     y) value` with the class method at that constructor, which
+    ///     `demands` records — the instance the derived one needs.
+    ///
+    /// `contra` is the direction: false maps `ty` over `a` to `ty` over
+    /// `b`, true maps it BACK (`ty` over `b` to `ty` over `a`), which is
+    /// what the argument of a function needs. The direction flips at every
+    /// function argument and nowhere else, so an occurrence under an even
+    /// number of them is mapped forwards again (`(a -> Int) -> Int` hands
+    /// its consumer `k . f`); mapping backwards is every shape above
+    /// unchanged except the parameter itself, which `_f` cannot take back
+    /// — the one occurrence no Functor exists for, and the one GHC
+    /// rejects ("must not use the type variable in a function argument").
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn functor_map_value(
         &self,
-        field_ty: &Ty,
-        last_var: &str,
-        value: TExpr,
+        ty: &Ty,
+        a: &str,
         b_ty: &Ty,
+        value: TExpr,
+        contra: bool,
         fresh: &mut usize,
+        demands: &mut Vec<Ty>,
     ) -> Result<TExpr, String> {
-        if !Self::ty_mentions_var(field_ty, last_var) {
-            // No occurrence of the functor parameter → pass through.
+        if !Self::ty_mentions_var(ty, a) {
             return Ok(value);
         }
-        match field_ty {
-            Ty::Var(tv) if tv.name == last_var => {
-                // The field IS the functor parameter → apply _f.
-                Ok(TExpr::new(
-                    TExprKind::App(
-                        Box::new(TExpr::new(
-                            TExprKind::Var("_f".to_string()),
-                            Ty::arrow(field_ty.clone(), b_ty.clone()),
-                        )),
-                        Box::new(value),
-                    ),
-                    b_ty.clone(),
-                ))
-            }
-            Ty::Var(_) => Ok(value),
+        // The type of a part before and after mapping, in this direction.
+        let over_b = |t: &Ty| Self::replace_ty_var(t, a, b_ty);
+        let from = |t: &Ty, contra: bool| if contra { over_b(t) } else { t.clone() };
+        let to = |t: &Ty, contra: bool| if contra { t.clone() } else { over_b(t) };
+        let a_ty = Ty::Var(TyVar { name: a.to_string(), id: u32::MAX });
+        let f_var = || TExpr::new(
+            TExprKind::Var("_f".to_string()),
+            Ty::arrow(a_ty.clone(), b_ty.clone()),
+        );
+        match ty {
+            Ty::Var(_) if contra => Err(format!(
+                "the type variable '{a}' appears in the argument of a function field. \
+                 fmap can only transform values a structure CONTAINS (or hands to a \
+                 consumer it is given); here it would have to transform values the \
+                 structure CONSUMES, running the mapping backwards. GHC rejects this \
+                 deriving for the same reason"
+            )),
+            Ty::Var(_) => Ok(TExpr::new(
+                TExprKind::App(Box::new(f_var()), Box::new(value)),
+                b_ty.clone(),
+            )),
             Ty::Tuple(elems) => {
-                // Map each component that mentions the variable; the others
-                // pass through. Components are reached by projection.
+                *fresh += 1;
+                let n = *fresh;
+                let names: Vec<String> = (0..elems.len()).map(|i| format!("_t{n}_{i}")).collect();
                 let mut mapped = Vec::new();
-                for (i, ety) in elems.iter().enumerate() {
-                    let proj = TExpr::new(
-                        TExprKind::SpecCall {
-                            original: format!("_t_{}", i),
-                            specialized: SpecKind::TupGet(i + 1),
-                            args: vec![value.clone()],
-                        },
-                        ety.clone(),
-                    );
-                    mapped.push(self.functor_map_value(ety, last_var, proj, b_ty, fresh)?);
+                for (name, ety) in names.iter().zip(elems) {
+                    let part = TExpr::new(TExprKind::Var(name.clone()), from(ety, contra));
+                    mapped.push(self.functor_map_value(ety, a, b_ty, part, contra, fresh, demands)?);
                 }
-                Ok(TExpr::new(TExprKind::Tuple(mapped), field_ty.clone()))
+                let result_ty = to(ty, contra);
+                Ok(TExpr::new(
+                    TExprKind::Case {
+                        scrutinee: Box::new(value),
+                        branches: vec![TCaseBranch {
+                            pattern: TPattern::Tuple(names.iter().zip(elems)
+                                .map(|(name, ety)| TPattern::Var(name.clone(), from(ety, contra)))
+                                .collect()),
+                            guards: vec![],
+                            body: Some(TExpr::new(TExprKind::Tuple(mapped), result_ty.clone())),
+                        }],
+                    },
+                    result_ty,
+                ))
             }
             Ty::Arrow(arg, res, _) => {
-                if Self::ty_mentions_var(arg, last_var) {
-                    // Contravariant occurrence: fmap would have to transform
-                    // the function's ARGUMENT backwards, which no Functor can.
-                    return Err(format!(
-                        "the type variable '{}' appears in the argument of a function \
-                         field ({}). fmap can only transform values a structure \
-                         CONTAINS; here it would have to transform values the field \
-                         CONSUMES, running the mapping backwards. GHC rejects this \
-                         deriving for the same reason",
-                        last_var, field_ty
-                    ));
-                }
-                // Covariant function field (`Int -> a`): post-compose.
                 *fresh += 1;
-                let g_name = format!("_g{}", fresh);
-                let x_name = format!("_x{}", fresh);
+                let b_name = format!("_b{}", fresh);
+                // The mapped function's parameter is the argument AFTER
+                // mapping; the original function wants it before.
+                let param_ty = from(arg, !contra);
+                let param = TExpr::new(TExprKind::Var(b_name.clone()), param_ty.clone());
+                let arg_back = self.functor_map_value(arg, a, b_ty, param, !contra, fresh, demands)?;
                 let applied = TExpr::new(
-                    TExprKind::App(
-                        Box::new(TExpr::new(TExprKind::Var(g_name.clone()), field_ty.clone())),
-                        Box::new(TExpr::new(TExprKind::Var(x_name.clone()), (**arg).clone())),
-                    ),
-                    (**res).clone(),
+                    TExprKind::App(Box::new(value), Box::new(arg_back)),
+                    from(res, contra),
                 );
-                let mapped_res = self.functor_map_value(res, last_var, applied, b_ty, fresh)?;
-                let inner = TExpr::new(
-                    TExprKind::Lambda {
-                        params: vec![(x_name, (**arg).clone())],
-                        body: Box::new(mapped_res),
-                    },
-                    field_ty.clone(),
-                );
-                let wrap = TExpr::new(
-                    TExprKind::Lambda {
-                        params: vec![(g_name, field_ty.clone())],
-                        body: Box::new(inner),
-                    },
-                    Ty::arrow(field_ty.clone(), field_ty.clone()),
-                );
+                let body = self.functor_map_value(res, a, b_ty, applied, contra, fresh, demands)?;
                 Ok(TExpr::new(
-                    TExprKind::App(Box::new(wrap), Box::new(value)),
-                    field_ty.clone(),
+                    TExprKind::Lambda { params: vec![(b_name, param_ty)], body: Box::new(body) },
+                    to(ty, contra),
                 ))
             }
-            Ty::List(elem) | Ty::IO(elem) => {
-                self.functor_map_container(field_ty, elem, last_var, value, b_ty, fresh)
-            }
-            Ty::App(_, _) => {
-                // Peel the application spine: every occurrence of the class
-                // variable must be inside the LAST argument (GHC's rule) —
-                // fmap for the head container only reaches that position.
-                let mut head = field_ty;
-                let mut args: Vec<&Ty> = Vec::new();
-                while let Ty::App(f, a) = head {
-                    args.push(a.as_ref());
-                    head = f.as_ref();
-                }
-                args.reverse();
-                if Self::ty_mentions_var(head, last_var)
-                    || args[..args.len() - 1].iter().any(|a| Self::ty_mentions_var(a, last_var))
-                {
+            Ty::List(_) | Ty::IO(_) | Ty::App(_, _) => {
+                // The constructor mapped through and its last argument:
+                // `[] t`, `IO t`, `T x t`, `f t`. Every occurrence of the
+                // parameter must be inside that argument (GHC's rule) —
+                // the constructor's fmap reaches nothing else.
+                let (ctor, elem) = match ty {
+                    Ty::List(e) => (Ty::Con("[]".to_string()), e.as_ref()),
+                    Ty::IO(e) => (Ty::Con("IO".to_string()), e.as_ref()),
+                    Ty::App(f, e) => ((**f).clone(), e.as_ref()),
+                    _ => unreachable!(),
+                };
+                if Self::ty_mentions_var(&ctor, a) {
                     return Err(format!(
-                        "the type variable '{}' is used in a position other than the \
-                         last argument of '{}'. fmap can only map over a type \
+                        "the type variable '{a}' is used in a position other than the \
+                         last argument of '{ty}'. fmap can only map over a type \
                          constructor's last argument, so no lawful Functor exists for \
-                         this shape. GHC rejects this deriving for the same reason",
-                        last_var, field_ty
+                         this shape. GHC rejects this deriving for the same reason"
                     ));
                 }
-                let elem = *args.last().unwrap();
-                self.functor_map_container(field_ty, elem, last_var, value, b_ty, fresh)
+                let (e_from, e_to) = (from(elem, contra), to(elem, contra));
+                let mapper = if matches!(elem, Ty::Var(_)) && !contra {
+                    f_var()
+                } else {
+                    *fresh += 1;
+                    let y_name = format!("_y{}", fresh);
+                    let y = TExpr::new(TExprKind::Var(y_name.clone()), e_from.clone());
+                    let mapped = self.functor_map_value(elem, a, b_ty, y, contra, fresh, demands)?;
+                    TExpr::new(
+                        TExprKind::Lambda { params: vec![(y_name, e_from.clone())], body: Box::new(mapped) },
+                        Ty::arrow(e_from.clone(), e_to.clone()),
+                    )
+                };
+                demands.push(ctor);
+                let (c_from, c_to) = (from(ty, contra), to(ty, contra));
+                // The class method at the constructor's type: the
+                // monomorphizer resolves it to the constructor's instance,
+                // and inside this instance's dictionary form to the
+                // dictionary the derived context provides for a parameter
+                // `f` — as it resolves every other derived method's use of
+                // its class at a field type.
+                let fmap_f = TExpr::new(
+                    TExprKind::App(
+                        Box::new(TExpr::new(
+                            TExprKind::Var("fmap".to_string()),
+                            Ty::fun(&[Ty::arrow(e_from, e_to), c_from.clone()], c_to.clone()),
+                        )),
+                        Box::new(mapper),
+                    ),
+                    Ty::arrow(c_from, c_to.clone()),
+                );
+                Ok(TExpr::new(
+                    TExprKind::App(Box::new(fmap_f), Box::new(value)),
+                    c_to,
+                ))
             }
             _ => Err(format!(
-                "the type variable '{}' occurs in a field of shape '{}' that \
-                 fmap cannot map over",
-                last_var, field_ty
+                "the type variable '{a}' occurs in a part of shape '{ty}' that fmap \
+                 cannot map over"
             )),
         }
     }
 
-    /// Map over a container field (`[u]`, `Maybe u`, `Tree u`, `IO u`): apply
-    /// the container's fmap (resolved at derive time) to the mapping function
-    /// for the ELEMENT type — `_f` itself when the element is the class
-    /// variable, a recursive mapping lambda otherwise (this is what makes
-    /// `Maybe [a]` and `[Rose a]` map every level, where the old single-level
-    /// code applied `_f` to the whole inner structure).
-    #[allow(clippy::too_many_arguments)]
-    fn functor_map_container(
-        &self,
-        container_ty: &Ty,
-        elem_ty: &Ty,
-        last_var: &str,
-        value: TExpr,
-        b_ty: &Ty,
-        fresh: &mut usize,
-    ) -> Result<TExpr, String> {
-        let a_ty = Ty::Var(TyVar { name: last_var.to_string(), id: u32::MAX });
-        let mapper = if matches!(elem_ty, Ty::Var(tv) if tv.name == last_var) {
-            TExpr::new(
-                TExprKind::Var("_f".to_string()),
-                Ty::arrow(a_ty.clone(), b_ty.clone()),
-            )
-        } else {
-            *fresh += 1;
-            let e_name = format!("_e{}", fresh);
-            let e_var = TExpr::new(TExprKind::Var(e_name.clone()), elem_ty.clone());
-            let mapped = self.functor_map_value(elem_ty, last_var, e_var, b_ty, fresh)?;
-            TExpr::new(
-                TExprKind::Lambda {
-                    params: vec![(e_name, elem_ty.clone())],
-                    body: Box::new(mapped),
-                },
-                Ty::arrow(elem_ty.clone(), elem_ty.clone()),
-            )
-        };
-        let fmap_resolved = self.resolve_functor_fmap(container_ty)?;
-        let fmap_f = TExpr::new(
-            TExprKind::App(
-                Box::new(TExpr::new(
-                    TExprKind::Var(fmap_resolved),
-                    Ty::arrow(
-                        Ty::arrow(a_ty, b_ty.clone()),
-                        Ty::arrow(container_ty.clone(), container_ty.clone()),
-                    ),
-                )),
-                Box::new(mapper),
-            ),
-            Ty::arrow(container_ty.clone(), container_ty.clone()),
-        );
-        Ok(TExpr::new(
-            TExprKind::App(Box::new(fmap_f), Box::new(value)),
-            container_ty.clone(),
-        ))
-    }
-
-    /// Resolve the concrete fmap function for a type constructor at derive
-    /// time: the registered Functor instance's method, or — for a container
-    /// whose instance is not registered YET (declared later in the module,
-    /// or mutually recursive with the deriving type; the deriving type
-    /// itself is the common case) — the name the prescan predicts it will
-    /// register (`functor_fmap_futures`). A container with no Functor
-    /// anywhere is an error: the old fallback substituted the DERIVING
-    /// type's own fmap, which destructured the inner container with the
-    /// outer type's constructor patterns.
-    pub(super) fn resolve_functor_fmap(&self, ty: &Ty) -> Result<String, String> {
-        // Only container-shaped types (a head constructor applied to at least
-        // one argument, or a list/IO) can have a Functor instance; a bare
-        // `Ty::Con` field is not mapped over.
-        let tc_name = match ty {
-            Ty::List(_) | Ty::IO(_) | Ty::App(_, _) => InstHead::of(ty),
-            _ => None,
-        };
-        if let Some(tc) = tc_name {
-            let key = ("Functor".to_string(), tc);
-            if let Some(inst) = self.instances.get(&key)
-                && let Some(name) = inst.method_fns.get("fmap") {
-                    return Ok(name.clone());
-                }
-            if let ("Functor", InstHead::Con(n)) = (key.0.as_str(), &key.1)
-                && let Some(predicted) = self.functor_fmap_futures.get(n) {
-                    return Ok(predicted.clone());
-                }
-            return Err(format!(
-                "the field type '{}' has no Functor instance, so fmap cannot \
-                 map through it. Derive or declare 'Functor {}' (GHC needs \
-                 the same instance for this deriving)",
-                ty, key.1
-            ));
-        }
-        // Fallback: use generic fmap (will need monomorphizer resolution)
-        Ok("fmap".to_string())
-    }
-
-    /// Generate `fmap` for a data type.
-    /// For `data T a = C1 f1 f2 | C2 g1`, generates:
-    /// `fmap_T f (C1 x0 x1) = C1 (map x0) (map x1)`
-    /// where `map` applies `f` to fields mentioning the last type variable.
+    /// Generate `fmap` for a data type: for `data T p a = C1 s t | C2 u`,
+    /// `fmap_T _f (C1 x0 x1) = C1 (map x0) (map x1)`, where `map` is
+    /// `functor_map_value` at the field's type over the LAST type
+    /// parameter. The instance is `Functor (T p)`; what it needs of `p`
+    /// (and of every other type constructor a field maps through) is
+    /// recorded as its demands, from which the context is inferred —
+    /// `Functor f` for `data T f a = T (f a)`.
     pub(super) fn derive_functor(
         &mut self,
         type_name: &str,
@@ -2106,9 +2059,12 @@ impl Checker {
         constructors: &[Constructor],
     ) -> Vec<TFunction> {
         if type_vars.is_empty() {
-            self.push_error_ctx(
-                DiagnosticKind::Other(format!("Cannot derive Functor for '{}' — it has no type parameters", type_name)),
-                format!("data {}", type_name),
+            self.reject_derive(
+                "Functor", type_name,
+                "it has no type parameters",
+                "a Functor maps over a type's last parameter (`fmap :: (a -> b) -> f a \
+                 -> f b`), and this type has none; GHC rejects this too (\"Class \
+                 'Functor' expects an argument of kind '* -> *'\")",
             );
             return vec![];
         }
@@ -2121,30 +2077,22 @@ impl Checker {
 
         let a_tv = TyVar { name: last_tv_name.clone(), id: u32::MAX };
         let b_tv = TyVar { name: "__b".to_string(), id: u32::MAX };
+        let b_ty = Ty::Var(b_tv.clone());
 
-        // Build T a (input type)
-        let input_type = tvars.iter().fold(
+        // `T p… a` (input), `T p… b` (output) and the instance head `T p…`.
+        let head_type = tvars[..tvars.len() - 1].iter().fold(
             Ty::Con(type_name.to_string()),
             |acc, tv| Ty::app(acc, Ty::Var(tv.clone())),
         );
+        let input_type = Ty::app(head_type.clone(), Ty::Var(a_tv.clone()));
+        let output_type = Ty::app(head_type.clone(), b_ty.clone());
 
-        // Build T b (output type) — last type var replaced with __b
-        let output_type = tvars.iter().fold(
-            Ty::Con(type_name.to_string()),
-            |acc, tv| {
-                if tv.name == last_tv_name {
-                    Ty::app(acc, Ty::Var(b_tv.clone()))
-                } else {
-                    Ty::app(acc, Ty::Var(tv.clone()))
-                }
-            },
-        );
-
-        let f_ty = Ty::arrow(Ty::Var(a_tv.clone()), Ty::Var(b_tv.clone()));
+        let f_ty = Ty::arrow(Ty::Var(a_tv.clone()), b_ty.clone());
         let fn_ty = Ty::fun(&[f_ty.clone(), input_type.clone()], output_type.clone());
 
         let mangled = minted("fmap", type_name);
 
+        let mut demands: Vec<DerivedDemand> = Vec::new();
         let mut clauses = Vec::new();
         if constructors.is_empty() {
             // `data Proxy a deriving Functor`: GHC's `fmap _ z = case z of {}`.
@@ -2156,47 +2104,52 @@ impl Checker {
         for con in constructors {
             let con_key = con.name.clone();
             let field_tys = self.derived_field_tys(con);
-            let field_count = field_tys.len();
 
-            let param_names: Vec<String> = (0..field_count)
+            let param_names: Vec<String> = (0..field_tys.len())
                 .map(|i| format!("_x{}", i))
                 .collect();
 
             // Pattern: _f (Con x0 x1 ...)
             let patterns = vec![
                 TPattern::Var("_f".to_string(), f_ty.clone()),
-                TPattern::ctor(con_key.clone(), param_names.iter().enumerate().map(|(i, n)| {
-                    let ty = field_tys.get(i).cloned().unwrap_or(Ty::Unit);
-                    TPattern::Var(n.clone(), ty)
-                }).collect()),
+                TPattern::ctor(con_key.clone(), param_names.iter().zip(&field_tys)
+                    .map(|(n, ty)| TPattern::Var(n.clone(), ty.clone()))
+                    .collect()),
             ];
 
             // Body: Con (mapped_x0) (mapped_x1) ...
             let mut body = TExpr::new(
-                TExprKind::Con(con_key),
+                TExprKind::Con(con_key.clone()),
                 output_type.clone(),
             );
 
-            let b_ty_val = Ty::Var(b_tv.clone());
             let mut fresh = 0usize;
-            for (i, pname) in param_names.iter().enumerate() {
-                let field_ty = field_tys.get(i).cloned().unwrap_or(Ty::Unit);
+            for (pname, field_ty) in param_names.iter().zip(&field_tys) {
                 let value = TExpr::new(TExprKind::Var(pname.clone()), field_ty.clone());
+                let mut through: Vec<Ty> = Vec::new();
                 let mapped = match self.functor_map_value(
-                    &field_ty, &last_tv_name, value, &b_ty_val, &mut fresh,
+                    field_ty, &last_tv_name, &b_ty, value, false, &mut fresh, &mut through,
                 ) {
                     Ok(m) => m,
                     Err(reason) => {
-                        self.push_error_ctx(
-                            DiagnosticKind::Other(format!(
-                                "Cannot derive 'Functor' for '{}': {}",
-                                type_name, reason
-                            )),
-                            format!("data {}", type_name),
+                        self.reject_derive(
+                            "Functor", type_name,
+                            &format!(
+                                "in the field of type '{}' of constructor '{}', {}",
+                                field_ty, self.source_name(&con.name), reason
+                            ),
+                            "a derived fmap rebuilds each constructor with the function \
+                             applied wherever the last type parameter occurs; write the \
+                             instance by hand if this type has a mapping of its own",
                         );
                         return vec![];
                     }
                 };
+                demands.extend(through.into_iter().map(|at| DerivedDemand {
+                    con: con_key.clone(),
+                    field_ty: field_ty.clone(),
+                    at,
+                }));
                 body = TExpr::new(
                     TExprKind::App(Box::new(body), Box::new(mapped)),
                     output_type.clone(),
@@ -2212,16 +2165,13 @@ impl Checker {
             });
         }
 
-        // Register the Functor instance
+        // Register the Functor instance at `T p…`: the mapped parameter is
+        // not in the head, and what the head's own parameters must provide
+        // is inferred from the constructors the fields map through.
         let mut method_fns = HashMap::new();
         method_fns.insert("fmap".to_string(), mangled.clone());
         method_fns.insert("<$>".to_string(), mangled.clone());
-        // `instance Functor (T b …)`: the mapped parameter is not in the
-        // head, and the other parameters are carried through unchanged by
-        // the derived fmap (a field `f a` over a parameter `f` is not
-        // mappable here), so the context is empty — not `Functor b` for
-        // every parameter, which the structural rule would have asked.
-        self.register_derived_instance("Functor".to_string(), Ty::Con(type_name.to_string()), method_fns, vec![], type_name, vec![]);
+        self.register_derived_instance("Functor".to_string(), head_type, method_fns, type_name, demands);
 
         vec![TFunction {
             name: mangled,
@@ -2406,7 +2356,6 @@ impl Checker {
                 (gmethod(self, "datatypeName"), dt_fn),
                 (gmethod(self, "datatypeConCount"), dc_fn),
             ]),
-            vec![],
             type_name, vec![],
         );
 
@@ -2446,7 +2395,6 @@ impl Checker {
                     (gmethod(self, "conArity"), ca_fn),
                     (gmethod(self, "conIsRecord"), cr_fn),
                 ]),
-                vec![],
                 type_name, vec![],
             );
 
@@ -2462,7 +2410,6 @@ impl Checker {
                     self.library_class("Data.Generics", "Selector"),
                     Ty::Con(s_marker.clone()),
                     HashMap::from([(gmethod(self, "selName"), sn_fn)]),
-                    vec![],
                     type_name, vec![],
                 );
                 field_reps.push(s1_t(Ty::Con(s_marker.clone()), k1_t(fty.clone())));
@@ -2586,7 +2533,6 @@ impl Checker {
                 (gmethod(self, "from"), from_fn),
                 (gmethod(self, "to"), to_fn),
             ]),
-            vec![],
             type_name, vec![],
         );
 
@@ -3447,7 +3393,7 @@ impl Checker {
         // A codec derives for a type without parameters only
         // (`json_derive_preamble`), so the context is empty.
         self.register_derived_instance(
-            self.library_class("JSON", "FromJSON"), result_ty.clone(), method_fns, vec![], type_name, vec![]);
+            self.library_class("JSON", "FromJSON"), result_ty.clone(), method_fns, type_name, vec![]);
 
         vec![TFunction {
             name: mangled,
@@ -3678,7 +3624,7 @@ impl Checker {
         // A codec derives for a type without parameters only
         // (`json_derive_preamble`), so the context is empty.
         self.register_derived_instance(
-            self.library_class("JSON", "ToJSON"), result_ty.clone(), method_fns, vec![], type_name, vec![]);
+            self.library_class("JSON", "ToJSON"), result_ty.clone(), method_fns, type_name, vec![]);
 
         vec![TFunction {
             name: mangled,

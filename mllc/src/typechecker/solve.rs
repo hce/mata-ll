@@ -199,8 +199,9 @@ impl Checker {
                     // exact context (`instance Show a => Show (Tree a)` at
                     // `Tree X` demands precisely `Show X`, and a context-free
                     // one demands nothing), a derived instance GHC's derived
-                    // context (`derived_context`: the class at each parameter
-                    // that occurs in a field, nothing for a phantom one),
+                    // context (`infer_derived_contexts`: what the class at
+                    // each field type reduces to, nothing for a phantom
+                    // parameter),
                     // while a builtin instance registered without one
                     // (context: None) keeps the structural rule — every
                     // argument needs the class itself.
@@ -242,19 +243,34 @@ impl Checker {
         // is also "undecided", which keeps `s` tied to the constraint in
         // a let/where group (`constraint_bound_vars`) and pinned a where-
         // bound ST helper to the rank-2 skolem under `runST`.
-        if ctx.is_empty() {
+        if ctx.is_empty() && inst.applied.is_empty() {
             return Entailment::Demands { via: Some(inst), subs: vec![] };
         }
         match Self::match_instance_args(&inst.target_type, ty) {
-            Some(binds) => Entailment::Demands {
-                via: Some(inst),
-                subs: ctx.iter()
+            Some(binds) => {
+                let mut subs: Vec<(String, Ty)> = ctx.iter()
                     .filter_map(|c| binds.get(&c.type_var)
                         .map(|t| (c.class_name.clone(), t.clone())))
-                    .collect(),
-            },
+                    .collect();
+                // A constraint at an applied variable (`Show (f a)`) is
+                // demanded at the type the use makes of it: `Show (Maybe
+                // Int)` at `T Maybe Int`, and still `Show (g b)` — for the
+                // enclosing context to provide — at `T g b`.
+                subs.extend(inst.applied.iter()
+                    .map(|(class, arg)| (class.clone(), arg.subst_names(&binds))));
+                Entailment::Demands { via: Some(inst), subs }
+            }
             None => Entailment::Deferred,
         }
+    }
+
+    /// An instance context as source text: `Show a, Show (f a)`.
+    pub(super) fn show_instance_context(ctx: &[TyConstraint], applied: &[(String, Ty)]) -> String {
+        ctx.iter()
+            .map(|c| format!("{} {}", c.class_name, c.type_var))
+            .chain(applied.iter()
+                .map(|(class, arg)| format!("{} {}", class, crate::types::paren_ty(arg))))
+            .collect::<Vec<_>>().join(", ")
     }
 
     /// Does `class` have an instance for `ty`? Conservative: a deferred node
@@ -290,6 +306,7 @@ impl Checker {
     pub(super) fn entailed_under_givens(
         &self,
         givens: &[(String, String)],
+        applied: &[(String, Ty)],
         class: &str,
         ty: &Ty,
     ) -> Result<(), (String, Ty)> {
@@ -302,14 +319,38 @@ impl Checker {
                         .any(|(g, gv)| *gv == v.name && self.class_satisfies(g, class));
                     if provided { Ok(()) } else { Err((class.to_string(), ty.clone())) }
                 }
+                // A type variable applied to arguments (`Show (f a)`): no
+                // instance decides it, so only a given at exactly that
+                // type does — `Show (f a)` is not evidence for `Show (f
+                // Int)` (GHC: "Could not deduce (Show (f Int)) from the
+                // context: Show (f a)").
+                _ if Self::applied_var_head(ty).is_some() => {
+                    let provided = applied.iter()
+                        .any(|(g, gt)| gt == ty && self.class_satisfies(g, class));
+                    if provided { Ok(()) } else { Err((class.to_string(), ty.clone())) }
+                }
                 _ => Ok(()),
             },
             Entailment::Demands { subs, .. } => {
                 for (c, t) in &subs {
-                    self.entailed_under_givens(givens, c, t)?;
+                    self.entailed_under_givens(givens, applied, c, t)?;
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// The type variable at the head of an application (`f` of `f a b`);
+    /// `None` for every other type, a bare variable included.
+    pub(super) fn applied_var_head(ty: &Ty) -> Option<&TyVar> {
+        let Ty::App(..) = ty else { return None };
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f.as_ref();
+        }
+        match head {
+            Ty::Var(v) => Some(v),
+            _ => None,
         }
     }
 
@@ -347,9 +388,7 @@ impl Checker {
         let (c_class, bound) = subs.iter().find(|(c, t)| !self.has_instance(c, t))?;
         let here = match via.and_then(|inst| inst.context.as_ref().map(|ctx| (inst, ctx))) {
             Some((inst, ctx)) => {
-                let ctx_str = ctx.iter()
-                    .map(|c| format!("{} {}", c.class_name, c.type_var))
-                    .collect::<Vec<_>>().join(", ");
+                let ctx_str = Self::show_instance_context(ctx, &inst.applied);
                 format!(
                     "there is an instance '({}) => {} {}', but using it at '{}' needs '{} {}'",
                     ctx_str, inst.class_name, paren(&inst.target_type), ty,
@@ -468,7 +507,7 @@ impl Checker {
         out
     }
 
-    fn collect_constraint_bound_vars(&self, class: &str, ty: &Ty, out: &mut HashSet<TyVar>) {
+    pub(super) fn collect_constraint_bound_vars(&self, class: &str, ty: &Ty, out: &mut HashSet<TyVar>) {
         match self.entail_step(class, ty) {
             Entailment::Deferred => out.extend(ty.free_vars()),
             Entailment::Demands { subs, .. } => {
@@ -864,11 +903,12 @@ impl Checker {
         target_ty: &Ty,
         context: &[Constraint],
         report: bool,
-    ) -> Vec<TyConstraint> {
+    ) -> (Vec<TyConstraint>, Vec<(String, Ty)>) {
         let ty_str = format!("{}", target_ty);
         let head_vars: HashSet<String> =
             target_ty.free_vars().into_iter().map(|v| v.name).collect();
         let mut out = Vec::new();
+        let mut applied: Vec<(String, Ty)> = Vec::new();
         for c in context {
             let ctx_str = format!("instance {} {}", class_name, ty_str);
             if !self.classes.contains_key(&c.class_name) {
@@ -882,14 +922,84 @@ impl Checker {
             let var = match &c.type_arg {
                 Type::Var(v) => v.clone(),
                 other => {
+                    // A type variable of the head applied to arguments
+                    // (`Show (f a)`, `Show (f Int)`): nothing decides it
+                    // before the head's variables are bound, so it is a
+                    // constraint in its own right, carried beside the
+                    // `Class variable` ones (`InstanceInfo::applied`).
+                    let arg = self.ast_type_to_ty(other);
+                    let mut head = &arg;
+                    while let Ty::App(f, _) = head {
+                        head = f.as_ref();
+                    }
+                    let applied_var = matches!(arg, Ty::App(..))
+                        && matches!(head, Ty::Var(v) if head_vars.contains(&v.name));
+                    if applied_var {
+                        if let Some(stray) = arg.free_vars().into_iter()
+                            .find(|v| !head_vars.contains(&v.name))
+                        {
+                            if report {
+                                self.push_error_ctx(
+                                    DiagnosticKind::Other(format!(
+                                        "Constraint '{} {}' in the instance context mentions type variable '{}', which does not appear in the instance head '{}': a use of the instance could never determine what type '{}' is, so the constraint could never be satisfied",
+                                        c.class_name, crate::types::paren_ty(&arg), stray.name, ty_str, stray.name)),
+                                    ctx_str,
+                                );
+                            }
+                            continue;
+                        }
+                        // The Paterson conditions (what GHC asks of an
+                        // instance context without UndecidableInstances):
+                        // no variable occurs more often in the constraint
+                        // than in the head, and the constraint is smaller
+                        // than the head. They are what makes resolution
+                        // end: `Show (f (Fix f)) => Show (Fix f)` at `Fix
+                        // Maybe` asks `Show (Maybe (Fix Maybe))`, which
+                        // asks `Show (Fix Maybe)` again.
+                        fn size(ty: &Ty, vars: &mut HashMap<String, usize>) -> usize {
+                            match ty {
+                                Ty::Var(v) => { *vars.entry(v.name.clone()).or_default() += 1; 1 }
+                                Ty::App(f, a) => size(f, vars) + size(a, vars),
+                                Ty::Arrow(a, b, _) => 1 + size(a, vars) + size(b, vars),
+                                Ty::List(a) | Ty::IO(a) | Ty::LuaIO(_, a) | Ty::Forall(_, a) => 1 + size(a, vars),
+                                Ty::Tuple(es) => 1 + es.iter().map(|e| size(e, vars)).sum::<usize>(),
+                                Ty::Con(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => 1,
+                            }
+                        }
+                        let (mut in_arg, mut in_head) = (HashMap::new(), HashMap::new());
+                        let (arg_size, head_size) = (size(&arg, &mut in_arg), size(target_ty, &mut in_head));
+                        let repeated = in_arg.iter()
+                            .find(|(v, n)| **n > in_head.get(*v).copied().unwrap_or(0))
+                            .map(|(v, _)| v.clone());
+                        if repeated.is_some() || arg_size >= head_size {
+                            if report {
+                                let why = match repeated {
+                                    Some(v) => format!("the type variable '{}' occurs more often in it than in the instance head '{}'", v, ty_str),
+                                    None => format!("it is not smaller than the instance head '{}'", ty_str),
+                                };
+                                self.push_error_ctx_note(
+                                    DiagnosticKind::Other(format!(
+                                        "Constraint '{} {}' in the instance context cannot be used: {}, so resolving the instance at a type could ask for the same instance again without end",
+                                        c.class_name, crate::types::paren_ty(&arg), why)),
+                                    ctx_str,
+                                    "these are Haskell's conditions on instance contexts (the Paterson conditions); GHC lifts them with UndecidableInstances, which mata-ll does not have.",
+                                );
+                            }
+                            continue;
+                        }
+                        if !applied.iter().any(|(k, t)| *k == c.class_name && *t == arg) {
+                            applied.push((c.class_name.clone(), arg));
+                        }
+                        continue;
+                    }
                     if report {
-                        let shown = crate::types::paren_ty(&self.ast_type_to_ty(other));
+                        let shown = crate::types::paren_ty(&arg);
                         self.push_error_ctx_note(
                             DiagnosticKind::Other(format!(
-                                "Constraint '{} {}' in the instance context must apply the class to a plain type variable: the context names which of the instance head's type variables need their own instance, so a compound type has nothing to attach to here",
+                                "Constraint '{} {}' in the instance context must apply the class to a type variable of the instance head, bare (`C a`) or applied to arguments (`C (f a)`): a constraint at a concrete type constructor is decided by that constructor's own instance, which leaves the constraints on its variables to write here",
                                 c.class_name, shown)),
                             ctx_str,
-                            "GHC accepts compound context types with FlexibleContexts; mata-ll supports only the Haskell 2010 form `C a`.",
+                            "GHC accepts any context type with FlexibleContexts; mata-ll supports `C a` and `C (f t …)` over the head's variables.",
                         );
                     }
                     continue;
@@ -908,7 +1018,7 @@ impl Checker {
             }
             out.push(TyConstraint { class_name: c.class_name.clone(), type_var: var });
         }
-        out
+        (out, applied)
     }
 
     /// Register an instance's identity — its (class, head) key, its context
@@ -944,12 +1054,13 @@ impl Checker {
                 method_fns.insert(method_name.clone(), minted(method_name, &ty_str));
             }
         }
-        let ctx = self.convert_instance_context(class_name, &target_ty, context, false);
+        let (ctx, applied) = self.convert_instance_context(class_name, &target_ty, context, false);
         self.register_instance(InstanceInfo {
             class_name: class_name.to_string(),
             target_type: target_ty,
             method_fns,
             context: Some(ctx),
+            applied,
             derived: false,
         });
     }
@@ -1005,6 +1116,7 @@ impl Checker {
         class_name: &str,
         target_ty: &Ty,
         ctx: &[TyConstraint],
+        applied: &[(String, Ty)],
         origin: InstanceOrigin<'_>,
     ) {
         let Some(class_info) = self.classes.get(class_name).cloned() else { return };
@@ -1014,7 +1126,7 @@ impl Checker {
         let paren = crate::types::paren_ty;
         for superclass in &class_info.superclasses {
             let Err((need_class, need_ty)) =
-                self.entailed_under_givens(&givens, superclass, target_ty)
+                self.entailed_under_givens(&givens, applied, superclass, target_ty)
             else {
                 continue;
             };
@@ -1024,17 +1136,16 @@ impl Checker {
                 class_name, paren(target_ty), superclass, paren(target_ty), superclass
             );
             let needed = format!("{} {}", need_class, paren(&need_ty));
-            let msg = if let Ty::Var(_) = need_ty {
+            let msg = if matches!(need_ty, Ty::Var(_)) || Self::applied_var_head(&need_ty).is_some() {
                 // The demand bottomed out at one of the head's type
-                // variables: only the instance context can provide it.
-                let unprovided = if ctx.is_empty() {
+                // variables (bare or applied): only the instance context
+                // can provide it.
+                let unprovided = if ctx.is_empty() && applied.is_empty() {
                     "and the instance has no context".to_string()
                 } else {
                     format!(
                         "and the instance context '({})' does not provide it",
-                        ctx.iter()
-                            .map(|c| format!("{} {}", c.class_name, c.type_var))
-                            .collect::<Vec<_>>().join(", ")
+                        Self::show_instance_context(ctx, applied)
                     )
                 };
                 format!(
@@ -1107,21 +1218,25 @@ impl Checker {
     /// declaration (T18).
     pub(super) fn check_derived_obligations(&mut self) {
         let paren = crate::types::paren_ty;
-        for ob in std::mem::take(&mut self.derived_obligations) {
+        let obligations = std::mem::take(&mut self.derived_obligations);
+        self.infer_derived_contexts(&obligations);
+        for ob in obligations {
             if let Some(idx) = ob.decl_idx {
                 self.set_decl_position(idx);
             }
+            let (context, applied) = self.derived_instance_context(&ob);
             self.check_superclasses(
-                &ob.class, &ob.target, &ob.context,
+                &ob.class, &ob.target, &context, &applied,
                 InstanceOrigin::Derived { type_name: &ob.type_name },
             );
-            let givens: Vec<(String, String)> = ob.context.iter()
+            let givens: Vec<(String, String)> = context.iter()
                 .map(|c| (c.class_name.clone(), c.type_var.clone()))
                 .collect();
             // One report per missing instance: a type used by several
             // fields is reported once, at its first field.
             let mut reported: HashSet<String> = HashSet::new();
-            for (con, fty) in &ob.fields {
+            for demand in &ob.demands {
+                let (con, fty) = (&demand.con, &demand.field_ty);
                 // A field naming a type that does not exist was reported at
                 // the data declaration ("Unknown type 'Boolean'"); the
                 // instance it then lacks is a consequence of that error, not
@@ -1130,7 +1245,7 @@ impl Checker {
                     continue;
                 }
                 let Err((need_class, need_ty)) =
-                    self.entailed_under_givens(&givens, &ob.class, fty)
+                    self.entailed_under_givens(&givens, &applied, &ob.class, &demand.at)
                 else {
                     continue;
                 };
@@ -1138,7 +1253,7 @@ impl Checker {
                 if !reported.insert(needed.clone()) {
                     continue;
                 }
-                let wanted = format!("{} {}", ob.class, paren(fty));
+                let wanted = format!("{} {}", ob.class, paren(&demand.at));
                 let via = if needed == wanted {
                     String::new()
                 } else {
@@ -1156,6 +1271,20 @@ impl Checker {
                     )),
                     format!("data {}", type_name),
                     match need_ty {
+                        // The class at an applied type variable that is
+                        // not built from distinct type variables alone
+                        // (`Show (f Int)`, `Show (f (Fix f))`): GHC puts
+                        // only constraints over type variables in an
+                        // inferred context and refuses the rest.
+                        _ if Self::applied_var_head(&need_ty).is_some() => format!(
+                            "a derived instance's context is inferred, and an inferred \
+                             context holds constraints built from type variables only \
+                             (`{c} a`, `{c} (f a)`); '{n}' is not one. GHC rejects this too \
+                             (\"No instance for ({n}) arising from the first field of '{k}'\") \
+                             and suggests a standalone deriving declaration, which mata-ll \
+                             does not have: write `instance {n} => {c} {t}` by hand.",
+                            c = ob.class, n = needed, k = con_name, t = paren(&ob.target)
+                        ),
                         Ty::Arrow(..) | Ty::IO(_) | Ty::LuaIO(..) | Ty::Forall(..) => format!(
                             "a derived {} instance works through every field type's own \
                              instance, and a function or action has none (nothing can \
@@ -1168,13 +1297,181 @@ impl Checker {
                              instance. Give '{}' one — `deriving ({})` on its declaration, \
                              or a written instance; GHC rejects this too (\"No instance \
                              for ({}) arising from the first field of '{}'\")",
-                            ob.class, paren(&need_ty), ob.class, needed, con_name
+                            ob.class, paren(&need_ty), need_class, needed, con_name
                         ),
                     },
                 );
             }
         }
         self.clear_decl_position();
+    }
+
+    /// The registered context of the instance `ob` describes.
+    fn derived_instance_context(&self, ob: &DerivedObligation) -> (Vec<TyConstraint>, Vec<(String, Ty)>) {
+        InstHead::of(&ob.target)
+            .and_then(|h| self.instances.get(&(ob.class.clone(), h)))
+            .map(|inst| (inst.context.clone().unwrap_or_default(), inst.applied.clone()))
+            .unwrap_or_default()
+    }
+
+    /// May `ty` stand in an INFERRED context? GHC's rule for a derived
+    /// instance (`validDerivPred`): the constraint's type is built from
+    /// type variables alone, each occurring once — `f a`, `g (f a)`; not
+    /// `f Int`, `f [a]`, `f a a` or `f (Fix f)`.
+    fn inferable_applied(ty: &Ty) -> bool {
+        fn walk(ty: &Ty, seen: &mut HashSet<String>) -> bool {
+            match ty {
+                Ty::Var(v) => seen.insert(v.name.clone()),
+                Ty::App(f, a) => walk(f, seen) && walk(a, seen),
+                _ => false,
+            }
+        }
+        walk(ty, &mut HashSet::new())
+    }
+
+    /// What `class ty` still asks for once reduced through the instances
+    /// (the same `entail_step` recursion as `has_instance`): `vars` gets
+    /// the (class, type variable) leaves — the constraints an instance
+    /// context carries in `InstanceInfo::context` — and `stuck` the
+    /// leaves at a type variable APPLIED to arguments (`Show (f a)`),
+    /// which no instance decides: context material too
+    /// (`InstanceInfo::applied`) when they are built from type variables
+    /// alone. A leaf with no instance at all contributes nothing: the
+    /// obligation check reports it.
+    fn derived_residual(
+        &self,
+        class: &str,
+        ty: &Ty,
+        vars: &mut Vec<(String, String)>,
+        stuck: &mut Vec<(String, Ty)>,
+    ) {
+        match self.entail_step(class, ty) {
+            Entailment::Deferred => match ty {
+                Ty::Var(v) => vars.push((class.to_string(), v.name.clone())),
+                Ty::App(..) => {
+                    let mut head = ty;
+                    while let Ty::App(f, _) = head {
+                        head = f.as_ref();
+                    }
+                    if matches!(head, Ty::Var(_)) {
+                        stuck.push((class.to_string(), ty.clone()));
+                    }
+                }
+                _ => {}
+            },
+            Entailment::Demands { subs, .. } => {
+                for (c, t) in &subs {
+                    self.derived_residual(c, t, vars, stuck);
+                }
+            }
+            Entailment::Satisfied | Entailment::Failed => {}
+        }
+    }
+
+    /// Infer the context of every derived instance that has requirements
+    /// (`DerivedObligation::demands`) — GHC's inference for a `deriving`
+    /// clause: the instance needs its class at every demanded type and
+    /// each superclass at its own head, and the context is what those
+    /// simplify to through the instances in scope, the other derived
+    /// instances of the module among them. Their contexts are unknowns of
+    /// the same system (`data A a = A (B a)`, `data B a = B (A a) a`), so
+    /// it is solved as GHC solves it: every context starts empty and is
+    /// recomputed from the current ones until none changes. A context
+    /// only ever grows, and there are finitely many (class, parameter)
+    /// pairs, so this ends.
+    ///
+    /// What the result is NOT is "the class at every parameter that occurs
+    /// in a field" (what it used to be): `data T a = T (Proxy a) deriving
+    /// Show` over a `Proxy` whose own instance asks nothing of `a` has
+    /// the empty context under GHC, and `show (T Proxy :: T (Int -> Int))`
+    /// is a valid program.
+    ///
+    /// The instance context is also each method function's declared
+    /// context (`fn_contexts`), from which the monomorphizer builds the
+    /// dictionary parameters of the instance's dictionary form.
+    fn infer_derived_contexts(&mut self, obligations: &[DerivedObligation]) {
+        let inferred: Vec<&DerivedObligation> =
+            obligations.iter().filter(|ob| !ob.demands.is_empty()).collect();
+        loop {
+            let mut changed = false;
+            for ob in &inferred {
+                let Some(head) = InstHead::of(&ob.target) else { continue };
+                let key = (ob.class.clone(), head);
+                let mut vars: Vec<(String, String)> = Vec::new();
+                let mut stuck = Vec::new();
+                for demand in &ob.demands {
+                    self.derived_residual(&ob.class, &demand.at, &mut vars, &mut stuck);
+                }
+                let superclasses = self.classes.get(&ob.class)
+                    .map(|ci| ci.superclasses.clone())
+                    .unwrap_or_default();
+                for superclass in &superclasses {
+                    self.derived_residual(superclass, &ob.target, &mut vars, &mut stuck);
+                }
+                // Simplified as GHC writes it: each constraint once, and
+                // none that another on the same variable provides (`Eq a`
+                // beside `Ord a`); in the order of the head's parameters.
+                let mut context: Vec<TyConstraint> = Vec::new();
+                for (class, var) in &vars {
+                    let implied = vars.iter().any(|(c, v)| {
+                        v == var && c != class && self.class_satisfies(c, class)
+                    });
+                    let seen = context.iter()
+                        .any(|c| c.class_name == *class && c.type_var == *var);
+                    if !implied && !seen {
+                        context.push(TyConstraint { class_name: class.clone(), type_var: var.clone() });
+                    }
+                }
+                let params: Vec<String> = ob.target.free_vars()
+                    .into_iter().map(|v| v.name).collect();
+                context.sort_by_key(|c| params.iter().position(|p| *p == c.type_var)
+                    .unwrap_or(usize::MAX));
+                // The residuals at an applied type variable (`Show (f
+                // a)`), which GHC keeps in the inferred context as they
+                // are when they are built from type variables alone
+                // (`inferable_applied`); the others are not context
+                // material, and the obligation check reports them.
+                let mut applied: Vec<(String, Ty)> = Vec::new();
+                for (class, ty) in &stuck {
+                    if !Self::inferable_applied(ty) {
+                        continue;
+                    }
+                    let implied = stuck.iter().any(|(c, t)| {
+                        t == ty && c != class && self.class_satisfies(c, class)
+                    });
+                    if !implied && !applied.iter().any(|(c, t)| c == class && t == ty) {
+                        applied.push((class.clone(), ty.clone()));
+                    }
+                }
+                let Some(inst) = self.instances.get_mut(&key) else { continue };
+                let same = inst.context.as_ref().is_some_and(|old| {
+                    old.len() == context.len() && old.iter().zip(&context)
+                        .all(|(a, b)| a.class_name == b.class_name && a.type_var == b.type_var)
+                }) && inst.applied == applied;
+                if !same {
+                    inst.context = Some(context);
+                    inst.applied = applied;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for ob in &inferred {
+            let (context, applied) = self.derived_instance_context(ob);
+            if context.is_empty() && applied.is_empty() {
+                continue;
+            }
+            let declared: Vec<(String, Ty)> = context.iter().map(|c| (
+                c.class_name.clone(),
+                Ty::Var(TyVar { name: c.type_var.clone(), id: u32::MAX }),
+            )).chain(applied.iter().cloned()).collect();
+            for mangled in &ob.method_fns {
+                self.fn_contexts.insert(mangled.clone(),
+                    FnContext { declared: declared.clone(), ..FnContext::default() });
+            }
+        }
     }
 
     pub(super) fn check_instance(
@@ -1326,7 +1623,7 @@ impl Checker {
         // entry); the well-formed part is registered on the instance so a use
         // site knows what to demand of the concrete type arguments. Converted
         // BEFORE the superclass check below, which reads it as the givens.
-        let ctx = self.convert_instance_context(class_name, &target_ty, context, true);
+        let (ctx, applied) = self.convert_instance_context(class_name, &target_ty, context, true);
 
         // Superclass check, Haskell 2010 §4.3.2: for `instance cx => C (T u1
         // … uk)`, every superclass constraint `S (T u1 … uk)` must be
@@ -1344,13 +1641,14 @@ impl Checker {
         // GHC rejects. Every instance head is registered (`preregister_instance`,
         // pass 4a's derives, the prelude) before any instance is checked, so
         // a witness declared later in the module is found (T14).
-        self.check_superclasses(class_name, &target_ty, &ctx, InstanceOrigin::Written);
+        self.check_superclasses(class_name, &target_ty, &ctx, &applied, InstanceOrigin::Written);
 
         let mut instance_info = InstanceInfo {
             class_name: class_name.to_string(),
             target_type: target_ty.clone(),
             method_fns: HashMap::new(),
             context: Some(ctx.clone()),
+            applied: applied.clone(),
             derived: false,
         };
 
@@ -1384,7 +1682,14 @@ impl Checker {
             let (_, fresh) = renames.iter().find(|(v, _)| v.name == c.type_var)?;
             let Ty::Var(_) = fresh else { return None };
             Some((c.class_name.clone(), fresh.clone()))
-        }).collect();
+        })
+        // The constraints at an applied variable follow, over the same
+        // freshened variables: a function context holds them as it holds
+        // a signature's `Show (f a)`.
+        .chain(applied.iter().map(|(class, arg)| {
+            (class.clone(), arg.apply_subst(&Subst::from_map(renames.clone())))
+        }))
+        .collect();
 
         // The class method's own constraints beyond the class's (`traverse`'s
         // `Applicative f`, a source class's `describeWith :: Show b => …`),

@@ -128,13 +128,21 @@ const PROBES: &[Probe] = &[
     // --- runtime-implemented prelude functions ---
     probe("show", &["1"], &[Strict]),
     probe("showsPrec_Int", &["11", "1", "\"\""], &[Strict, Strict, Strict]),
-    probe("showsPrec_Number", &["11", "1.5", "\"\""], &[Strict, Strict, Strict]),
-    probe("showsPrec_String", &["11", "\"s\"", "\"\""], &[Strict, Strict, Strict]),
-    probe("showsPrec_Bool", &["11", "true", "\"\""], &[Strict, Strict, Strict]),
+    // Number, String, Bool: the shown text of the sample is
+    // never parenthesized, so the precedence is not read (GHC:
+    // `showsPrec undefined True ""` is "True"). Int, Integer, the HashMap
+    // shim and ByteString (shown as a constructor application) force it.
+    probe("showsPrec_Number", &["11", "1.5", "\"\""], &[Lazy, Strict, Strict]),
+    probe("showsPrec_String", &["11", "\"s\"", "\"\""], &[Lazy, Strict, Strict]),
+    probe("showsPrec_Bool", &["11", "true", "\"\""], &[Lazy, Strict, Strict]),
     probe("showsPrec_ByteString", &["11", "\"hi\"", "\"\""], &[Strict, Strict, Strict]),
     probe("showsPrec_HashMap", &["11", "hashmap_empty", "\"\""], &[Strict, Strict, Strict]),
     probe("showsPrec_Integer", &["11", INTG, "\"\""], &[Strict, Strict, Strict]),
-    probe("__mll_shows_prec", &["11", "\"Just 1\"", "\"\""], &[Strict, Strict, Strict]),
+    // The precedence rule reads the precedence only where it could write
+    // a parenthesis (a negative number, a constructor application): the
+    // sample is a text it never parenthesizes, where GHC's showsPrec does
+    // not evaluate the precedence either.
+    probe("__mll_shows_prec", &["11", "\"True\"", "\"\""], &[Lazy, Strict, Strict]),
     probe("show_Int", &["1"], &[Strict]),
     probe("show_Number", &["1.5"], &[Strict]),
     probe("show_String", &["\"s\""], &[Strict]),

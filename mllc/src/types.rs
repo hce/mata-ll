@@ -187,6 +187,27 @@ impl Ty {
         Ty::App(Box::new(f), Box::new(a))
     }
 
+    /// This type with every variable NAMED in `binds` replaced by its
+    /// image, all at once (an image is never substituted into again, so
+    /// `a := [a]` is fine). Applications are rebuilt through `Ty::app`:
+    /// `f a` at `f := []` is the list type, not an application of the
+    /// list constructor. How an instance context's constraint at an
+    /// applied variable (`Show (f a)`) is read at a use of the instance.
+    pub fn subst_names(&self, binds: &HashMap<String, Ty>) -> Ty {
+        let go = |t: &Ty| t.subst_names(binds);
+        match self {
+            Ty::Var(v) => binds.get(&v.name).cloned().unwrap_or_else(|| self.clone()),
+            Ty::Con(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => self.clone(),
+            Ty::App(f, a) => Ty::app(go(f), go(a)),
+            Ty::Arrow(a, b, m) => Ty::Arrow(Box::new(go(a)), Box::new(go(b)), m.clone()),
+            Ty::List(a) => Ty::List(Box::new(go(a))),
+            Ty::IO(a) => Ty::IO(Box::new(go(a))),
+            Ty::LuaIO(x, a) => Ty::LuaIO(x.clone(), Box::new(go(a))),
+            Ty::Forall(v, a) => Ty::Forall(v.clone(), Box::new(go(a))),
+            Ty::Tuple(es) => Ty::Tuple(es.iter().map(go).collect()),
+        }
+    }
+
     pub fn io(inner: Ty) -> Ty {
         Ty::IO(Box::new(inner))
     }

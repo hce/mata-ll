@@ -1080,6 +1080,19 @@ impl Checker {
                 overall_subst = overall_subst.merge(&default_subst);
             }
         }
+        // ---- A type variable nothing determines and no constraint asks
+        // anything of (`print Proxy` at `data Proxy a = Proxy deriving
+        // Show`: the wanted `Show (Proxy a)` reduces to nothing): every
+        // choice for it gives the same program, and GHC picks one (`Any`).
+        // The unit type is picked here, folded into the substitution like
+        // a numeric default, so the method use reaches the monomorphizer
+        // at a closed type and resolves to the instance. ----
+        {
+            let default_subst = self.compute_unconstrained_defaults(&fresh_ty, &overall_subst);
+            if !default_subst.is_type_empty() {
+                overall_subst = overall_subst.merge(&default_subst);
+            }
+        }
         let final_ty = fresh_ty.apply_subst(&overall_subst).demote_skolems(&demote);
         let tclauses: Vec<TClause> = tclauses.into_iter()
             .map(|c| {
@@ -1265,7 +1278,16 @@ impl Checker {
                     diag.notes.extend(ctx_note);
                     diag.notes.extend(fail_note);
                 }
-            } else if rty.free_vars().iter().any(|v| !determined.contains(v)) {
+            } else if {
+                // The variables the constraint still asks something of once
+                // reduced through the instances — GHC's residual: `Show
+                // [a]` asks `Show a`, `Show (Proxy a)` over a `Proxy`
+                // whose instance has no context asks nothing, and is
+                // decided whatever `a` turns out to be (`print Proxy`).
+                let mut needed: HashSet<TyVar> = HashSet::new();
+                self.collect_constraint_bound_vars(&class, &rty, &mut needed);
+                needed.iter().any(|v| !determined.contains(v))
+            } {
                 // A variable nothing determines: no instance can ever be chosen.
                 // The monad-hierarchy classes take this path like every
                 // other class. They used to be skipped here on the ground
@@ -1361,6 +1383,55 @@ impl Checker {
     /// then `Number` (GHC's `Double`) — and the first that satisfies every
     /// constraint on the variable is chosen. Returns the substitution to fold
     /// into `overall_subst`.
+    /// The type variables of the pending wanted constraints that nothing
+    /// determines AND that no constraint needs anything of, each mapped to
+    /// the unit type. "Needs" is the residual rule the ambiguity check
+    /// uses (`collect_constraint_bound_vars`): a variable a constraint
+    /// reduces to (`Show [a]` needs `Show a`) or is stuck on is left
+    /// alone and reported ambiguous; one that only occurs under instances
+    /// whose contexts do not mention it has no bearing on which instance
+    /// is used. A constraint that has no instance at all is left as
+    /// written, for its report to name the type the program has. A
+    /// variable applied to arguments is left too: it stands for a type
+    /// constructor, which the unit type is not.
+    fn compute_unconstrained_defaults(&self, fresh_ty: &Ty, subst: &Subst) -> Subst {
+        fn applied_vars(ty: &Ty, out: &mut HashSet<TyVar>) {
+            match ty {
+                Ty::App(f, a) => {
+                    if let Ty::Var(v) = f.as_ref() {
+                        out.insert(v.clone());
+                    }
+                    applied_vars(f, out);
+                    applied_vars(a, out);
+                }
+                Ty::Arrow(a, b, _) => { applied_vars(a, out); applied_vars(b, out); }
+                Ty::List(a) | Ty::IO(a) | Ty::LuaIO(_, a) | Ty::Forall(_, a) => applied_vars(a, out),
+                Ty::Tuple(es) => es.iter().for_each(|e| applied_vars(e, out)),
+                Ty::Var(_) | Ty::Con(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => {}
+            }
+        }
+        let mut mentioned: HashSet<TyVar> = HashSet::new();
+        let mut kept: HashSet<TyVar> = HashSet::new();
+        for (class, cty, _) in &self.wanted {
+            let rty = cty.apply_subst(subst);
+            let fvs = rty.free_vars();
+            if fvs.is_empty() { continue; }
+            if !self.has_instance(class, &rty) {
+                kept.extend(fvs);
+                continue;
+            }
+            self.collect_constraint_bound_vars(class, &rty, &mut kept);
+            applied_vars(&rty, &mut kept);
+            mentioned.extend(fvs);
+        }
+        kept.extend(fresh_ty.apply_subst(subst).free_vars());
+        let out: HashMap<TyVar, Ty> = mentioned.into_iter()
+            .filter(|v| !kept.contains(v))
+            .map(|v| (v, Ty::Unit))
+            .collect();
+        Subst::from_map(out)
+    }
+
     fn compute_numeric_defaults(&self, fresh_ty: &Ty, subst: &Subst) -> Subst {
         // GHC reduces each wanted constraint to head-normal form — per-variable
         // pieces `C v` — before defaulting: `Eq [(a, b)]` becomes `Eq a` and

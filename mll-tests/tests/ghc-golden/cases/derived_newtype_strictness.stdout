@@ -1,0 +1,17 @@
+show: N L
+show-inner: N L
+showsPrec: (N L)
+show-rec: R {unR = L}
+eq: True
+ne: False
+eq-p: True
+eq-p-int: raised
+compare: EQ
+lt: False
+le: True
+gt: False
+ge: True
+max: N L
+min: N L
+cmp-p: EQ
+case: ok

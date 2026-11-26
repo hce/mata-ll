@@ -261,6 +261,23 @@ mll_test!(method_context_dict, "method_context_dict.mll");
 // specialization limit and inside dictionary-passing bodies; a phantom
 // parameter demands no instance.
 mll_test!(derived_dictform, "derived_dictform.mll");
+// W83: derived instances are the instances GHC derives (U1, U3, U16,
+// U17, Q27, Q104) — each case's header says what it pins.
+mll_test!(derive_functor_shapes, "derive_functor_shapes.mll");
+mll_test!(derive_functor_strictness, "derive_functor_strictness.mll");
+mll_test!(derived_context_dictform, "derived_context_dictform.mll");
+mll_test!(derived_newtype_classes, "derived_newtype_classes.mll");
+mll_test!(derived_newtype_strictness, "derived_newtype_strictness.mll");
+mll_test!(derived_context_phantom, "derived_context_phantom.mll");
+mll_test!(derived_context_written, "derived_context_written.mll");
+mll_test!(derived_context_recursive, "derived_context_recursive.mll");
+mll_test!(showsprec_precedence, "showsprec_precedence.mll");
+mll_test!(derived_strictness_audit, "derived_strictness_audit.mll");
+mll_test!(empty_type_derived_methods, "empty_type_derived_methods.mll");
+mll_test!(derive_shapes_gadt_recursive, "derive_shapes_gadt_recursive.mll");
+mll_test!(derived_applied_context, "derived_applied_context.mll");
+mll_test!(instance_context_applied_variable, "instance_context_applied_variable.mll");
+mll_test!(instance_context_applied_concrete, "instance_context_applied_concrete.mll");
 // T5/X1/X2/L14: one dispatch decision for every method form in the
 // dictionary-passing fallback — structural operators and named methods
 // over a polymorphic element, first-class operators, prefix negation,

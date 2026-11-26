@@ -1,0 +1,15 @@
+(Id 4,Id False,Id (Id True))
+(Wrap False,Wrap True)
+5
+(Rec {unRec = [2,3]},["True"])
+(Tup (False,True),Tup (False,False),Tup (True,True))
+(Ph 3,Ph (-9223372036854775808),True)
+Just 2
+11
+(2,2,6)
+[Id (Id False),Id (Id False),Id (Id True)]
+fmap-undef: 1
+fmap-const: 1
+tup-undef: whnf
+bounded-undef: whnf
+showsPrec-d: raised

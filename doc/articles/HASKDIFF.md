@@ -743,11 +743,61 @@ equivalent: `ToJSON` and `FromJSON` (a JSON encoder/decoder, requiring
 `import JSON`) and `LuaDict` (a name-based Lua-interop representation —
 a name-keyed table for a single-constructor record, a plain string for
 an all-nullary enum). There is no `deriving` for `Read`, `Hashable`,
-`NFData`, or arbitrary classes. There is no `GeneralizedNewtypeDeriving`
-or `DeriveAnyClass`. A `newtype` derives `Show`, `Eq` and `Ord` only:
-`newtype N a = N a deriving (Functor)`, which GHC accepts (stock
-`Functor` deriving works on newtypes), is rejected here — write the
-instance by hand.
+`NFData`, `Foldable`, `Traversable` or arbitrary classes. There is no
+`DeriveAnyClass`.
+
+**Newtypes.** A `newtype` derives by the same rules as a `data` type with
+that one constructor: `Show`, `Eq`, `Ord`, `Bounded`, `Functor` and
+`Generic`. Matching its constructor evaluates nothing, so the derived
+methods are exactly as strict as the wrapped type's (`N x == N y` is
+`x == y`). `ToJSON`/`FromJSON` on a newtype are the wrapped type's codec
+— the value is written bare, also for `newtype N = N { unN :: T }`.
+`LuaDict` is rejected (a newtype has no runtime layout of its own).
+There is no `GeneralizedNewtypeDeriving`, which GHC2021 turns on and
+under which GHC gives a newtype any class of the type it wraps by
+reusing that instance. Two consequences:
+
+- `newtype E = E Bool deriving (Enum)` and `newtype Age = Age Int
+  deriving (Num)` — any class outside the list above — compile under
+  GHC and are rejected here; the diagnostic says so and names the
+  instance to write.
+- For `Eq`, `Ord` and `Bounded` GHC reuses the wrapped type's methods
+  where mata-ll derives them from `==`/`compare` of the field. The two
+  agree for every lawful instance; they differ where the wrapped type's
+  `/=`, `<`, `max`, … are not what `==`/`compare` imply (a `Number`
+  field at NaN, a hand-written instance with inconsistent methods).
+
+**Derived contexts.** The context of a derived instance is inferred as
+GHC infers it: the class at every field type, reduced through the
+instances in scope (`Show a` for a field `a` or `[a]`, nothing for a
+field `Proxy a` whose instance asks nothing of `a`; `Functor f` for a
+derived `Functor` over a field `f a`). What stays is a constraint at a
+type variable or at a type variable applied to type variables: `data T f
+a = T (f a) deriving (Show)` is `instance Show (f a) => Show (T f a)`,
+as under GHC. A leftover that is not built from distinct type variables
+alone (`Show (f Int)`, `Show (f [a])`, `Show (f (Fix f))`) is rejected
+at the declaration, as GHC rejects it; GHC then suggests a standalone
+`deriving instance` with a written context, which mata-ll does not have
+— write the instance.
+
+**Instance contexts.** A written instance context holds `C a` and `C (f
+t …)` — the class at a head variable, bare or applied to arguments:
+`instance Show (f a) => Show (T f a)`, `instance (Show (f Int), Show (f
+a)) => Show (W f a)`. Function signatures take the same constraints
+(`showT :: Show (f a) => T f a -> String`). Narrower than GHC2021's
+FlexibleContexts in two ways: a constraint at a concrete type
+constructor (`Show [a]`, `Show (Maybe a)`) is rejected — write what it
+reduces to (`Show a`) — and there is no UndecidableInstances, so a
+constraint must satisfy Haskell's Paterson conditions (no variable more
+often than in the head, smaller than the head): `instance Show (f (Fix
+f)) => Show (Fix f)` is rejected.
+
+**Derived Functor.** GHC's rule: a field is mapped through tuples (by a
+`case`, so an undefined tuple field stays undefined), function results,
+function arguments in the opposite direction (so `(a -> Int) -> Int` is
+accepted and `a -> Int` is not) and the last argument of a type
+constructor that has a `Functor` instance. `(<$)` is a Prelude function,
+not a method, so a derived instance has no `(<$)` of its own.
 
 An instance head must be a named type constructor, a list, a tuple or
 `()`: `instance Show (a -> b)`, legal Haskell 2010 (the head is the
@@ -829,10 +879,10 @@ concrete type — a call, a function value, the element function of a
 list or Maybe comparison — is a function of that type that passes the
 dictionaries. A derived
 instance of a parameterized type takes
-part like a written one: `deriving` records GHC's derived context (the
-class at each parameter that occurs in a field, nothing for a phantom
-parameter), and the fallback composes the instance's dictionary from
-it.
+part like a written one: `deriving` records GHC's derived context (what
+the class at each field type reduces to through the instances — nothing
+for a phantom parameter), and the fallback composes the instance's
+dictionary from it.
 
 ## Function-typed type variables: one compiled copy per arrow shape
 
@@ -965,7 +1015,8 @@ value of such a type at any result type, evaluating it. The derived
 `Show`, `Eq`, `Ord` and `Functor` of such a type are GHC's
 (EmptyDataDeriving): `show` and `fmap` evaluate the value, `==` is
 `True` and `compare` is `EQ` without looking at either operand, and
-`Enum`/`Bounded` are rejected. Four things differ:
+`Enum`/`Bounded` are rejected. `deriving (LuaDict)` is rejected too: a
+type without constructors has no Lua form. Four things differ:
 
 - A case without alternatives on a type that HAS values is a compile
   error ("Non-exhaustive patterns in case expression … missing patterns
@@ -1154,9 +1205,11 @@ follow mata-ll's derived instances ("succ: already at maxBound for
 ()") rather than base's "Prelude.Enum.().succ: bad argument".
 
 A derived instance is checked as GHC checks it: `deriving (Ord)` needs
-an `Eq` instance for the type, and a derived `Show`, `Eq`, `Ord` or
-`Bounded` needs the class at every field type — a written instance
-anywhere in the module, a derived one, or a structural one all count.
+an `Eq` instance for the type, a derived `Show`, `Eq`, `Ord` or
+`Bounded` needs the class at every field type, and a derived `Functor`
+needs `Functor` at every type constructor a field maps through — a
+written instance anywhere in the module, a derived one, or a structural
+one all count.
 What is missing is reported at the data declaration, naming the
 deriving clause, the constructor, the field type and the instance to
 add.
@@ -1260,7 +1313,9 @@ its own parentheses and a `show`-only instance is never parenthesized —
 `Just (Raw 3)` prints `Just Raw 3`, as in GHC. The builtin, derived and
 structural instances' `showsPrec` apply GHC's rule (a negative number is
 parenthesized above precedence 6, a constructor application — record
-syntax included — at 11).
+syntax included — at 11), and evaluate the precedence where GHC's do:
+never for a nullary constructor, a `Bool`, a `String`, a list, a tuple
+or a non-negative `Number`; always for an `Int` or `Integer`.
 
 `showList` does not exist: in GHC it serves one purpose, letting `[Char]`
 render as a string literal, and mata-ll's `String` is a primitive type

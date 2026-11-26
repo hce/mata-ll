@@ -393,6 +393,29 @@ derived methods of a type without constructors are built the same way
 \texttt{compare} claim no strictness: they answer without evaluating an
 operand.
 
+\paragraph{Derived instances.}
+A \texttt{deriving} clause registers its instance in pass 4a with an empty
+context and a list of demands (\texttt{DerivedDemand}: the class at a field
+type; for \texttt{Functor}, the class at each type constructor a field maps
+through).  Pass 4b infers the contexts (\texttt{infer\_derived\_contexts}):
+each is the residual of the instance's demands and superclasses under the
+instances in scope, recomputed until no context changes, which is GHC's
+inference.  The context becomes the declared context of every method
+function, and the monomorphizer builds the instance's dictionary form from
+it; a value method such as \texttt{minBound} of a parameterized product and
+an \texttt{fmap} over a field \texttt{f a} reach their field instances through
+it.  A residual at an applied type variable built from type variables alone
+(\texttt{Show (f a)}) is part of the context as well
+(\texttt{InstanceInfo::applied}): the solver demands it at the type a use
+makes of it, and the instance's dictionary form takes one dictionary per
+such constraint, found inside the body by its type
+(\texttt{dict\_param\_for\_arg}).  Written instance contexts of that form
+are admitted under the Paterson conditions.  The derived \texttt{fmap}
+(\texttt{functor\_map\_value}) follows GHC's generator shape by shape and
+carries a direction flag that flips at every function argument.  A newtype
+is derived over a synthetic one-constructor shape with every
+\texttt{derived\_strict} claim dropped.
+
 %----------------------------------------------------------------------
 \subsection{Monomorphizer (\texttt{mllc/src/mono.rs})}
 

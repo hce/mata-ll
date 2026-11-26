@@ -1,0 +1,2 @@
+(W (Just 1) [Just True],W [2] [[()]])
+W (Just 1) [Just [["s"]]]

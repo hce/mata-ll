@@ -579,7 +579,39 @@ Order matters because later passes depend on earlier registrations:
    superclass rule is one function for both origins
    (`check_superclasses`, `InstanceOrigin::Written`/`Derived`); a derived
    instance's field requirement is the same entailment under the
-   derived context, per (constructor, field type).
+   derived context, per `DerivedDemand` (constructor, field type, the
+   type the class is needed at). `check_derived_obligations` first
+   INFERS the derived contexts (`infer_derived_contexts`): every derived
+   instance with demands starts with the empty context, and each is
+   recomputed from the residual of its demands and of its superclasses
+   at its head (`derived_residual`, the `entail_step` recursion) until
+   none changes — GHC's fixpoint, which is what makes mutually recursive
+   derives and fields with written instances come out with GHC's
+   context. A residual at a type variable applied to arguments (`Show
+   (f a)`) built from distinct type variables alone stays in the context
+   as it is (`InstanceInfo::applied`, GHC's `validDerivPred`); any other
+   such residual is reported as a missing instance.
+
+   An instance context is two lists: `context` (`Class var`) and
+   `applied` (class at a head variable applied to arguments). The solver
+   demands an applied constraint at the type a use makes of it
+   (`instance_context_demands`: `Show (Maybe Int)` at `T Maybe Int`) and
+   entails one only from a given at exactly that type
+   (`entailed_under_givens`). A written context is admitted under the
+   Paterson conditions (`convert_instance_context`), which is what keeps
+   that reduction finite. In the monomorphizer each applied constraint
+   is one dictionary parameter of the instance's dictionary form, after
+   the `context` ones (both lists superclass-closed): `compose_instance_dict`
+   builds its argument at the substituted type, and inside a body it is
+   found by its TYPE, not by a variable name — `cur_dict_by_arg`, the
+   table a function's compound constraints (`GEncode (Rep a)`) already
+   used, read through `dict_param_for_arg` by method uses
+   (`dict_method_use`) and by dictionary construction (`build_dict_expr`)
+   alike. A constraint at an applied variable matches its own type only;
+   the looser `arg_matches` remains for type-family arguments.
+   `build_body_dict_args` builds a callee's compound constraints at the
+   use's types (it used to hand over the enclosing body's first
+   dictionary of the class).
 6. **Pass 5** — synthesize FFI functions from sigs that have no body.
 7. **Pass 6** — collect exports + check function definitions (the actual
    inference over bodies).
@@ -810,9 +842,11 @@ argument. Pinned, position by position against GHC, in
   got.
 - **Deriving** (`typechecker/derive.rs`) — auto-generates `Show`/`Eq`/etc.
   A derived instance is registered like a written one: with GHC's derived
-  context (`derived_context` — the class at each type parameter that
-  occurs in a field type, nothing for a phantom parameter), recorded on
-  the `InstanceInfo` and as each method function's `fn_contexts` entry,
+  context (inferred in pass 4b by `infer_derived_contexts` from the
+  instance's `DerivedDemand`s — what the class at each field type
+  reduces to through the instances, nothing for a phantom parameter),
+  recorded on the `InstanceInfo` and as each method function's
+  `fn_contexts` entry,
   so the solver reads it through `instance_context_demands` and the
   monomorphizer builds the instance's dictionary form from it exactly as
   for `instance Show a => Show (Box a)`. Builtin instances registered
@@ -820,6 +854,20 @@ argument. Pinned, position by position against GHC, in
   type argument needs the class). Deriving registers the instance and
   its `DerivedObligation` (see pass 4a/4b above); the check runs after
   every instance of the module exists.
+  `derive_functor` generates GHC's fmap by field shape
+  (`functor_map_value`): a tuple by a `case`, a function by `\b -> map
+  (g (comap b))` with the direction flag `contra` flipped for the
+  argument, a type constructor by the class method `fmap` at that
+  constructor — resolved by the monomorphizer like any other method use,
+  so a field `f a` over a parameter goes through the dictionary the
+  inferred context (`Functor f`) provides. Only the bare parameter in a
+  backwards position is refused. A newtype's deriving clause runs the
+  same generators over a synthetic one-constructor shape
+  (`process_deriving`) and drops their `derived_strict` claims: a
+  newtype constructor match forces nothing. The derived `showsPrec` makes
+  no strictness claim either — the runtime precedence rule
+  (`__mll_shows_prec`) reads the precedence only where it could write a
+  parenthesis, and its demand row says so.
 
   **Shape of the derived `Eq`/`Ord` (O10/M15).** Every derived method is
   linear in the constructor count, and the cross-constructor decision is

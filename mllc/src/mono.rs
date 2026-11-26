@@ -580,6 +580,19 @@ impl Monomorphizer {
                         .into_iter().map(|(c, _)| c).collect(),
                 );
             }
+            // The constraints at an applied variable (`Ord (f a)`) are
+            // closed the same way, each followed by its superclasses at
+            // the same type: one dictionary per (class, type).
+            let applied = std::mem::take(&mut inst.applied);
+            inst.applied = superclass_closure(
+                classes_ref,
+                applied.into_iter()
+                    .map(|(class, arg)| (
+                        TyConstraint { class_name: class, type_var: format!("{:?}", arg) },
+                        Some(arg),
+                    ))
+                    .collect(),
+            ).into_iter().filter_map(|(c, arg)| Some((c.class_name, arg?))).collect();
         }
 
         Monomorphizer {
@@ -1346,7 +1359,8 @@ impl Monomorphizer {
                         ctx.iter().any(|c| match bind.get(&c.type_var) {
                             Some(sub) => self.needs_evidence(&c.class_name, sub),
                             None => true,
-                        })
+                        }) || inst.applied.iter()
+                            .any(|(c, arg)| self.needs_evidence(c, &arg.subst_names(&bind)))
                     }
                     None => true,
                 }
@@ -1373,9 +1387,7 @@ impl Monomorphizer {
                 // A compound binding (`Rep a`) that IS one of the enclosing
                 // function's constraints (`GEncode (Rep a)`) has the
                 // dictionary PARAMETER standing for it (`dict_method_use`).
-                if self.cur_dict_by_arg.iter()
-                    .any(|(cls, arg, _)| cls == class && Self::arg_matches(arg, ty))
-                {
+                if self.dict_param_for_arg(class, ty).is_some() {
                     return true;
                 }
                 if Self::is_structural_class(class)
@@ -1394,7 +1406,8 @@ impl Monomorphizer {
                         ctx.iter().all(|c| match bind.get(&c.type_var) {
                             Some(sub) => self.dict_evidence_for(&c.class_name, sub, ev),
                             None => false,
-                        })
+                        }) && inst.applied.iter()
+                            .all(|(c, arg)| self.dict_evidence_for(c, &arg.subst_names(&bind), ev))
                     }
                     // A builtin instance registered without a context: its
                     // head-keyed static dictionary.
@@ -3949,7 +3962,7 @@ impl Monomorphizer {
                         let blanked = self.blank_family_apps(dt);
                         Self::collect_subst_by_name(&blanked, &ty, &mut bind);
                     }
-                    let dict_args = self.build_body_dict_args(&constraints, &bind, ev);
+                    let dict_args = self.build_body_dict_args(&name, &constraints, &bind, ev);
                     let n_params = self.dict_fn_arity(&name).unwrap_or(0);
                     let inst_fn_ty = decl_ty.map(|mut t| {
                         for (v, s) in &bind {
@@ -4052,7 +4065,7 @@ impl Monomorphizer {
                                 Self::collect_subst_by_name(&remaining, &node_ty, &mut bind);
                             }
                         }
-                        let mut dict_args = self.build_body_dict_args(&constraints, &bind, ev);
+                        let mut dict_args = self.build_body_dict_args(&call_name, &constraints, &bind, ev);
                         if dict_args.is_empty() {
                             // No recorded constraints (defensive): pass the
                             // enclosing function's dictionary parameters
@@ -4170,15 +4183,35 @@ impl Monomorphizer {
     /// enclosing constrained variable, a constructed dictionary otherwise.
     /// An unresolved variable falls back to the constraint's own variable
     /// name, which `env` matches by name (the recursion-at-`a` case).
+    ///
+    /// A constraint at a non-variable type (`Show (f a)`, `GEncode (Rep
+    /// a)` — `fn_constraint_args` of `callee`) is built at that type under
+    /// this use's substitution, as the main walk's call sites build it
+    /// (`rewrite_dict_call_sites`). Its `type_var` is a placeholder no
+    /// substitution binds, so read as a variable it fell to the enclosing
+    /// body's first dictionary of the class: `showT (T (Just x))` under
+    /// `Show a` was handed the `Show a` dictionary for `Show (Maybe a)`.
     fn build_body_dict_args(
         &mut self,
+        callee: &str,
         constraints: &[TyConstraint],
         bind: &HashMap<String, Ty>,
         ev: &DictEnv,
     ) -> Vec<TExpr> {
-        constraints.iter().map(|c| {
-            let bound = bind.get(&c.type_var).cloned()
-                .unwrap_or_else(|| Ty::Var(TyVar { name: c.type_var.clone(), id: 0 }));
+        let arg_tys = self.fn_constraint_args.get(callee).cloned()
+            .filter(|args| args.len() == constraints.len());
+        constraints.iter().enumerate().map(|(i, c)| {
+            let compound = arg_tys.as_ref()
+                .map(|args| &args[i].1)
+                .filter(|arg| !matches!(arg, Ty::Var(_)));
+            let bound = match compound {
+                Some(arg) => {
+                    let at_use = arg.subst_names(bind);
+                    self.reduce_families(&at_use).unwrap_or(at_use)
+                }
+                None => bind.get(&c.type_var).cloned()
+                    .unwrap_or_else(|| Ty::Var(TyVar { name: c.type_var.clone(), id: 0 })),
+            };
             self.build_dict_expr(&c.class_name, &bound, ev)
         }).collect()
     }
@@ -5010,9 +5043,12 @@ impl Monomorphizer {
                 Box::new(Self::subst_ty_by_name(b, var, to)),
                 *m,
             ),
-            Ty::App(a, b) => Ty::App(
-                Box::new(Self::subst_ty_by_name(a, var, to)),
-                Box::new(Self::subst_ty_by_name(b, var, to)),
+            // Through `Ty::app`: `f a` at `f := []` is the list type every
+            // instance rule knows, not an application of the list
+            // constructor (for which no dictionary could be built).
+            Ty::App(a, b) => Ty::app(
+                Self::subst_ty_by_name(a, var, to),
+                Self::subst_ty_by_name(b, var, to),
             ),
             Ty::List(a) => Ty::List(Box::new(Self::subst_ty_by_name(a, var, to))),
             Ty::IO(a) => Ty::IO(Box::new(Self::subst_ty_by_name(a, var, to))),
@@ -5082,11 +5118,9 @@ impl Monomorphizer {
                 // rather than trying to rebuild a dictionary for a type that is
                 // still polymorphic (which would bottom out at the raw, nil
                 // method name).
-                if let Some((_, _, param)) = self.cur_dict_by_arg.iter()
-                    .find(|(cls, arg, _)| cls == class_name && Self::arg_matches(arg, &bound))
-                {
+                if let Some(param) = self.dict_param_for_arg(class_name, &bound) {
                     TExprKind::DictAccess {
-                        dict_param: param.clone(),
+                        dict_param: param,
                         method_name: method_field.to_string(),
                         nullary,
                     }
@@ -5401,7 +5435,7 @@ impl Monomorphizer {
     fn head_method_needs_context(&self, class_name: &str, ty: &Ty) -> bool {
         let Some(head) = InstHead::of(ty) else { return false };
         let Some(inst) = self.instances.get(&(class_name.to_string(), head)) else { return false };
-        inst.context.as_ref().is_some_and(|ctx| !ctx.is_empty())
+        inst.context.as_ref().is_some_and(|ctx| !ctx.is_empty() || !inst.applied.is_empty())
             && self.classes.get(class_name).is_some_and(|ci| ci.methods.iter()
                 .any(|(m, _)| self.method_dict_constraints.contains_key(m)))
     }
@@ -5452,7 +5486,68 @@ impl Monomorphizer {
         if ty.free_vars().is_empty() && !Self::contains_skolem(ty) {
             return self.demand_dict(class_name, ty);
         }
+        // A type the enclosing body holds a dictionary FOR — its context's
+        // constraint at an applied variable (`Show (f a)`), a function's
+        // `GEncode (Rep a)`: the parameter is the dictionary, here as at a
+        // method use (`dict_method_use`). Nothing could compose one for a
+        // type whose head is a variable.
+        if let Some(param) = self.dict_param_for_arg(class_name, ty) {
+            return TExpr::new(TExprKind::Var(param), Ty::Unit);
+        }
+        // An applied type variable no parameter stands for is as
+        // undecided as a bare one (the `Ty::Var` arm above): this is the
+        // generic copy of a body, which no use reaches once its
+        // dictionary form exists.
+        if Self::var_headed(ty) {
+            return TExpr::new(TExprKind::Lit(TLiteral::Unit), Ty::Unit);
+        }
         self.decide_dict(class_name, ty, ev)
+    }
+
+    /// Are the two types the same, type variables compared by NAME (a
+    /// constraint's recorded argument and the body's own types spell one
+    /// variable with different ids)?
+    fn same_ty_by_name(a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Var(x), Ty::Var(y)) => x.name == y.name,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) =>
+                Self::same_ty_by_name(f1, f2) && Self::same_ty_by_name(a1, a2),
+            (Ty::Arrow(a1, b1, _), Ty::Arrow(a2, b2, _)) =>
+                Self::same_ty_by_name(a1, a2) && Self::same_ty_by_name(b1, b2),
+            (Ty::List(x), Ty::List(y)) | (Ty::IO(x), Ty::IO(y)) => Self::same_ty_by_name(x, y),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| Self::same_ty_by_name(x, y)),
+            _ => a == b,
+        }
+    }
+
+    /// Is `ty` a type variable applied to arguments (`f a`)? A constraint
+    /// at such a type stands for that type alone: `Show (f Int)` is not
+    /// evidence for `Show (T f Int)`, though as patterns the one matches
+    /// the other.
+    fn var_headed(ty: &Ty) -> bool {
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f.as_ref();
+        }
+        matches!(ty, Ty::App(..)) && matches!(head, Ty::Var(_))
+    }
+
+    /// The enclosing dictionary-passing body's parameter for the
+    /// constraint `class` at the non-variable type `ty`
+    /// (`cur_dict_by_arg`). The constraint spelled exactly `ty` wins — a
+    /// body's types are over its own rigid variables, and `Show (f a)`
+    /// beside `Show (g (f a))` are two parameters; a constraint whose
+    /// argument merely matches (`arg_matches`: a family application over
+    /// a variable against its reduct) is the fallback it always was.
+    fn dict_param_for_arg(&self, class: &str, ty: &Ty) -> Option<String> {
+        self.cur_dict_by_arg.iter()
+            .find(|(cls, arg, _)| cls == class && Self::same_ty_by_name(arg, ty))
+            .or_else(|| self.cur_dict_by_arg.iter()
+                .find(|(cls, arg, _)| cls == class
+                    && !Self::var_headed(arg)
+                    && Self::arg_matches(arg, ty)))
+            .map(|(_, _, param)| param.clone())
     }
 
     /// Leave a `DictDemand` placeholder for the `class_name` dictionary of
@@ -5528,6 +5623,13 @@ impl Monomorphizer {
             let sub_ty = bind.get(&c.type_var).cloned()
                 .unwrap_or_else(|| Ty::Var(TyVar { name: c.type_var.clone(), id: 0 }));
             sub_dicts.push(self.build_dict_expr(&c.class_name, &sub_ty, ev));
+        }
+        // Then one per constraint at an applied variable, at the type this
+        // use makes of it (`Show (f a)` at `T Maybe Int`: `Show (Maybe
+        // Int)`) — the order the dictionary forms take them in.
+        for (class, arg) in &inst.applied {
+            let sub_ty = arg.subst_names(&bind);
+            sub_dicts.push(self.build_dict_expr(class, &sub_ty, ev));
         }
         Some(TExpr::new(
             TExprKind::SpecCall {
@@ -6127,7 +6229,7 @@ impl Monomorphizer {
                 // from specializations, whose `describeWith` entry took
                 // no Show dictionary and read the caller's as its flag.
                 let own_dicts = self.method_dict_constraints.get(method).map_or(0, |cs| cs.len());
-                if !ctx.is_empty() || own_dicts > 0 {
+                if !ctx.is_empty() || !inst.applied.is_empty() || own_dicts > 0 {
                     return None;
                 }
                 names.push((method.clone(), base, arity));
@@ -6234,8 +6336,16 @@ impl Monomorphizer {
         shape: Option<&Ty>,
     ) -> bool {
         let Some(mut f) = self.poly_fns.get(base).cloned() else { return false };
-        // The instance context's dictionaries, then the method's own.
+        // The instance context's dictionaries — the constraints at a
+        // variable, then those at an applied variable (`Show (f a)`,
+        // which no variable name keys: they are routed by their type,
+        // below) — then the method's own.
         let mut constraints = ctx.to_vec();
+        let applied_at = constraints.len();
+        constraints.extend(inst.applied.iter().map(|(class, arg)| TyConstraint {
+            class_name: class.clone(),
+            type_var: format!("<applied: {:?}>", arg),
+        }));
         if let Some(extra) = self.method_dict_constraints.get(method) {
             constraints.extend(extra.iter().cloned());
         }
@@ -6292,13 +6402,21 @@ impl Monomorphizer {
         let (dict_params, ev) = Self::dict_param_tables(&constraints);
         // The dictform's own dictionary parameters are current while its
         // body is rewritten — BOTH routing tables: the plain per-class
-        // parameters and the compound-constraint triples. An instance
-        // context is plain (`Class var`), so the dictform has no compound
-        // triples; leaving the ENCLOSING dict-passing function's triples in
-        // place (as this once did) would route a compound method use inside
-        // the instance body to a parameter that does not exist here.
+        // parameters and the (class, type, parameter) triples of the
+        // context's constraints at an applied variable, their types
+        // spelled as the body spells the head's variables. Never the
+        // ENCLOSING dict-passing function's triples (as this once left in
+        // place): they would route a method use inside the instance body
+        // to a parameter that does not exist here.
+        let renames: HashMap<String, Ty> = spelled.iter()
+            .map(|(v, b)| (v.clone(), Ty::Var(TyVar { name: b.clone(), id: 0 })))
+            .collect();
+        let dict_by_arg: Vec<(String, Ty, String)> = inst.applied.iter()
+            .zip(dict_params[applied_at..].iter())
+            .map(|((class, arg), (_, param))| (class.clone(), arg.subst_names(&renames), param.clone()))
+            .collect();
         let saved_dict_params = std::mem::replace(&mut self.cur_dict_params, dict_params.clone());
-        let saved_dict_by_arg = std::mem::take(&mut self.cur_dict_by_arg);
+        let saved_dict_by_arg = std::mem::replace(&mut self.cur_dict_by_arg, dict_by_arg);
         f.name = dictform.to_string();
         // Ordinary monomorphization first: ground method uses and helper
         // calls resolve as usual; still-polymorphic method uses stay

@@ -166,16 +166,23 @@ pub const RUNTIME_PRELUDE_STRICTNESS: &[(&str, &[bool])] = &[
     // that would resurrect them.)
     ("show_ByteString", &[true]),
     ("show_HashMap", &[true]),
-    // showsPrec shims: each forces the precedence, the value and the tail
-    // in argument order first thing, then applies the precedence rule
-    // (`__mll_shows_prec`, which forces all three of its own arguments).
+    // showsPrec shims: each forces the value and the tail first thing,
+    // then applies the precedence rule (`__mll_shows_prec`). The rule
+    // reads the precedence only where it could write a parenthesis — a
+    // negative number, a constructor application — so it is NOT strict in
+    // it, and neither is a shim whose shown text never is one of those
+    // (GHC: `showsPrec undefined True ""` is "True"). `showsPrec_Int`
+    // and the HashMap shim force the precedence themselves, as GHC's
+    // `showSignedInt` and `showParen (d > 10)` do; a ByteString shows as
+    // a constructor application (`ByteString 6869`), which always reads
+    // it.
     ("showsPrec_Int", &[true, true, true]),
-    ("showsPrec_Number", &[true, true, true]),
-    ("showsPrec_String", &[true, true, true]),
-    ("showsPrec_Bool", &[true, true, true]),
+    ("showsPrec_Number", &[false, true, true]),
+    ("showsPrec_String", &[false, true, true]),
+    ("showsPrec_Bool", &[false, true, true]),
     ("showsPrec_ByteString", &[true, true, true]),
     ("showsPrec_HashMap", &[true, true, true]),
-    ("__mll_shows_prec", &[true, true, true]),
+    ("__mll_shows_prec", &[false, true, true]),
     ("not", &[true]),         // return not __force(x)
     ("error", &[true]),       // error(__force(msg)) — forces before raising
     ("head", &[true]),        // __mll_head forces the cell (l = __force(l))
@@ -294,13 +301,13 @@ pub const ENTRY_FORCED: &[(&str, &[bool])] = &[
     ("show_HashMap", &[true]),
     ("show_Integer", &[true]),
     ("showsPrec_Int", &[true, true, true]),
-    ("showsPrec_Number", &[true, true, true]),
-    ("showsPrec_String", &[true, true, true]),
-    ("showsPrec_Bool", &[true, true, true]),
+    ("showsPrec_Number", &[false, true, true]),
+    ("showsPrec_String", &[false, true, true]),
+    ("showsPrec_Bool", &[false, true, true]),
     ("showsPrec_ByteString", &[true, true, true]),
     ("showsPrec_HashMap", &[true, true, true]),
     ("showsPrec_Integer", &[true, true, true]),
-    ("__mll_shows_prec", &[true, true, true]),
+    ("__mll_shows_prec", &[false, true, true]),
     ("not", &[true]),
     ("head", &[true]),
     ("tail", &[true]),
@@ -433,9 +440,19 @@ pub fn analyze(module: &TModule) -> DemandInfo {
         if func.clauses.len() == 1 {
             let clause = &func.clauses[0];
             if let Some(cb) = &clause.body
-                && let TExprKind::SpecCall { original, .. } = &cb.kind
+                && let TExprKind::SpecCall { original, specialized, .. } = &cb.kind
                 && original == &func.name && !clause.patterns.is_empty() {
-                    strict_params.insert(func.name.clone(), vec![true; clause.patterns.len()]);
+                    let mut row = vec![true; clause.patterns.len()];
+                    // The one synthetic body that does not consume every
+                    // parameter: a structural `showsPrec d x s` is the
+                    // runtime precedence rule over the shape's show, and
+                    // the rule reads `d` only where it could write a
+                    // parenthesis (see `__mll_shows_prec`'s row) — GHC's
+                    // `showsPrec undefined [1] ""` is "[1]".
+                    if matches!(specialized, SpecKind::ShowsPrecOf(_)) {
+                        row[0] = false;
+                    }
+                    strict_params.insert(func.name.clone(), row);
                     continue;
                 }
         }

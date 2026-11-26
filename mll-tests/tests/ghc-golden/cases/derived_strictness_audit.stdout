@@ -1,0 +1,53 @@
+showsPrec-d-nullary: Red
+showsPrec-d-unit: U
+showsPrec-d-product: raised
+showsPrec-d-sum-nullary: SC
+showsPrec-d-sum: raised
+showsPrec-d-record: raised
+showsPrec-d-infix: raised
+show-field-undef: raised
+eq-unit-l: raised
+eq-unit-r: raised
+eq-enum-l: raised
+eq-enum-r: raised
+eq-prod-short: False
+eq-prod-first-undef: raised
+eq-prod-second: raised
+eq-sum-diff-con-fields: False
+eq-sum-diff-r-undef: raised
+eq-sum-nullary-r-undef: raised
+ne-prod-short: True
+cmp-unit-l: raised
+cmp-unit-r: raised
+cmp-prod-short: LT
+cmp-prod-second: raised
+cmp-sum-diff: LT
+cmp-sum-r-undef: raised
+lt-prod-short: True
+le-prod-short: True
+gt-prod-short: False
+ge-prod-short: True
+lt-sum-diff: True
+max-prod: P 1 True
+min-prod: P 1 False
+max-eq-picks: St 1 True
+strict-con: raised
+succ-last: raised
+pred-first: raised
+toEnum-bad: raised
+toEnum-neg: raised
+enumFrom: [Green,Blue]
+enumFromThen: [Blue,Green,Red]
+enumFromThen-up: [Red,Blue]
+enumFromThen-same: [Green,Green,Green]
+enumFromTo: []
+enumFromThenTo: [Blue,Green,Red]
+enumFromThenTo-same: [Red,Red]
+enumFromThenTo-down-empty: [Red]
+unit-enum: raised
+unit-enum2: ([U],0,U)
+succ-undef: raised
+fromEnum: [0,1,2]
+show-neg: P (-1) TrueR {rx = -1, ry = False}(-1) :+: (-2)SA (-3)
+showsPrec-11: (P 1 True)Red(R {rx = 1, ry = True})1 :+: 21 :+: 2(1 `Tg` True)
+show-list: [P 1 True]Just (P 1 True)Just Red[Just (1 :+: 2)]

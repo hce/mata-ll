@@ -998,6 +998,14 @@ data Tree a = Leaf a | Branch (Tree a) (Tree a)
 Supported: \texttt{Show}, \texttt{Eq}, \texttt{Ord}, \texttt{Enum},
 \texttt{Bounded}, \texttt{Functor}, \texttt{Generic}, \texttt{ToJSON},
 \texttt{FromJSON}, and \texttt{LuaDict}.
+A \texttt{newtype} derives \texttt{Show}, \texttt{Eq}, \texttt{Ord},
+\texttt{Bounded}, \texttt{Functor}, \texttt{Generic}, \texttt{ToJSON} and
+\texttt{FromJSON} (its JSON form is the wrapped value's); other classes on
+a newtype are written by hand, since there is no generalized newtype
+deriving.
+A derived \texttt{Functor} maps through tuples, lists, \texttt{Maybe}, other
+functors and function results, and through a function argument that itself
+consumes the parameter (\texttt{(a -> Int) -> Int}).
 Derived \texttt{show} output matches GHC exactly: strings are quoted
 and escaped by GHC's rules, lists and tuples separate with \texttt{,}
 and no space (\texttt{show [1,2]} is \texttt{"[1,2]"}), records show

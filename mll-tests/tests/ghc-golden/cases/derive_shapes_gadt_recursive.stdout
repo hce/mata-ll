@@ -1,0 +1,4 @@
+(GA 2 2,GB ["1","2"],True,GP False False)
+Rose 2 [Rose 4 [],Rose 6 [Rose 8 []]]
+(Ev "1" (Od "2" EvN),False)
+(Tw "a" False,Tw False LT,Tw () True)

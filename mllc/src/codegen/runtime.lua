@@ -1334,14 +1334,20 @@ local function liftIO(action) return action end
 -- number is parenthesized above precedence 6 (GHC's `showSignedInt`), a
 -- constructor application — record syntax included — at 11. This is what
 -- every builtin, derived and structural `showsPrec` applies; a
--- hand-written showsPrec decides for itself.
+-- hand-written showsPrec decides for itself. The precedence is read only
+-- where the rule compares it: GHC's `showsPrec d Red` and `showsPrec d
+-- True` never look at `d` (a nullary constructor has no `showParen`), and
+-- a non-negative Double's does not either (`showSignedFloat` tests the
+-- sign first), so an undefined precedence raises exactly where a
+-- parenthesis could be written. (`showsPrec_Int`/`_Integer` force it
+-- themselves: GHC's `showSignedInt` unboxes its precedence first.)
 local function __mll_shows_prec(d, s, tail)
-    d = __force(d); s = __force(s); tail = __force(tail)
+    s = __force(s); tail = __force(tail)
     local c = string.byte(s, 1)
     if c == 45 then
-        if d > 6 then return "(" .. s .. ")" .. tail end
-    elseif c ~= nil and c >= 65 and c <= 90 and d > 10 and string.find(s, " ", 1, true) then
-        return "(" .. s .. ")" .. tail
+        if __force(d) > 6 then return "(" .. s .. ")" .. tail end
+    elseif c ~= nil and c >= 65 and c <= 90 and string.find(s, " ", 1, true) then
+        if __force(d) > 10 then return "(" .. s .. ")" .. tail end
     end
     if tail == "" then return s end
     return s .. tail
@@ -1507,10 +1513,10 @@ local function show_Unit(x) return "()" end
 -- `showsPrec` is the type-erased fallback (the showsPrec twin of `show`).
 local function showsPrec(d, x, s) return __mll_shows_prec(d, show(x), s) end
 local function showsPrec_Int(d, x, s) d = __force(d); x = __force(x); s = __force(s); return __mll_shows_prec(d, show_Int(x), s) end
-local function showsPrec_Number(d, x, s) d = __force(d); x = __force(x); s = __force(s); return __mll_shows_prec(d, show_Number(x), s) end
-local function showsPrec_String(d, x, s) d = __force(d); x = __force(x); s = __force(s); return __mll_shows_prec(d, show_String(x), s) end
-local function showsPrec_Bool(d, x, s) d = __force(d); x = __force(x); s = __force(s); return __mll_shows_prec(d, show_Bool(x), s) end
-local function showsPrec_Unit(d, x, s) d = __force(d); return "()" .. __force(s) end
+local function showsPrec_Number(d, x, s) x = __force(x); s = __force(s); return __mll_shows_prec(d, show_Number(x), s) end
+local function showsPrec_String(d, x, s) x = __force(x); s = __force(s); return __mll_shows_prec(d, show_String(x), s) end
+local function showsPrec_Bool(d, x, s) x = __force(x); s = __force(s); return __mll_shows_prec(d, show_Bool(x), s) end
+local function showsPrec_Unit(d, x, s) return "()" .. __force(s) end
 local function eq_Int(a, b) a = __force(a); b = __force(b); return a == b end
 local function eq_Number(a, b) a = __force(a); b = __force(b); return a == b end
 local function eq_String(a, b) a = __force(a); b = __force(b); return a == b end

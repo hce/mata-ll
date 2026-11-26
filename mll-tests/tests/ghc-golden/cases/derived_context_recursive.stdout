@@ -1,0 +1,5 @@
+A (B AN 1)
+False
+(M (N MN 1),True)
+(Rec 1 (Rec 2 End),PhRec PhEnd)
+LT

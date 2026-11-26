@@ -1,0 +1,16 @@
+tuple: whnf
+tuple-field: raised
+tuple-other: 3
+nested-outer: raised
+nested-inner: matched
+nested-inner2: raised
+list: whnf
+list-field: raised
+maybe-elem: just
+strict: whnf
+strict-f: raised
+lazy-f: 1
+undefined-value: raised
+fun: whnf
+fun-tuple: raised
+f-undefined: 1

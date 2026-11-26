@@ -1,0 +1,16 @@
+show: raised
+showsPrec: raised
+showList: raised
+eq: True
+ne: False
+compare: EQ
+lt: False
+le: True
+gt: False
+ge: True
+max: lazy
+max-forced: raised
+min-forced: raised
+fmap: raised
+p-eq: True
+p-show: raised

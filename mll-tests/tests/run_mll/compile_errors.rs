@@ -4238,6 +4238,127 @@ main = pure ()
     ]);
 }
 
+// W83 (U16): the direction of a derived fmap flips at every function
+// argument, so only an occurrence under an ODD number of them is refused
+// — GHC's rule ("must not use the type variable in a function argument").
+// The accepting side (`(a -> Int) -> Int`, a consumer inside a tuple or a
+// list) is derive_functor_shapes.mll.
+#[test]
+fn derive_functor_contravariant_at_depth_rejected() {
+    for field in ["((a -> Int) -> Int) -> Int -> (Int, a)", "(a, Int) -> Int", "[a] -> Int"] {
+        let source = format!(
+            "data F a = F ({field}) deriving (Functor)\n\nmain :: IO ()\nmain = pure ()\n");
+        expect_compile_error(&source, &[], &[
+            "Cannot derive 'Functor' for 'F'",
+            "argument of a function field",
+            "GHC rejects this deriving for the same reason",
+        ]);
+    }
+}
+
+// W83: a derived context holds the class at a type variable applied to
+// type variables (`Show (f a)` — derived_applied_context.mll) and nothing
+// else that no instance decides: GHC refuses `Show (f Int)`, `Show (f
+// [a])` and `Show (f (Fix f))` in an inferred context ("No instance for
+// … arising from the first field"), and so does this.
+#[test]
+fn derive_at_applied_variable_outside_inferable_contexts_rejected() {
+    for (decl, needed) in [
+        ("data W f a = W (f Int) [f a] deriving (Show)", "Show (f Int)"),
+        ("data Y f a = Y (f [a]) deriving (Eq)", "Eq (f [a])"),
+        ("data Fix f = Fix (f (Fix f)) deriving (Show)", "Show (f (Fix f))"),
+    ] {
+        let source = format!("{decl}\n\nmain :: IO ()\nmain = pure ()\n");
+        expect_compile_error(&source, &[], &[
+            &format!("No instance for '{needed}' arising from a field of constructor"),
+            "an inferred context holds constraints built from type variables only",
+            "GHC rejects this too",
+        ]);
+    }
+}
+
+// W83: what a written instance context accepts beside `C a` is the class
+// at a head variable applied to arguments (instance_context_applied_*.mll)
+// under Haskell's termination conditions. A constraint at a concrete
+// constructor, one over a variable the head lacks, and one that would
+// make resolution loop stay rejected, each with its reason.
+#[test]
+fn instance_context_forms_rejected() {
+    expect_compile_error(
+        "data T a = T a\ninstance Show [a] => Show (T a) where\n  show _ = \"T\"\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "Constraint 'Show [a]' in the instance context must apply the class to a type variable of the instance head",
+            "note:",
+            "FlexibleContexts",
+        ]);
+    expect_compile_error(
+        "data T f = T (f Int)\ninstance Show (f b) => Show (T f) where\n  show _ = \"T\"\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "Constraint 'Show (f b)' in the instance context mentions type variable 'b'",
+            "does not appear in the instance head",
+        ]);
+    expect_compile_error(
+        "data Fix f = Fix (f (Fix f))\ninstance Show (f (Fix f)) => Show (Fix f) where\n  show _ = \"Fix\"\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "Constraint 'Show (f (Fix f))' in the instance context cannot be used",
+            "occurs more often in it than in the instance head",
+            "UndecidableInstances",
+        ]);
+    expect_compile_error(
+        "data T f a = T (f a)\ninstance Eq (f a) => Eq (T f a) where\n  (==) (T x) (T y) = x == y\ninstance Ord (T f a) where\n  compare _ _ = EQ\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "needs 'Eq (T f a)' for its superclass 'Eq'",
+            "which needs 'Eq (f a)'",
+            "add 'Eq (f a)' to the instance context",
+        ]);
+}
+
+// W83 (U17): what a newtype does not derive says why. GHC2021 derives
+// these through GeneralizedNewtypeDeriving; mata-ll derives a newtype by
+// the one-constructor rules, which have no Enum for a constructor with a
+// field and no rule for a class outside the derivable ones.
+#[test]
+fn newtype_deriving_outside_the_stock_rules_rejected() {
+    expect_compile_error(
+        "newtype E = E Bool deriving (Enum)\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "Cannot derive 'Enum' for newtype 'E'",
+            "give Enum to enumerations only",
+            "note:",
+            "GeneralizedNewtypeDeriving",
+            "instance Enum E",
+        ]);
+    expect_compile_error(
+        "newtype Age a = Age Int deriving (Num)\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "Cannot derive 'Num' for newtype 'Age'",
+            "cover Show, Eq, Ord, Bounded, Functor, Generic, ToJSON and FromJSON",
+            "GeneralizedNewtypeDeriving",
+            "instance Num (Age …)",
+        ]);
+}
+
+// W83 (Q103): `deriving (LuaDict)` on a type without constructors was
+// accepted — "every constructor is nullary" holds of it vacuously — and
+// registered a string enum with no strings.
+#[test]
+fn luadict_on_empty_type_rejected() {
+    expect_compile_error(
+        "data V deriving (LuaDict)\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "Cannot derive 'LuaDict' for 'V'",
+            "a type with no constructors has no Lua form",
+            "note:",
+            "no value of it can be passed to the host",
+        ]);
+}
+
+// W83: a derived Functor needs the Functor instance of every type
+// constructor a field maps through, reported at the declaration like the
+// other derives' field requirements.
+#[test]
+fn derive_functor_field_without_functor_rejected() {
+    expect_compile_error(
+        "data W a = W a deriving (Show)\ndata F a = F (W a) deriving (Functor)\n\nmain :: IO ()\nmain = pure ()\n", &[], &[
+            "No instance for 'Functor W' arising from a field of constructor 'F' (type 'W a')",
+            "the derived instance 'Functor F' needs 'Functor W'",
+            "note:",
+        ]);
+}
+
 #[test]
 fn operator_in_type_position_rejected() {
     // `f :: (+) -> Int` used to parse `(+)` silently as the unit type, so
@@ -5684,9 +5805,10 @@ main = pure ()
         &[],
         &[
             "Cannot derive 'LuaDict' for newtype 'Age'",
-            "Show, Eq and Ord",
-            "note:",
             "wrapped type at runtime",
+            "no record of its own",
+            "note:",
+            "no GHC counterpart",
         ],
     );
     expect_compile_error(

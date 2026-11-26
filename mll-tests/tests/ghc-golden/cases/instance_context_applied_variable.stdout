@@ -1,0 +1,5 @@
+T (Just 1)
+T [True]
+(False,True)
+T T Just 1 T T (Just 1)
+(T (Just 2),[T [1]])

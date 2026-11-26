@@ -423,12 +423,24 @@ pub struct InstanceInfo {
     /// [Show a, Eq a]. `Some(ctx)` is exact — a use of the instance at a
     /// concrete type must satisfy exactly these constraints, an empty
     /// context requiring nothing. A user-written instance stores what it
-    /// declared; a derived instance stores GHC's derived context, `C v` for
-    /// each type parameter that occurs in a field type (`derived_context`),
-    /// so a phantom parameter demands nothing (T2). `None` (builtin
+    /// declared; a derived instance stores GHC's derived context — what
+    /// the class at every field type simplifies to through the instances
+    /// (`infer_derived_contexts`), so a phantom parameter demands nothing
+    /// (T2). `None` (builtin
     /// instances registered without one) falls back to the structural rule:
     /// every type argument needs the class itself.
     pub context: Option<Vec<TyConstraint>>,
+    /// The rest of the instance's context: the constraints at a type
+    /// VARIABLE APPLIED to arguments, over the head's variables —
+    /// `instance Show (f a) => Show (T f a)` stores [(Show, f a)], which
+    /// is also what GHC infers for `data T f a = T (f a) deriving Show`.
+    /// No instance decides such a constraint until the head's variables
+    /// are bound, so it is carried like a `Class variable` one: a use of
+    /// the instance at `T Maybe Int` demands `Show (Maybe Int)`
+    /// (`instance_context_demands`), and the instance's dictionary form
+    /// takes one dictionary per entry, after `context`'s. Empty for every
+    /// builtin instance.
+    pub applied: Vec<(String, Ty)>,
     /// True for an instance a `deriving` clause produced — the phrase a
     /// diagnostic uses to point the user at the clause (the context no
     /// longer tells a derived instance from a written one).
@@ -505,26 +517,40 @@ enum ExConstraintForm {
 }
 
 /// The type checker — validates types and produces typed IR
-/// A derived instance's deferred checks: the superclass requirement
-/// (`deriving (Ord)` needs `Eq T`) and the stock derives' field
-/// requirement (`deriving (Eq)` on `data P = P A` needs `Eq A`), both
-/// entailed under the derived context as a written instance's superclass
-/// is under its declared one (H2010 §4.3.2, §11). Checked by
-/// `check_derived_obligations` once every instance of the module is
-/// registered.
+/// A derived instance's deferred work: its context, the superclass
+/// requirement (`deriving (Ord)` needs `Eq T`) and the stock derives'
+/// field requirement (`deriving (Eq)` on `data P = P A` needs `Eq A`).
+/// The context is INFERRED from the two requirements as GHC infers it
+/// (`infer_derived_contexts`), and both are then entailed under it as a
+/// written instance's superclass is under its declared one (H2010
+/// §4.3.2, §11). Done by `check_derived_obligations` once every instance
+/// of the module is registered.
 pub(super) struct DerivedObligation {
     pub(super) class: String,
     pub(super) target: Ty,
-    pub(super) context: Vec<TyConstraint>,
     /// The deriving data type, for the message and the error context.
     pub(super) type_name: String,
     /// The data declaration's position, for file attribution.
     pub(super) decl_idx: Option<usize>,
-    /// (constructor, field type) for every field a structural derive
-    /// walks; empty for a derive with no field requirement (Enum, an
-    /// enumeration's Bounded, Functor, Generic, the JSON codecs — which
-    /// check their fields themselves).
-    pub(super) fields: Vec<(String, Ty)>,
+    /// What the derived methods ask of the field types: empty for a
+    /// derive with no field requirement (Enum, an enumeration's Bounded,
+    /// Generic, the JSON codecs — which check their fields themselves).
+    pub(super) demands: Vec<DerivedDemand>,
+    /// The instance's method functions (mangled names): each carries the
+    /// instance context as its declared function context.
+    pub(super) method_fns: Vec<String>,
+}
+
+/// One requirement of a derived instance: the derived class at type `at`,
+/// arising from a field of type `field_ty` of constructor `con`. For
+/// Show, Eq, Ord and Bounded `at` is the field type itself (`Eq [a]` for a
+/// field `[a]`); for Functor it is each type constructor the derived
+/// `fmap` maps through (`Functor []` for the same field, `Functor f` for
+/// a field `f a`).
+pub(super) struct DerivedDemand {
+    pub(super) con: String,
+    pub(super) field_ty: Ty,
+    pub(super) at: Ty,
 }
 
 pub struct Checker {
@@ -792,15 +818,6 @@ pub struct Checker {
     /// end of the module, so a derived encoder can reference the encoder of a
     /// type declared later (mutual recursion).
     tojson_types: HashSet<String>,
-    /// Same prescan for Functor: head name -> the fmap function that WILL be
-    /// registered by the end of the module (`fmap_T` for every
-    /// `deriving (Functor)` and every explicit bare-headed
-    /// `instance Functor T`). Lets a derived fmap reference the fmap of a
-    /// container declared later in the module (or mutually recursive with
-    /// the deriving one); resolving against the still-empty registry used
-    /// to fall back to the DERIVING type's own fmap, which destructured the
-    /// inner container with the outer type's patterns.
-    functor_fmap_futures: HashMap<String, String>,
     /// True while the declaration currently being processed is local (its decl
     /// index is >= `local_decl_start`). Set by every decl-processing pass;
     /// the orphan-instance check applies to local declarations only.
@@ -901,7 +918,6 @@ impl Checker {
             empty_cases: Vec::new(),
             binder_types: Vec::new(),
             fromjson_types: HashSet::new(),
-            functor_fmap_futures: HashMap::new(),
             tojson_types: HashSet::new(),
             checking_local: false,
             pattern_skolems: Vec::new(),
@@ -1825,6 +1841,7 @@ impl Checker {
                 m.insert("showsPrec".to_string(), "showsPrec_HashMap".to_string());
                 m
             },
+            applied: vec![],
             context: None,
             derived: false,
         });
@@ -3007,7 +3024,6 @@ impl Checker {
     fn prescan_json_instances(&mut self, module: &Module) {
         self.fromjson_types.clear();
         self.tojson_types.clear();
-        self.functor_fmap_futures.clear();
         for decl in &module.decls {
             match decl {
                 Decl::DataDef { name, deriving, .. } => {
@@ -3016,11 +3032,6 @@ impl Checker {
                     }
                     if deriving.iter().any(|c| self.derivable(c) == Some("ToJSON")) {
                         self.tojson_types.insert(name.clone());
-                    }
-                    if deriving.iter().any(|c| c == "Functor") {
-                        // derive_functor registers exactly this name.
-                        self.functor_fmap_futures
-                            .insert(name.clone(), minted("fmap", name));
                     }
                 }
                 Decl::InstanceDecl { class_name, target_type, .. }
@@ -3031,19 +3042,6 @@ impl Checker {
                         } else {
                             self.tojson_types.insert(head);
                         }
-                    }
-                }
-                Decl::InstanceDecl { class_name, target_type, .. }
-                    if class_name == "Functor" => {
-                    // Only a BARE constructor target's method name is
-                    // predictable here (preregister_instance mangles with
-                    // the full type's display form); an applied target
-                    // spelling registers before pass 4b checks bodies, and
-                    // a derive that needs it earlier reports the missing
-                    // instance rather than guessing a name.
-                    if let Type::Con(head) = target_type {
-                        self.functor_fmap_futures
-                            .insert(head.clone(), minted("fmap", head));
                     }
                 }
                 _ => {}
@@ -3161,60 +3159,122 @@ impl Checker {
                         derived_strict: false,
                     });
                 }
-                // Deriving on a newtype: the structural derives over a
-                // synthetic single-constructor shape. Show prints the
-                // constructor (`MkRad 1.5`) exactly like GHC's stock
-                // newtype deriving; Eq/Ord compare through the wrapper
-                // (which codegen erases). The boundary/codec classes are
-                // out: a newtype IS its wrapped type at runtime, so LuaDict
-                // and the JSON codecs have no wrapper to lay out.
+                // Deriving on a newtype: GHC derives by its stock rules
+                // for a newtype exactly as for a `data` type with that one
+                // constructor, so every derive runs over the synthetic
+                // single-constructor shape — Show prints the constructor
+                // (`MkRad 1.5`, the record form `Age {unAge = 7}`),
+                // Eq/Ord/Bounded/Functor go through the field, Enum is
+                // refused as for any constructor with a field, Generic
+                // and the JSON codecs see one constructor of one field.
+                // The generated code only ever matches and applies the
+                // constructor, which codegen erases.
+                //
+                // One class has no meaning here: LuaDict is a statement
+                // about the runtime layout (a table keyed by field name),
+                // and a newtype has no layout of its own.
+                let fields = match field {
+                    Some(sel) => ConstructorFields::Named(vec![RecordField {
+                        name: sel.clone(),
+                        external_key: None,
+                        ty: inner.clone(),
+                    }]),
+                    None => ConstructorFields::Positional(vec![inner.clone()]),
+                };
+                // The synthetic Constructor carries the registered key,
+                // like a data declaration's after resolution; the
+                // derivings display its source name.
+                let con = Constructor {
+                    name: con_key.clone(),
+                    external_name: None,
+                    fields,
+                    gadt_type: None,
+                    existential_vars: vec![],
+                    existential_constraints: vec![],
+                    strict: vec![],
+                    declared_infix: false,
+                    fixity: None,
+                };
                 for class in deriving {
-                    match class.as_str() {
-                        "Show" | "Eq" | "Ord" => {
-                            // The record form derives with its named field,
-                            // so Show prints GHC's record syntax
-                            // (`Age {unAge = 7}`); the plain forms print
-                            // `MkRad 1.5`, exactly like stock deriving.
-                            let fields = match field {
-                                Some(sel) => ConstructorFields::Named(vec![RecordField {
-                                    name: sel.clone(),
-                                    external_key: None,
-                                    ty: inner.clone(),
-                                }]),
-                                None => ConstructorFields::Positional(vec![inner.clone()]),
-                            };
-                            // The synthetic Constructor carries the
-                            // registered key, like a data declaration's
-                            // after resolution; the derivings display its
-                            // source name.
-                            let con = Constructor {
-                                name: con_key.clone(),
-                                external_name: None,
-                                fields,
-                                gadt_type: None,
-                                existential_vars: vec![],
-                                existential_constraints: vec![],
-                                strict: vec![],
-                                declared_infix: false,
-                                fixity: None,
-                            };
-                            let derived = self.derive_instance(
-                                class, name, type_vars, std::slice::from_ref(&con));
-                            instance_fns.extend(derived);
-                        }
-                        other => self.push_error_ctx_note(
+                    if self.derivable(class) == Some("LuaDict") {
+                        self.push_error_ctx_note(
                             DiagnosticKind::Other(format!(
-                                "Cannot derive '{other}' for newtype '{name}': \
- newtypes derive Show, Eq and Ord \
- (structurally, like GHC's stock deriving)",
+                                "Cannot derive 'LuaDict' for newtype '{}': a newtype is its \
+                                 wrapped type at runtime, so there is no record of its own \
+                                 to lay out as a Lua table",
+                                self.source_name(name),
                             )),
                             format!("newtype {name}"),
-                            "a newtype is its wrapped type at runtime, so the \
- boundary and codec derivings (LuaDict, ToJSON, \
- FromJSON) have no wrapper to lay out; derive them \
- on a `data` record instead",
-                        ),
+                            "LuaDict is a mata-ll deriving with no GHC counterpart: it makes \
+                             a `data` record a table keyed by field name at the Lua boundary. \
+                             Declare the type with `data` to give it that layout.",
+                        );
+                        continue;
                     }
+                    // GHC2021 turns on GeneralizedNewtypeDeriving, and
+                    // with it GHC gives a newtype ANY class its wrapped
+                    // type has, by reusing that instance. The classes
+                    // derived here are derived by the one-constructor
+                    // rules instead (for Eq, Ord, Bounded and Functor the
+                    // two agree wherever the wrapped type's instance is
+                    // lawful); what those rules do not cover is refused
+                    // with that reason, not with the `data` one.
+                    let derivable = self.derivable(class);
+                    if matches!(derivable, Some("Enum") | None) && self.scope_error(class).is_none() {
+                        let shown = self.source_name(name).to_string();
+                        self.push_error_ctx_note(
+                            DiagnosticKind::Other(format!(
+                                "Cannot derive '{}' for newtype '{}': mata-ll derives a \
+                                 newtype's instances by the rules for a data type with \
+                                 one constructor, and those rules {}",
+                                self.source_name(class), shown,
+                                if derivable.is_some() {
+                                    "give Enum to enumerations only (constructors without fields)"
+                                } else {
+                                    "cover Show, Eq, Ord, Bounded, Functor, Generic, ToJSON and FromJSON"
+                                },
+                            )),
+                            format!("newtype {name}"),
+                            format!(
+                                "GHC accepts this deriving: GHC2021 turns on \
+                                 GeneralizedNewtypeDeriving, under which a newtype reuses \
+                                 the instance of the type it wraps. mata-ll has no newtype \
+                                 deriving; write `instance {} {}` by unwrapping the \
+                                 constructor and calling the wrapped type's methods.",
+                                self.source_name(class),
+                                if type_vars.is_empty() { shown.clone() } else { format!("({} …)", shown) },
+                            ),
+                        );
+                        continue;
+                    }
+                    // A codec of a newtype is the wrapped type's codec
+                    // (what newtype deriving gives aeson's classes under
+                    // GHC2021): the positional form, whose one field is
+                    // written bare — never the record form's object, even
+                    // for `newtype N = N { unN :: T }`.
+                    let positional;
+                    let con = if matches!(derivable, Some("ToJSON" | "FromJSON")) {
+                        positional = Constructor {
+                            fields: ConstructorFields::Positional(vec![inner.clone()]),
+                            ..con.clone()
+                        };
+                        &positional
+                    } else {
+                        &con
+                    };
+                    let mut derived = self.derive_instance(
+                        class, name, type_vars, std::slice::from_ref(con));
+                    // Matching a newtype constructor evaluates nothing
+                    // (`case undefined of N _ -> 1` is 1), so no derived
+                    // method of a newtype forces an operand by its own
+                    // construction: `N x == N y` is `x == y`, exactly as
+                    // strict as the field's `==`. The generators' claims
+                    // (`derived_strict`) are about `data` constructors;
+                    // here the analysis reads each row off the body.
+                    for f in &mut derived {
+                        f.derived_strict = false;
+                    }
+                    instance_fns.extend(derived);
                 }
             }
         }
