@@ -866,6 +866,36 @@ the case and belongs to the function, in scope of every alternative.  The
 bindings are lazy: one that the chosen guard and body do not use is never
 evaluated, and one that several guards use is evaluated once.
 
+\subsection{A Case that Matches Nothing}
+
+A case that leaves a constructor out is rejected when the program is
+compiled.  Two kinds of gap cannot be decided then and are accepted: number
+or string literals without a catch-all alternative, and guards that may all
+fail.
+
+\begin{lstlisting}
+digit :: Int -> String
+digit n = case n of
+    0 -> "zero"
+    1 -> "one"
+
+sign :: Int -> String
+sign n = case n of
+    k | k < 0 -> "negative"
+      | k > 0 -> "positive"
+\end{lstlisting}
+
+For a value none of its alternatives takes --- \texttt{digit 7},
+\texttt{sign 0} --- such a case raises
+\texttt{Non-exhaustive patterns in case}, as in GHC (which puts the source
+position in front).  It is an error like one raised by \texttt{error}:
+\texttt{try} and \texttt{catch} receive exactly that text, and it is raised
+when the value of the case is needed, not where the case stands.  For
+\texttt{digit} the compiler also prints a warning (``literal patterns
+\ldots{} have no catch-all''), since a final \texttt{\_ -> \ldots}
+alternative always closes that gap.  A lambda whose pattern does not match
+its argument raises \texttt{Non-exhaustive patterns in lambda}.
+
 \subsection{Braces, Semicolons, and the Case without Alternatives}
 
 The alternatives may be written on one line, separated by semicolons, with

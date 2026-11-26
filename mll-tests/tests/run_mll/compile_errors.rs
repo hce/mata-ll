@@ -5749,7 +5749,7 @@ main = print ((\(Just a) (Just b) -> a + b) (Nothing :: Maybe Int) (error "secon
     let err = mlua::Lua::new().load(&lua_code).set_name("lambda_partial").exec()
         .expect_err("a non-matching lambda pattern raises");
     let msg = err.to_string();
-    assert!(msg.contains("non-exhaustive lambda pattern"), "{msg}");
+    assert!(msg.contains("Non-exhaustive patterns in lambda"), "{msg}");
     assert!(!msg.contains("second forced first"), "first pattern is matched first:\n{msg}");
 }
 
@@ -9502,6 +9502,69 @@ fn empty_case_on_an_inhabited_type_is_non_exhaustive() {
         all.extend_from_slice(needles);
         expect_compile_error(&format!("{decls}{tail}"), &[], &all);
     }
+}
+
+/// That a case which cannot be proven total now ends in an alternative
+/// that fails at run time changes nothing about what is refused at compile
+/// time: a constructor the alternatives leave out is still the compile
+/// error, also when the alternatives that are there match literals or
+/// carry guards (the literal column and the guarded rows count as covering
+/// for the rejection, and as not covering for the proof). And a case over
+/// literals alone still compiles, with the warning that says what happens
+/// to the values it does not list. (Q105)
+#[test]
+fn partial_case_keeps_its_rejections_and_its_warning() {
+    let tail = "\nmain :: IO ()\nmain = print 1\n";
+    let cases: &[(&str, &[&str])] = &[
+        // a literal under a constructor: the missing constructor is named
+        ("f :: Maybe Int -> Int\nf m = case m of\n  Just 1 -> 1\n", &["case expression in 'f'", "missing patterns for Nothing"]),
+        // a literal next to a Bool: the missing Bool is named
+        ("f :: (Int, Bool) -> Int\nf p = case p of\n  (1, True) -> 1\n  (2, True) -> 2\n", &["case expression in 'f'", "missing patterns for (_, False)"]),
+        // guards on every alternative, and a constructor none of them names
+        ("data T = A | B Int | C\nf :: T -> Int\nf t = case t of\n  A | False -> 0\n  B n | n > 0 -> n\n", &["case expression in 'f'", "missing patterns for C"]),
+        // a list case without the empty list
+        ("f :: [Int] -> Int\nf xs = case xs of\n  (1 : _) -> 1\n", &["case expression in 'f'", "missing patterns for []"]),
+        // a function's equations likewise
+        ("f :: Maybe Int -> Int\nf (Just 1) = 1\n", &["Non-exhaustive patterns in 'f'", "missing patterns for Nothing"]),
+    ];
+    for (decls, needles) in cases {
+        let mut all = vec!["Non-exhaustive patterns"];
+        all.extend_from_slice(needles);
+        expect_compile_error(&format!("{decls}{tail}"), &[], &all);
+    }
+
+    let src = r#"
+c :: Int -> String
+c n = case n of
+  1 -> "one"
+  2 -> "two"
+
+s :: Maybe String -> Int
+s m = case m of
+  Just "a" -> 1
+  Nothing -> 0
+
+quiet :: Int -> Int -> Int
+quiet a b = case a of
+  n | n > b -> 1
+    | n < b -> 2
+
+main :: IO ()
+main = putStrLn (c 1)
+"#;
+    let result = compile(src, Path::new("."), &[])
+        .expect("a case over literals stays accepted");
+    let rendered: Vec<String> =
+        result.warnings.iter().map(|w| format!("{}", w)).collect();
+    assert_eq!(rendered.len(), 2, "one warning per literal case, none for guards: {rendered:?}");
+    assert!(rendered[0].contains("literal patterns in the case expression in 'c' have no catch-all")
+        && rendered[0].contains("(not one of 1, 2)")
+        && rendered[0].contains("fail at runtime with 'Non-exhaustive patterns'")
+        && rendered[0].contains("3:7"),
+        "the warning names the unmatched values, what happens to them and where the case is: {}", rendered[0]);
+    assert!(rendered[1].contains("case expression in 's'")
+        && rendered[1].contains("Just (not one of \"a\")"),
+        "a literal under a constructor is named in place: {}", rendered[1]);
 }
 
 /// What a type without constructors derives: `Enum` and `Bounded` are

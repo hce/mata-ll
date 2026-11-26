@@ -218,7 +218,7 @@ impl Checker {
                 TExprKind::App(
                     Box::new(TExpr::new(TExprKind::Var("error".into()), Ty::Unit)),
                     Box::new(TExpr::new(
-                        TExprKind::Lit(TLiteral::Str(b"Non-exhaustive patterns in case".to_vec())),
+                        TExprKind::Lit(TLiteral::Str(crate::ast::CASE_FAILURE.as_bytes().to_vec())),
                         Ty::Con("String".into()),
                     )),
                 ),

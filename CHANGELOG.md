@@ -44,6 +44,78 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A `case` that no alternative matches fails, wherever the compiler
+  puts it** (silent wrong result, or a crash far from the cause). For
+
+      g :: Int -> Int
+      g x = case x of
+        1 -> 10
+        2 -> 20
+      main :: IO ()
+      main = do
+        print (g 1 + 1)
+        print (g 6 + 1)
+
+  GHC prints `11` and raises `FILE:(2,7)-(4,9): Non-exhaustive patterns
+  in case`. mata-ll printed `11` and stopped with "attempt to perform
+  arithmetic on a nil value": `g 6` was Lua's nil. Where nothing
+  inspected the value it travelled on — `try (g 6 `seq` pure ())` was
+  `Right`, a case that chooses between actions ran nothing and reported
+  success, `let !v = g 6 in 5` was `5` — and the compiler's own warning
+  at such a case promised the error that did not come ("the unmatched
+  values fail at runtime with 'Non-exhaustive patterns'").
+
+  A case is emitted by one of two emitters. In statement position — the
+  body of a function, the last statement of an action — it goes through
+  the match compiler that also emits a function's equations, which puts
+  a fall-off statement behind every chain it cannot see to be complete.
+  In value position — a suspended value, an argument, a copy of `g`
+  inlined where the scrutinee is the constant `6` — it builds its own
+  `if` chain, and that chain ended at its last `elseif`. So the same
+  case raised or yielded nil depending on where it was written and on
+  what the inliner did with it, for every literal type the match is
+  native for (`Int`, `Number`, `String`; an `Integer` case happened to
+  raise because its function was not inlined), and also for a case in a
+  class method, a `where` binding, a local function or a lambda.
+
+  That a case is complete is now established once, where it can be
+  known: in the type checker. A case in the typed tree is total — the
+  coverage matrix proves that its alternatives match every value and
+  yield a result for it (a third posture of the matrix, in which a
+  literal covers only itself, nothing about a GADT's index is taken on
+  trust, and an alternative whose guards may all fail contributes
+  nothing), or its last alternative is `_ -> error "Non-exhaustive
+  patterns in case"`, written by the checker (`lower_match_failures`).
+  The failure is an ordinary call of `error`, so every later stage
+  already treats it correctly: both emitters emit it as the branch it
+  is, in every position and in every inlined or specialized copy; a
+  suspended case stays suspended and fails only when its value is
+  demanded; `try` and `catch` receive exactly GHC's text (without GHC's
+  source span; the fall-off statement's message arrived with the
+  position of the generated Lua in front). Demand analysis leaves the
+  failing alternative out of what "every alternative forces", as it
+  always left the fall-off out, so an accumulator threaded through such
+  a case stays strict. A case that is proven total — a catch-all, every
+  constructor, guards ending in `otherwise` — compiles to exactly the
+  Lua it compiled to before. One that is not proven carries the branch
+  also where it is in fact total (`n | n > 0 -> …; n | n <= 0 -> …`).
+
+  The same text now ends a case whose guards all fail and the
+  fall-through of alternatives with pattern guards or a `where` block
+  (both raised the bare `Non-exhaustive patterns`, and inside a local
+  function `Non-exhaustive patterns in <that function>`), and a lambda
+  whose pattern does not match raises GHC's `Non-exhaustive patterns in
+  lambda` (it raised "non-exhaustive lambda pattern"). What is rejected
+  at compile time is unchanged — a constructor the alternatives leave
+  out is still the error — and so is the warning for literals without a
+  catch-all. A function without a matching equation keeps its own
+  fall-off and text (HASKDIFF.md, "Error handling is string-based").
+  (Fresh-eyes Q105; GHC-goldened case `case_match_failure`;
+  `case_without_a_matching_alternative_raises_ghcs_error`,
+  `partial_case_keeps_its_rejections_and_its_warning`,
+  `failing_alternative_is_emitted_only_for_an_unproven_case`,
+  `linear_scrutinee_of_a_partial_case_is_checked_as_written`.)
+
 - **A function-typed value keeps its parameter count through every
   compiled body that is shared between types** (crash). For
 

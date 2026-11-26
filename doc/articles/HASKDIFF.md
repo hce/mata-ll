@@ -664,12 +664,30 @@ types, `SomeException`, `IOException`, or `catches`.
 A failed match raises GHC's text without GHC's source location: a
 pattern binding whose pattern does not match raises `Non-exhaustive
 patterns in Just k` where GHC writes `FILE:5:7-35: Non-exhaustive
-patterns in Just k`, as a local function without a matching equation
-raises `Non-exhaustive patterns in f` (a top-level function's fall-off
-is the bare `Non-exhaustive patterns`, CAVEATS.md). (The do-bind
-failure below does carry
+patterns in Just k`; a `case` no alternative matches raises
+`Non-exhaustive patterns in case` (GHC: `FILE:(2,7)-(4,9):
+Non-exhaustive patterns in case`), and a lambda whose pattern does not
+match `Non-exhaustive patterns in lambda`. Why no location: the text is
+a string of the generated program, and a path in it would make the
+generated Lua depend on where the source file lies. The texts of a
+function's failure differ beyond that. GHC writes `Non-exhaustive
+patterns in function f` for all of them; here a local function without
+a matching equation raises `Non-exhaustive patterns in f`, a top-level
+function's fall-off is the bare `Non-exhaustive patterns` with the
+position in the generated Lua in front (CAVEATS.md), a local function
+of one equation whose guards all fail raises `non-exhaustive guards`,
+and a guarded value binding (`limit | n > 100 = 1`) `Non-exhaustive
+guards in 'limit'`. (The
+do-bind failure below does carry
 its location: its text is the argument of `fail`, which a program can
 observe without an exception.)
+
+Which error a call raises that both fails to match and is given an
+argument that is itself an error can differ from unoptimized GHC: an
+argument every returning path of a function evaluates is evaluated at
+the call (CAVEATS.md, "Non-exhaustive patterns are rejected at compile
+time"). GHC takes the same freedom when it optimizes (its "imprecise
+exceptions").
 
 ## Do-bind failure is MonadFail; the exception is a string
 

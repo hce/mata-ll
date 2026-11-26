@@ -41,7 +41,7 @@ impl Checker {
         rows: &[Vec<PatCell<'_>>],
         col_tys: &[Option<Ty>],
     ) -> Vec<String> {
-        self.missing_witnesses(rows, col_tys, WITNESS_CAP, false)
+        self.missing_witnesses(rows, col_tys, WITNESS_CAP, Posture::Reject)
             .into_iter()
             .map(|w| {
                 let row: Vec<String> = w.into_iter().map(|c| c.text).collect();
@@ -65,7 +65,7 @@ impl Checker {
         rows: &[Vec<PatCell<'_>>],
         col_tys: &[Option<Ty>],
     ) -> Vec<String> {
-        self.missing_witnesses(rows, col_tys, WITNESS_CAP, true)
+        self.missing_witnesses(rows, col_tys, WITNESS_CAP, Posture::Warn)
             .into_iter()
             .map(|w| {
                 let row: Vec<String> = w.into_iter().map(|c| c.text).collect();
@@ -167,9 +167,14 @@ impl Checker {
     /// and mata-ll's NonExhaustive is a hard ERROR where GHC only warns —
     /// so an undecidable column errs toward accepting: every row is kept
     /// (as if the column matched anything) and checking continues in the
-    /// remaining columns. Guards are the callers' business: a guarded row
-    /// is counted as covering (its fall-off is a deliberate runtime
-    /// error — see non_exhaustive_live.mll).
+    /// remaining columns. That is the `Reject` posture; `Warn` and `Prove`
+    /// decide the same question with less taken on trust (`Posture`).
+    /// Guards are the callers' business: every row passed counts as
+    /// covering what its patterns match. The rejecting and warning callers
+    /// pass guarded rows too (a guard chain's fall-off is a deliberate
+    /// runtime error — see non_exhaustive_live.mll); the proving caller
+    /// passes only the rows that cannot fall through
+    /// (`case_is_proven_total`).
     ///
     /// Bool literal patterns ARE decidable — `True`/`False` parse as
     /// literals but form a two-constructor domain, and the old
@@ -182,7 +187,7 @@ impl Checker {
         rows: &[Vec<PatCell<'_>>],
         col_tys: &[Option<Ty>],
         cap: usize,
-        open_lits: bool,
+        posture: Posture,
     ) -> Vec<Vec<Witness>> {
         if cap == 0 {
             return Vec::new();
@@ -196,15 +201,15 @@ impl Checker {
 
         // Undecidable column. Hard posture: keep every row
         // (over-approximate coverage — sound for a hard error) and continue
-        // right of it. Warning posture (open_lits): a literal covers
+        // right of it. Warning and proving postures: a literal covers
         // exactly itself — specialize per distinct seen literal (a
         // decidable gap BEHIND a literal is still found), then the
         // complement, which only catch-all rows cover.
         if heads.iter().any(|h| matches!(h, Head::OtherLit(_))) {
-            if !open_lits {
+            if posture == Posture::Reject {
                 let sub: Vec<Vec<PatCell<'_>>> = rows.iter().map(|r| r[1..].to_vec()).collect();
                 return prepend_witness(
-                    self.missing_witnesses(&sub, rest_tys, cap, open_lits),
+                    self.missing_witnesses(&sub, rest_tys, cap, posture),
                     Witness::atomic("_"),
                 );
             }
@@ -232,7 +237,7 @@ impl Checker {
                 let text = literal_witness_text(lit);
                 let w = Witness { atomic: !text.starts_with('-'), text };
                 out.extend(prepend_witness(
-                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), open_lits),
+                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture),
                     w,
                 ));
             }
@@ -246,7 +251,7 @@ impl Checker {
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.extend(prepend_witness(
-                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), open_lits),
+                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture),
                     Witness::atomic(format!("(not one of {})", listed)),
                 ));
             }
@@ -282,7 +287,7 @@ impl Checker {
                     _ => {}
                 }
             }
-            return self.missing_witnesses(&sub_rows, &sub_tys, cap, open_lits)
+            return self.missing_witnesses(&sub_rows, &sub_tys, cap, posture)
                 .into_iter()
                 .map(|mut w| {
                     let comps: Vec<Witness> = w.drain(..arity).collect();
@@ -309,7 +314,7 @@ impl Checker {
                     .collect();
                 let name = if want { "True" } else { "False" };
                 out.extend(prepend_witness(
-                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), open_lits),
+                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture),
                     Witness::atomic(name),
                 ));
                 if out.len() >= cap {
@@ -378,7 +383,10 @@ impl Checker {
                 }
                 let arity = cinfo.field_types.len();
                 if seen.contains(&ckey.as_str()) {
-                    if index_refined {
+                    // The proving posture takes nothing on trust: it
+                    // recurses as for any other type, which can only ask
+                    // for more than the refined index lets arrive.
+                    if index_refined && posture != Posture::Prove {
                         continue;
                     }
                     // Specialize by this constructor and recurse into its
@@ -413,7 +421,7 @@ impl Checker {
                             _ => {}
                         }
                     }
-                    let sub = self.missing_witnesses(&sub_rows, &sub_tys, cap - out.len(), open_lits);
+                    let sub = self.missing_witnesses(&sub_rows, &sub_tys, cap - out.len(), posture);
                     out.extend(sub.into_iter().map(|mut w| {
                         let args: Vec<Witness> = w.drain(..arity).collect();
                         let mut row = vec![Witness::of_con(ckey, &args)];
@@ -428,7 +436,7 @@ impl Checker {
                         .filter(|(_, h)| matches!(h, Head::Wild))
                         .map(|(r, _)| r[1..].to_vec())
                         .collect();
-                    let sub = self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), open_lits);
+                    let sub = self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture);
                     out.extend(sub.into_iter().map(|mut w| {
                         let args = vec![Witness::atomic("_"); arity];
                         let mut row = vec![Witness::of_con(ckey, &args)];
@@ -446,7 +454,7 @@ impl Checker {
             .map(|(r, _)| r[1..].to_vec())
             .collect();
         prepend_witness(
-            self.missing_witnesses(&sub_rows, rest_tys, cap, open_lits),
+            self.missing_witnesses(&sub_rows, rest_tys, cap, posture),
             Witness::atomic("_"),
         )
     }
@@ -547,6 +555,30 @@ impl Checker {
 /// without exploding on wide types.
 const WITNESS_CAP: usize = 4;
 
+/// What the coverage matrix is asked (`Checker::missing_witnesses`). The
+/// three differ only where coverage cannot be decided, and each errs to
+/// the side its answer is used for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Posture {
+    /// May the match be REJECTED? A witness is a compile error, so what
+    /// cannot be decided counts as covered: a literal column matches
+    /// anything, and a seen constructor of an index-refined GADT covers
+    /// without a look at its arguments.
+    Reject,
+    /// Which values of a literal column does nothing match? A literal
+    /// covers exactly itself; a witness is a warning. Index-refined
+    /// constructors are trusted as in `Reject`, so no warning names a
+    /// value the index rules out.
+    Warn,
+    /// Is the match PROVEN total? Nothing is trusted: a literal covers
+    /// itself, and an index-refined constructor's arguments and sibling
+    /// columns are checked like any other's — asking for more than can
+    /// arrive, never for less. An empty answer is a proof; a witness only
+    /// says the proof was not found, and the match keeps its failing
+    /// alternative (`Checker::case_is_proven_total`).
+    Prove,
+}
+
 /// A cell of the coverage matrix: a borrowed source pattern, or a
 /// synthetic wildcard introduced when specialization expands a catch-all
 /// row into a constructor's argument columns.
@@ -564,7 +596,7 @@ enum Head<'a> {
     Tup(&'a [Pattern]),
     BoolLit(bool),
     /// A non-Bool, non-Unit literal: infinite domain, undecidable column.
-    /// Carries the literal so the warning posture (`open_lits`) can
+    /// Carries the literal so the warning and proving postures can
     /// specialize per distinct value and render the complement.
     OtherLit(&'a Literal),
 }
@@ -689,41 +721,69 @@ fn has_open_literal(p: &Pattern) -> bool {
     }
 }
 
-/// Give every case without alternatives in `e` the one alternative `!_ ->
-/// error "…"`. A `case v of {}` (GHC's EmptyCase) evaluates its scrutinee
-/// and has nothing to continue with: GHC compiles it to a case that forces
-/// the scrutinee and then fails, so `case undefined :: Void of {}` raises
-/// the scrutinee's error, not a match failure. That is this alternative,
-/// which every later stage already knows how to analyse and emit — the
-/// tree that leaves the checker holds no case without a branch, and demand
-/// analysis, the WHNF mirrors and the match compiler have no new shape to
-/// agree on. It is written only after the usage check has run: a `%1`
-/// scrutinee is consumed by the case, and the `_` of this alternative
-/// would read as discarding it.
-fn lower_empty_cases(e: &mut TExpr) {
-    e.visit_children_mut(&mut lower_empty_cases);
+/// A guard that holds whatever its alternative binds: `otherwise`, or the
+/// literal `True`. `otherwise` is read by its spelling, as demand analysis
+/// and the emitter read it; an alternative that binds a variable of that
+/// name itself is taken for covering here although its guard may fail, and
+/// then fails through the fall-off statement the match emitter puts
+/// behind every guarded match (`pattern_match_guarded_block_tails`).
+fn guard_always_holds(cond: &TExpr) -> bool {
+    match &cond.kind {
+        TExprKind::Paren(inner) => guard_always_holds(inner),
+        TExprKind::Var(n) => n == "otherwise",
+        TExprKind::Lit(TLiteral::Bool(b)) => *b,
+        _ => false,
+    }
+}
+
+/// Write out, in every case of `e`, the alternative that fails — the
+/// lowering that establishes the invariant every stage after the checker
+/// relies on: A CASE IN THE TYPED TREE IS TOTAL. Its alternatives are
+/// proven to match every value of the scrutinee's type and to yield a
+/// result for it (`Checker::case_is_proven_total`), or its last
+/// alternative is the one written here, which matches whatever is left
+/// and raises GHC's error for the construct, "Non-exhaustive patterns in
+/// case". The failure is therefore ordinary tree: a call of `error`, which
+/// the WHNF and cheapness mirrors already read as a call that can raise
+/// (so a suspended case stays suspended), the folder already refuses to
+/// hoist or delete, `try`/`catch` already catch, and every match emitter —
+/// value position, statement position, an action's terminal, an inlined
+/// or specialized copy — already emits as the branch it is. No emitter has
+/// to know that a case can fail, and none may assume it cannot: before
+/// this lowering existed the value-position emitter closed its `if` chain
+/// without an `else`, and a case over literals yielded Lua's nil for a
+/// value it did not list. One reader tells the failing alternative from
+/// the others, a join over the alternatives such as demand analysis's
+/// (`TCaseBranch::is_match_failure`).
+///
+/// Two shapes are lowered:
+///
+///   * the fall-off marker of a case the checker could not prove total
+///     (`TCaseBranch::fall_off`) becomes `_ -> error "…"`. Being last, it
+///     is reached exactly by the values no alternative above it took — a
+///     pattern mismatch, or a guard chain none of whose guards held.
+///   * a case without alternatives (`case v of {}`, GHC's EmptyCase) gets
+///     `!_ -> error "…"`: it evaluates its scrutinee and has nothing to
+///     continue with. GHC compiles it to a case that forces the scrutinee
+///     and then fails, so `case undefined :: Void of {}` raises the
+///     scrutinee's error, not a match failure.
+///
+/// It runs only after the usage check has read the case as written: a `%1`
+/// scrutinee is consumed by the case, and the `_` of the failing
+/// alternative would read as discarding it.
+fn lower_match_failures(e: &mut TExpr) {
+    e.visit_children_mut(&mut lower_match_failures);
     let ty = e.ty.clone();
-    if let TExprKind::Case { branches, .. } = &mut e.kind
-        && branches.is_empty()
-    {
-        let string = Ty::Con("String".into());
-        branches.push(TCaseBranch {
-            pattern: TPattern::Bang(Box::new(TPattern::Wildcard)),
-            guards: Vec::new(),
-            body: Some(TExpr::new(
-                TExprKind::App(
-                    Box::new(TExpr::new(
-                        TExprKind::Var(crate::ast::WiredIn::Error.name().to_string()),
-                        Ty::arrow(string.clone(), ty.clone()),
-                    )),
-                    Box::new(TExpr::new(
-                        TExprKind::Lit(TLiteral::Str(b"Non-exhaustive patterns in case".to_vec())),
-                        string,
-                    )),
-                ),
-                ty,
-            )),
-        });
+    if let TExprKind::Case { branches, .. } = &mut e.kind {
+        if branches.is_empty() {
+            branches.push(TCaseBranch {
+                pattern: TPattern::Bang(Box::new(TPattern::Wildcard)),
+                guards: Vec::new(),
+                body: Some(match_failure_expr(ty)),
+            });
+        } else if branches.last().is_some_and(TCaseBranch::is_fall_off) {
+            *branches.last_mut().expect("checked non-empty") = TCaseBranch::match_failure(ty);
+        }
     }
 }
 
@@ -1102,7 +1162,7 @@ impl Checker {
         let mut tfun = tfun;
         for clause in &mut tfun.clauses {
             clause.map_exprs(&mut |mut e| {
-                lower_empty_cases(&mut e);
+                lower_match_failures(&mut e);
                 e
             });
         }
@@ -3173,7 +3233,7 @@ impl Checker {
         // and whether the EMPTY alternative list covers the scrutinee's
         // type is judged below. The typed tree keeps it that way only
         // until the binding's usage check has read it
-        // (`lower_empty_cases`).
+        // (`lower_match_failures`).
         let written_empty = branches.is_empty();
         let (ts, scrut_ty, s1) = self.infer_expr(scrutinee, env)?;
         let checking = expected.is_some();
@@ -3292,11 +3352,49 @@ impl Checker {
                 &warn_rows, &[Some(resolved_scrut_ty.clone())], self.arising_at);
         }
 
+        // Every case that leaves the checker is total (the invariant
+        // `lower_match_failures` states): one that is not proven so gets
+        // the alternative that fails. A rejected case needs none, and a
+        // case without alternatives gets its own (`lower_match_failures`).
+        if missing.is_empty()
+            && !written_empty
+            && !self.case_is_proven_total(&case_patterns, &tbranches, &resolved_scrut_ty)
+        {
+            tbranches.push(TCaseBranch::fall_off());
+        }
+
         let final_ty = result_ty.apply_subst(&subst);
         Ok((
             TExpr::new(TExprKind::Case { scrutinee: Box::new(ts), branches: tbranches }, final_ty.clone()),
             final_ty, subst,
         ))
+    }
+
+    /// Is every value of `scrut_ty` matched by an alternative that then
+    /// yields a result? The `Prove` posture of the coverage matrix over
+    /// the alternatives that cannot fall through: one without guards, or
+    /// one whose guard chain holds a guard that is always true
+    /// (`guard_always_holds`). An alternative whose guards may all fail
+    /// proves nothing about the values its pattern matches — GHC tries the
+    /// next alternative for them, and past the last one the case fails —
+    /// so its row is left out.
+    ///
+    /// The answer errs to "not proven" only: a case whose guards cover
+    /// every value between them (`n | n > 0 -> …; n | n <= 0 -> …`), or
+    /// whose coverage rests on a GADT index ruling a nested constructor
+    /// out, is total and gets the failing alternative all the same, which
+    /// is then never reached.
+    fn case_is_proven_total(
+        &self,
+        patterns: &[&Pattern],
+        tbranches: &[TCaseBranch],
+        scrut_ty: &Ty,
+    ) -> bool {
+        let rows: Vec<Vec<PatCell<'_>>> = patterns.iter().zip(tbranches)
+            .filter(|(_, b)| b.guards.is_empty() || b.guards.iter().any(|g| guard_always_holds(&g.condition)))
+            .map(|(p, _)| vec![PatCell::P(p)])
+            .collect();
+        self.missing_witnesses(&rows, &[Some(scrut_ty.clone())], 1, Posture::Prove).is_empty()
     }
 
     /// The deviation note for a branch body that failed against an

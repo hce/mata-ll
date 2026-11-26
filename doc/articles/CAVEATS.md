@@ -174,8 +174,8 @@ constructor returns), and at any other type it is rejected, naming the
 constructors — or `_` for a type that is not a data type (a number, a
 function, a type variable).
 
-Gaps the checker deliberately does NOT reject — they compile to a runtime
-fallthrough:
+Gaps the checker deliberately does NOT reject — they compile to a match
+that fails at run time for the values it leaves out:
 
   - a guard chain with no always-true fallback (`f n | n < 0 = …` with no
     `otherwise`) — the fall-off is your stated intent;
@@ -199,7 +199,22 @@ fallthrough:
     with a `where` block and no guards, and a function equation with
     plain guards under a `where` block, stay under the check.
 
-The runtime fallthrough calls:
+What the failure is depends on the construct, as in GHC.
+
+A `case` raises `Non-exhaustive patterns in case` — GHC's text without the
+source span GHC puts in front — for a value none of its alternatives
+takes: an alternative's pattern did not match, or its guards all failed
+and no later alternative matched. It is an error like one raised by
+`error`: `try` and `catch` hand a handler exactly that text, and it is
+raised when the case's VALUE is demanded, not where the case stands (`let
+v = case x of 1 -> 10` costs nothing until `v` is used). The compiler
+writes this failure into every case it cannot prove complete, wherever the
+case ends up in the generated code. For a case over number or string
+literals without a catch-all it also warns ("literal patterns … have no
+catch-all"), because that is the one gap a catch-all alternative always
+closes; a case whose guards may all fail gets no warning.
+
+A function without a matching equation calls:
 
     error("Non-exhaustive patterns")
 
@@ -207,15 +222,16 @@ A top-level function's message does not include the function name or the
 `.mll` source location, so it can be hard to track down (a caught message
 carries the position in the generated Lua in front, see "`getLine`/`readLine`
 at end of input" below); a local function's names it, `Non-exhaustive patterns
-in <name>`.
+in <name>`. A lambda whose pattern does not match its argument raises
+`Non-exhaustive patterns in lambda`.
 
-One shape does not reach that call, a known defect that is queued: a `case`
-expression over number or string literals with no catch-all alternative (`case
-x of 1 -> 10; 2 -> 20`) raises nothing for a value it does not list. The
-expression yields Lua's `nil`, and the program fails where that value is next
-used (`attempt to perform arithmetic on a nil value`). The compiler warns at
-such a `case` ("literal patterns … have no catch-all"); add the catch-all. A
-FUNCTION defined by literal equations (`f 0 = …; f 1 = …`) raises as described.
+One thing a program can observe differs from GHC without optimization: a
+function that is strict in an argument on every path that returns
+evaluates that argument when it is called, also on a call whose match then
+fails. `go acc n = case n of 0 -> acc; 1 -> go (acc + 1) 0`, called as `go
+undefined 5`, raises `undefined`'s error where unoptimized GHC raises the
+match failure. Both are errors of the same call; which one is reported is
+the freedom GHC's own strictness analysis takes when it optimizes.
 
 ## Int overflow wraps silently
 
@@ -421,7 +437,8 @@ string is exactly that text, as is the argument of a caught `error` call.
 (An error the generated code or the runtime raises itself — a zero divisor,
 `Non-exhaustive patterns` from a top-level function — does carry Lua's
 chunk-position prefix, `[string "…"]:LINE: `, in front; match such a message
-by its suffix.) `LIO`'s `readLine :: IO String` has the identical EOF
+by its suffix. A `case` no alternative matches is not one of these: its
+`Non-exhaustive patterns in case` arrives as it is.) `LIO`'s `readLine :: IO String` has the identical EOF
 guard with its own message, `LIO.readLine: end of input` — a string error
 with no typed predicate, like `getLine`'s. `LIO.readStdin`,
 the format-argument reader, is still the raw `io.read` binding: at end of

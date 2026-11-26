@@ -146,6 +146,20 @@ pub enum WiredIn {
     Seq,
 }
 
+/// What a `case` raises for a value none of its alternatives takes: GHC's
+/// text for the construct, without the source span GHC puts in front (the
+/// convention of every match failure here — a path in a runtime string
+/// would make the emitted Lua depend on where the source file lies). One
+/// spelling for the three places that write the failing alternative: the
+/// checker's lowering of a case it could not prove total and of a case
+/// without alternatives, the parser's fall-through lowering of guarded
+/// alternatives, and the derived methods of a type without constructors.
+pub const CASE_FAILURE: &str = "Non-exhaustive patterns in case";
+
+/// What a lambda raises for an argument its pattern does not match (GHC's
+/// text, as `CASE_FAILURE`).
+pub const LAMBDA_FAILURE: &str = "Non-exhaustive patterns in lambda";
+
 /// What a `WiredIn::reference` spelling starts with. `<` and the space
 /// are in no source name.
 const WIRED_IN_REFERENCE_PREFIX: &str = "<wired-in ";

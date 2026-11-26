@@ -358,6 +358,15 @@ impl CodeGen {
                 // `elseif`s, an unconditioned branch past the first becomes the
                 // `else` and ends the chain (later branches are unreachable),
                 // and an unconditioned FIRST branch needs no `if` at all.
+                // A chain that ends on a conditioned branch gets no `else`
+                // here, and needs none: a case in the typed tree is total
+                // (`lower_match_failures` in the type checker) — proven to
+                // match every value, or ending in the alternative that
+                // fails, which is unconditioned and so IS the `else`. This
+                // emitter must not be the one to decide that a case cannot
+                // fail: it once was, by leaving the `else` out, and a case
+                // over literals evaluated to nil for a value it did not
+                // list.
                 let mut chain: Option<(Expr, Block)> = None;
                 let mut elseifs: Vec<(Expr, Block)> = Vec::new();
                 let mut else_b: Option<Block> = None;

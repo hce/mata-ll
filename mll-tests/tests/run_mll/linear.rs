@@ -1141,3 +1141,63 @@ fn linear_case_alternative_where_block_is_a_binding_group() {
     assert!(msg.contains("'t' must be consumed exactly once"), "{}", msg);
     assert!(msg.contains("'k' is used more than once"), "{}", msg);
 }
+
+/// The alternative that fails, which the checker writes at the end of a
+/// case it cannot prove total, is no alternative of the program to the
+/// usage check: a `%1` scrutinee matched against literals, or by
+/// alternatives whose guards may all fail, is accepted as it was — the `_`
+/// of the failing alternative does not read as discarding the value — and
+/// a wildcard alternative the PROGRAM writes over such a scrutinee is
+/// still the discard it is. The accepted functions fail at run time for a
+/// value they do not list, like any other case. (Q105)
+#[test]
+fn linear_scrutinee_of_a_partial_case_is_checked_as_written() {
+    let source = r#"
+data P = P Int Int
+
+byLiteral :: Int %1 -> Int
+byLiteral x = case x of
+  1 -> 10
+  2 -> 20
+
+byNested :: (Int, Int) %1 -> Int
+byNested p = case p of
+  (0, b) -> b
+  (a, 0) -> a
+
+byGuard :: P %1 -> Int
+byGuard p = case p of
+  P a b | True -> a + b
+
+message :: Either String a -> String
+message r = case r of
+  Left msg -> msg
+  Right _ -> "no failure"
+
+main :: IO ()
+main = do
+  assert (byLiteral 2 + byNested (0, 1) + byGuard (P 1 2) == 24) "the listed values"
+  a <- try (print (byLiteral 3))
+  assert (message a == "Non-exhaustive patterns in case") "an unlisted literal"
+  b <- try (print (byNested (1, 1)))
+  assert (message b == "Non-exhaustive patterns in case") "an unlisted pair"
+"#;
+    let lua_code = compile(source, Path::new("."), &[])
+        .unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"))
+        .lua_code;
+    let lua = mlua::Lua::new();
+    lua.load(&lua_code).set_name("linear_partial_case").exec().expect("runs");
+
+    let msg = expect_linear_reject(
+        r#"
+f :: Maybe Int %1 -> Int
+f m = case m of
+  Just 1 -> 10
+  _ -> 0
+
+main :: IO ()
+main = print (f Nothing)
+"#,
+    );
+    assert!(msg.contains("matched by a wildcard"), "{}", msg);
+}

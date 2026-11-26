@@ -831,6 +831,13 @@ impl<'a> UsageCk<'a> {
                 let taint_src = self.taint_source(&u_s);
                 let mut alts: Vec<Usage> = Vec::with_capacity(branches.len());
                 for br in branches {
+                    // The fall-off marker is not an alternative of the
+                    // program: nothing is bound, used or returned on it
+                    // (the match fails), and its `_` discards nothing the
+                    // program could have consumed.
+                    if br.is_fall_off() {
+                        continue;
+                    }
                     if let Some((src, _)) = &taint_src
                         && pattern_has_as(&br.pattern)
                     {

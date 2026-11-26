@@ -1,0 +1,95 @@
+30
+overInt: raised
+2
+overString: raised
+1
+overInteger: raised
+3
+overNumber: raised
+2
+overNegative: raised
+3
+overPoly Int: raised
+overPoly Number: raised
+overPoly Integer: raised
+2
+underTuple: raised
+underTuple other: raised
+0
+underJust: raised
+2
+underBoth: raised
+2
+underList: raised
+underList other: raised
+2
+underGadt: raised
+underGadt pair: raised
+literalGuards: raised
+7
+constructorGuards A: raised
+constructorGuards B: raised
+2
+variableGuards: raised
+3
+mixedGuards: raised
+mixedGuards other: raised
+9
+5
+class method: raised
+1
+class method pair: raised
+constant: raised
+201
+inWhere: raised
+5
+inLocalFunction: raised
+20
+inLambda: raised
+6
+inLoop: raised
+one
+asAction 1: completed
+asAction: raised
+lastStatement runs
+lastStatement 2: completed
+lastStatement runs
+lastStatement: raised
+boundStatement 2: completed
+boundStatement: raised
+5
+unusedLet demanded: raised
+5
+unusedWhere demanded: raised
+1
+3
+True
+2
+7
+unusedComponent demanded: raised
+strictLet: raised
+0
+sequenced: raised
+unusedDoLet runs
+unusedDoLet: completed
+returnedDoLet runs
+returnedDoLet: raised
+returnedDoLet runs
+returnedDoLet undemanded: completed
+joined: raised
+"one!"
+clauses: raised
+localClauses: raised
+lambdaConstructor: raised
+lambdaLiteral: raised
+letPattern: raised
+7
+bangPattern: raised
+wherePattern: raised
+Just 5
+Nothing
+[1,3]
+[10,30]
+pure: returned unevaluated
+caught
+done

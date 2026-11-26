@@ -1038,7 +1038,7 @@ message r = case r of
 main :: IO ()
 main = do
     a <- try (print (unwrap 1 Nothing))
-    assert (message a == "non-exhaustive lambda pattern") "a pattern lambda"
+    assert (message a == "Non-exhaustive patterns in lambda") "a pattern lambda"
     b <- try (print (pick 5 1))
     assert (message b == "non-exhaustive guards") "a where guard chain"
     c <- try (bound 1)
@@ -1530,3 +1530,102 @@ fn case_alternative_where_block_is_evaluated_when_demanded() {
     let cases: Vec<(&str, &str)> = cases.iter().map(|(s, m)| (s.as_str(), *m)).collect();
     expect_raise_after_before(&cases);
 }
+
+// A case that no alternative matches raises GHC's error for the construct,
+// "Non-exhaustive patterns in case" (GHC puts the source span in front),
+// as an ordinary error: `try` hands a handler exactly that text, with no
+// position of the generated Lua in front. One text for every way the
+// compiler emits a case — the body of a function, a copy inlined where the
+// scrutinee is a constant, a suspended value, an action, guards that all
+// fail, the fall-through of alternatives the parser lowers — and for a
+// case inside a local function, whose own failure names the function. A
+// lambda's failed pattern is "Non-exhaustive patterns in lambda". Before,
+// a case over number or string literals in value position ended without a
+// failing branch and evaluated to Lua's nil. The accepting side, and the
+// agreement with GHC on WHEN each fails, is case_match_failure.mll. (Q105)
+#[test]
+fn case_without_a_matching_alternative_raises_ghcs_error() {
+    let source = r#"
+data T = A | B Int
+
+inBody :: (Int, Bool) -> Int
+inBody p = case p of
+  (1, _) -> 1
+  (2, True) -> 2
+
+inlined :: Int -> Int
+inlined x = case x of
+  1 -> 10
+  2 -> 20
+
+overString :: String -> Int
+overString s = case s of
+  "a" -> 1
+
+guarded :: T -> Int
+guarded t = case t of
+  A | False -> 0
+  B n | n > 0 -> n
+
+lowered :: Maybe Int -> Int
+lowered m = case m of
+  Just n | Just v <- Just n, v > 5 -> v
+  Nothing -> 0
+
+inLocal :: Int -> Int
+inLocal n = go n
+  where
+    go m = case m of
+      n | n > 5 -> 1
+
+asAction :: Int -> IO ()
+asAction x = case x of
+  1 -> putStrLn "one"
+
+message :: Either String a -> String
+message r = case r of
+  Left msg -> msg
+  Right _ -> "no failure"
+
+main :: IO ()
+main = do
+  a <- try (print (inBody (2, False)))
+  assert (message a == "Non-exhaustive patterns in case") "a function's body"
+  b <- try (print (inlined 6 + 1))
+  assert (message b == "Non-exhaustive patterns in case") "a copy inlined over a constant"
+  c <- try (print (overString "z"))
+  assert (message c == "Non-exhaustive patterns in case") "string literals"
+  d <- try (print (guarded A + guarded (B 0)))
+  assert (message d == "Non-exhaustive patterns in case") "guards that all fail"
+  e <- try (print (lowered (Just 1)))
+  assert (message e == "Non-exhaustive patterns in case") "alternatives the parser lowers"
+  f <- try (print (inLocal 1))
+  assert (message f == "Non-exhaustive patterns in case") "a case inside a local function"
+  g <- try (asAction 5)
+  assert (message g == "Non-exhaustive patterns in case") "an action"
+  let suspended = inlined 7
+  h <- try (pure suspended)
+  assert (message h == "no failure") "a suspended case fails only when demanded"
+  i <- try (print suspended)
+  assert (message i == "Non-exhaustive patterns in case") "the suspended case, demanded"
+  j <- try (print ((\(B n) -> n) A))
+  assert (message j == "Non-exhaustive patterns in lambda") "a lambda's pattern"
+  k <- catch (print (inlined 9) >> pure "printed") (\msg -> pure msg)
+  assert (k == "Non-exhaustive patterns in case") "catch receives the same text"
+"#;
+    let lua_code = compile(source, Path::new("."), &[])
+        .expect("partial cases compile, with a warning for the literal ones")
+        .lua_code;
+    let lua = mlua::Lua::new();
+    lua.load(&lua_code).set_name("case_match_failure_text").exec()
+        .expect("each failure should be the case's own, caught with GHC's text");
+
+    // Uncaught, it ends the program where the value is demanded.
+    expect_raise_after_before(&[
+        (
+            "g :: Int -> Int\ng x = case x of\n  1 -> 10\n  2 -> 20\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  let v = g 6\n  print (g 1 + 1)\n  print (v + 1)\n  putStrLn \"after\"\n",
+            "Non-exhaustive patterns in case",
+        ),
+    ]);
+}
+

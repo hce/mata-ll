@@ -864,6 +864,12 @@ pub enum TExprKind {
         then_branch: Box<TExpr>,
         else_branch: Box<TExpr>,
     },
+    /// TOTAL in every tree that has left the type checker: the
+    /// alternatives are proven to match every value of the scrutinee's
+    /// type and to yield a result for it, or the last one is the
+    /// alternative that fails (`TCaseBranch::match_failure`). A pass that
+    /// builds a case builds a total one, and no emitter has to add a
+    /// failure behind a case to keep its end from being left open.
     Case {
         scrutinee: Box<TExpr>,
         branches: Vec<TCaseBranch>,
@@ -961,8 +967,89 @@ pub enum TExprKind {
 pub struct TCaseBranch {
     pub pattern: TPattern,
     pub guards: Vec<TGuard>,
-    /// Same body/guards exclusion as [`TClause`].
+    /// Same body/guards exclusion as [`TClause`]. Inside the type checker
+    /// alone there is a third state, the fall-off marker (`fall_off`).
     pub body: Option<TExpr>,
+}
+
+impl TCaseBranch {
+    /// The fall-off marker: the last alternative of a case the checker
+    /// could not prove total, standing for "no alternative matched" —
+    /// `_` with no right-hand side at all, neither a body nor a guard. It
+    /// exists from the case's coverage check until the enclosing binding's
+    /// usage check has read the case as written; then the checker gives it
+    /// its right-hand side, the match failure (`lower_match_failures`), and
+    /// no later stage ever sees an alternative without one.
+    pub fn fall_off() -> TCaseBranch {
+        TCaseBranch { pattern: TPattern::Wildcard, guards: Vec::new(), body: None }
+    }
+
+    /// Is this the fall-off marker (`fall_off`)?
+    pub fn is_fall_off(&self) -> bool {
+        self.body.is_none() && self.guards.is_empty()
+    }
+
+    /// The alternative that fails, at result type `ty`: `_ -> error
+    /// "Non-exhaustive patterns in case"`. The checker writes it as the
+    /// last alternative of every case it could not prove total (see
+    /// `lower_match_failures` in the type checker, which states the
+    /// invariant), so it is reached exactly by the values no alternative
+    /// of the program took.
+    pub fn match_failure(ty: Ty) -> TCaseBranch {
+        TCaseBranch {
+            pattern: TPattern::Wildcard,
+            guards: Vec::new(),
+            body: Some(match_failure_expr(ty)),
+        }
+    }
+
+    /// Is this the alternative that fails (`match_failure`)? It is an
+    /// alternative like any other to everything that emits or rewrites a
+    /// case. The one thing that reads it apart is a JOIN over the
+    /// alternatives — "what does every alternative force", "what does
+    /// every alternative return": the failure is bottom, forces nothing
+    /// and returns nothing, and so is no party to such a join. Leaving it
+    /// in would have an accumulator that every alternative of the program
+    /// forces count as lazy because the failure does not force it. Forcing
+    /// it at entry then changes one thing, which of two errors a call
+    /// raises that fails to match AND whose argument is itself an error —
+    /// the latitude the entry force of a function without a matching
+    /// equation already takes (`first_clause_forces_on_every_path`), and
+    /// GHC's own under its imprecise exceptions.
+    ///
+    /// Read by shape: the checker's alternative carries no mark, and an
+    /// alternative a program writes in exactly these words is the same
+    /// bottom, to which the same reasoning applies.
+    pub fn is_match_failure(&self) -> bool {
+        matches!(self.pattern, TPattern::Wildcard)
+            && self.guards.is_empty()
+            && self.body.as_ref().is_some_and(|b| matches!(
+                &b.kind,
+                TExprKind::App(f, msg)
+                    if matches!(&f.kind, TExprKind::Var(n) if n == crate::ast::WiredIn::Error.name())
+                        && matches!(&msg.kind, TExprKind::Lit(TLiteral::Str(s))
+                            if s == crate::ast::CASE_FAILURE.as_bytes())
+            ))
+    }
+}
+
+/// `error "Non-exhaustive patterns in case"` at type `ty`: what a case
+/// evaluates to for a value none of its alternatives takes.
+pub fn match_failure_expr(ty: Ty) -> TExpr {
+    let string = Ty::Con("String".into());
+    TExpr::new(
+        TExprKind::App(
+            Box::new(TExpr::new(
+                TExprKind::Var(crate::ast::WiredIn::Error.name().to_string()),
+                Ty::arrow(string.clone(), ty.clone()),
+            )),
+            Box::new(TExpr::new(
+                TExprKind::Lit(TLiteral::Str(crate::ast::CASE_FAILURE.as_bytes().to_vec())),
+                string,
+            )),
+        ),
+        ty,
+    )
 }
 
 impl TClause {

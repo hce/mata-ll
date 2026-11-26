@@ -5980,7 +5980,7 @@ impl Parser {
         self.expect(&Token::Arrow)?;
         let body = self.parse_expr()?;
         let body = Self::let_in(lazy, body);
-        Ok(Self::lambda_from_patterns(pats, body, "non-exhaustive lambda pattern"))
+        Ok(Self::lambda_from_patterns(pats, body, crate::ast::LAMBDA_FAILURE))
     }
 
     /// Build a lambda over general PATTERN parameters: plain variables and
@@ -6314,8 +6314,9 @@ impl Parser {
             .collect();
         if !tail.is_empty() {
             let scrut = self.pg_fresh_name("s");
-            // The same message codegen's own fall-off statement raises.
-            let exhausted = Self::pg_error("Non-exhaustive patterns");
+            // What a case raises for a value none of its alternatives
+            // takes, here as in the checker's own failing alternative.
+            let exhausted = Self::pg_error(crate::ast::CASE_FAILURE);
             let body = self.lower_match_rows(std::slice::from_ref(&scrut), tail, exhausted);
             branches.push(CaseBranch {
                 pattern: Pattern::Var(scrut),

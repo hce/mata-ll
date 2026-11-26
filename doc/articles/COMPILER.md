@@ -626,18 +626,67 @@ argument. Pinned, position by position against GHC, in
 - **Exhaustiveness checking** (`check_exhaustiveness`, `typechecker/infer.rs`)
   — warns/errors on non-exhaustive pattern matches (see §6 for the algorithm
   family).
+- **A case in the typed tree is total.** This is the invariant every
+  stage after the checker relies on, and `lower_match_failures`
+  (`typechecker/infer.rs`, run at the end of `check_function`) is the
+  one place that establishes it: a `Case` either is PROVEN to match
+  every value of its scrutinee's type and to yield a result for it, or
+  its last alternative is `_ -> error "Non-exhaustive patterns in case"`
+  (`TCaseBranch::match_failure`, the text `ast::CASE_FAILURE`), GHC's
+  error for the construct. The failure is ordinary tree — a call of
+  `error` — so nothing downstream has a new shape to agree on: the WHNF
+  and cheapness mirrors see a call that can raise and keep the case
+  suspended, the folder neither hoists nor deletes it, `try`/`catch`
+  catch it, and every emitter of a case (value position in `expr.rs`,
+  statement position and an action's terminal through
+  `pattern_match_block_tails`, an inlined or specialized copy) emits it
+  as the branch it is. No emitter knows that a case can fail and none
+  may assume it cannot. Before the lowering existed the value-position
+  emitter, which builds its own `if` chain, closed it without an `else`
+  — the fall-off statement lives in `pattern_match_block_tails`, which
+  only the statement-position paths go through — and a case over
+  literals evaluated to Lua's nil for a value it did not list.
+
+  The proof is the coverage matrix in its third posture
+  (`case_is_proven_total`, `Posture::Prove`; §6): literals cover only
+  themselves, nothing about a GADT's index is taken on trust, and an
+  alternative whose guards may all fail contributes no row (one with a
+  guard that is literally `otherwise` or `True` does). It errs to "not
+  proven" only, so a case that is total for a reason the matrix does
+  not see (guards that cover every value between them, a nested
+  constructor a GADT index rules out) carries a failing alternative
+  that is never reached. `check_case` marks an unproven case with a
+  last alternative that has no right-hand side
+  (`TCaseBranch::fall_off`), a state that exists only inside the
+  checker; `lower_match_failures` turns the marker into the failing
+  alternative after `check_function_usage`, the one reader that needs
+  the case as written: a `%1` scrutinee is consumed by the case, and the
+  `_` of the failing alternative would read as discarding it (the usage
+  check skips the marker).
+
+  One family of analyses reads the failing alternative apart
+  (`TCaseBranch::is_match_failure`, by shape): a JOIN over the
+  alternatives. Demand analysis intersects what the alternatives force
+  (`demand.rs`, the boolean and the structured walk); the failure
+  forces nothing and returns nothing, and counted as a party it would
+  make every accumulator of a function whose body is such a case lazy.
+  It is left out, which is the latitude the entry force of a function
+  without a matching equation already takes
+  (`first_clause_forces_on_every_path`): a call that fails to match and
+  is given an erroring argument may raise either error.
+
+  The other constructs keep their own failure: a function's equations
+  the fall-off statement of the match compiler (`non_exhaustive_stmt`,
+  §6), a lambda's pattern and a pattern binding the alternative the
+  parser writes (`ast::LAMBDA_FAILURE`, "Non-exhaustive patterns in
+  <pattern>"), a do-bind `fail`.
 - **The case without alternatives** (`case v of {}`) is checked as
   written (`check_case`: a scrutinee, no branch, any result type) and
-  lowered before it leaves the checker: at the end of `check_function`,
-  `lower_empty_cases` gives it the single alternative `!_ -> error
-  "Non-exhaustive patterns in case"` — evaluate the scrutinee, then fail,
-  which is the Core GHC compiles an EmptyCase to — so the typed tree
-  that later stages read never holds a `Case` without branches and none
-  of them (demand, the WHNF mirrors, the match compiler) has a new shape
-  to agree on. The lowering runs after `check_function_usage`, the one
-  reader that needs the case as written: a `%1` scrutinee is consumed by
-  the case, and the `_` of the lowered alternative would read as
-  discarding it. Every checked body leaves through `check_function`
+  lowered by the same `lower_match_failures`: it gets the single
+  alternative `!_ -> error "Non-exhaustive patterns in case"` — evaluate
+  the scrutinee, then fail, which is the Core GHC compiles an EmptyCase
+  to — so the typed tree that later stages read never holds a `Case`
+  without branches. Every checked body leaves through `check_function`
   (functions, instance methods, class defaults, selectors), so this is
   the one place. The
   matrix checker reads constructor sets from patterns and has none to
@@ -1314,6 +1363,26 @@ Pattern checking returns typed patterns (`check_pattern`,
 in the same file. Nested/overlapping constructor patterns (e.g.
 red-black-tree-style `Branch R (Branch R a x b) y c`) are the stress case.
 The algorithm family is matrix-based usefulness checking — see references.
+
+The matrix (`missing_witnesses`) answers one of three questions, chosen
+by its `Posture`, which differ only where coverage cannot be decided
+and each err to the side the answer is used for. `Reject`: may the
+match be refused? A witness is a compile error, so a literal column
+counts as matching anything and a seen constructor of an index-refined
+GADT as covering. `Warn`: which values of a literal column does nothing
+match? A literal covers itself; a witness is the "literal patterns …
+have no catch-all" warning. `Prove`: is the match proven total? Nothing
+is trusted; an empty answer is the proof that lets a `case` go without
+a failing alternative (§3, "A case in the typed tree is total").
+
+A function's equations are not under that invariant. Their fall-off is
+the match compiler's: `pattern_match_block_tails` ends every clause
+chain it cannot see to be complete (`clauses_cover_all_constructors`)
+in `error("Non-exhaustive patterns")`, or the named `error_` call
+inside a local function group, and the dead-branch pass of `opt.rs`
+drops it behind an unconditional `else`. A `case` in statement position
+goes through the same emitter and keeps that statement too; with the
+failing alternative in front of it, it is unreachable there.
 
 ---
 

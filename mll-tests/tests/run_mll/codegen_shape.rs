@@ -402,6 +402,98 @@ main = putStrLn (show (walk 0 [1, 0, 2, 0, 3]))
     );
 }
 
+/// The failing alternative is written only into a case that is not proven
+/// total, so a proven one emits what it always did: no branch that raises.
+/// Proven are a case with a catch-all, one whose constructors (nested ones
+/// and tuple components included) are all there, one whose guarded
+/// alternative ends in `otherwise`, and one over a GADT whose every
+/// constructor is matched with variables. Not proven — one failing branch
+/// each — are literals without a catch-all and guards without one. (Q105)
+#[test]
+fn failing_alternative_is_emitted_only_for_an_unproven_case() {
+    let failure = r#"error_("Non-exhaustive patterns in case")"#;
+    let total = r#"
+data T = A | B Int | C
+
+data V a where
+  VI :: Int -> V Int
+  VB :: Bool -> V Bool
+
+catchAll :: Int -> Int
+catchAll x = case x of
+  1 -> 10
+  _ -> 0
+
+constructors :: T -> Int
+constructors t = case t of
+  A -> 1
+  B n -> n
+  C -> 3
+
+nested :: (Bool, Maybe [Int]) -> Int
+nested p = case p of
+  (True, Just (x : _)) -> x
+  (True, Just []) -> 0
+  (True, Nothing) -> 1
+  (False, _) -> 2
+
+guardedOtherwise :: T -> Int
+guardedOtherwise t = case t of
+  B n | n > 0 -> n
+      | otherwise -> 0
+  A -> 1
+  C -> 3
+
+indexed :: V a -> Int
+indexed v = case v of
+  VI n -> n
+  VB b -> if b then 1 else 0
+
+unit :: () -> Int
+unit u = case u of
+  () -> 1
+
+main :: IO ()
+main = do
+  let xs = [catchAll 1, constructors (B 2), nested (True, Just [3]), guardedOtherwise C, indexed (VI 4), unit ()]
+  print (map (\x -> case x of { 1 -> 10; _ -> x }) xs)
+  print (map (\t -> case t of { A -> 1; B n -> n; C -> 3 }) [A, B 2, C])
+"#;
+    let lua = compile(total, Path::new("tests/cases"), &[])
+        .expect("compile should succeed")
+        .lua_code;
+    assert!(
+        !lua.contains("Non-exhaustive patterns in case"),
+        "a case proven total must not gain a failing branch: {lua}"
+    );
+
+    let partial = r#"
+literals :: Int -> Int
+literals x = case x of
+  1 -> 10
+  2 -> 20
+
+guards :: Int -> Int -> Int
+guards a b = case a of
+  n | n > b -> 1
+    | n < b -> 2
+
+main :: IO ()
+main = do
+  print (literals 1 + guards 1 2)
+  print (map (\x -> case x of { 1 -> 10; 2 -> 20 }) [1, 2 :: Int])
+"#;
+    let lua = compile(partial, Path::new("tests/cases"), &[])
+        .expect("compile should succeed")
+        .lua_code;
+    // The two functions, and the lambda's case in value position (the
+    // shape that used to end in a bare `end`).
+    assert!(
+        lua.matches(failure).count() >= 3,
+        "each unproven case ends in the branch that raises: {lua}"
+    );
+}
+
 /// A cheap `pure e` payload of a never-a-Lua-function type escapes BARE
 /// to the caller's __mll_run — Integer (boxed bignum table) and ByteString
 /// (a Lua string) are on that list (ty_never_lua_function), so the

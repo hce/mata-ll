@@ -1437,6 +1437,11 @@ is an error ("Bang pattern in expression context: !y").
 
 Non-exhaustive function definitions and case expressions are rejected
 at compile time (the type checker performs exhaustiveness checking).
+What the check cannot decide — literals without a catch-all, guards
+that may all fail — compiles to a match that fails at run time for the
+values it leaves out, with GHC's text for the construct: a case raises
+"Non-exhaustive patterns in case" when its value is demanded
+(CAVEATS.md lists the gaps and the texts).
 
 Patterns are linear, as in Haskell: the patterns bound together by one
 construct — the parameters of one function equation or lambda, or the

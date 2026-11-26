@@ -357,10 +357,29 @@ cannot depend on them.  A pass that inspects an AST shape before the checker
 looks under them with \texttt{Expr::unspanned} /
 \texttt{Pattern::unspanned}.
 
+Every case in the typed tree is total: that is what the stages after the
+checker rely on, and one function establishes it.  \texttt{check\_case} asks
+the coverage matrix in its proving posture (\texttt{Posture::Prove}: a literal
+covers only itself, a GADT index is not trusted, an alternative whose guards
+may all fail contributes no row) whether the alternatives match every value
+and yield a result for it.  A case that is not proven so gets a marker, and at
+the end of \texttt{check\_function} --- after the linear usage check, which
+must see the case as written --- \texttt{lower\_match\_failures} turns the
+marker into the last alternative \texttt{\_ -> error "Non-exhaustive patterns
+in case"}, GHC's error for the construct.  The failure is an ordinary call of
+\texttt{error}: the WHNF mirrors keep such a case suspended, \texttt{try}
+catches it, and every emitter of a case emits it as the branch it is, so no
+emitter has to know that a case can fail.  (The value-position emitter builds
+its own \texttt{if} chain and used to close it without an \texttt{else}; a
+case over literals then evaluated to \texttt{nil} for an unlisted value.)
+Demand analysis alone reads the failing alternative apart
+(\texttt{TCaseBranch::is\_match\_failure}): it is bottom and no party to the
+intersection of what the alternatives force, or every accumulator of a
+function whose body is such a case would turn lazy.
+
 A case without alternatives (\texttt{case v of \{\}}) never leaves the checker
-as such.  \texttt{check\_case} types it as written, and at the end of
-\texttt{check\_function} --- after the linear usage check, which must see that
-the case consumes its scrutinee --- \texttt{lower\_empty\_cases} gives it the
+as such either.  \texttt{check\_case} types it as written, and the same
+\texttt{lower\_match\_failures} gives it the
 one alternative \texttt{!\_ -> error "\ldots"}: evaluate the scrutinee, then
 fail, which is what GHC compiles an empty case to.  Demand analysis, the WHNF
 mirrors and the

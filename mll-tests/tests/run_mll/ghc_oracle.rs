@@ -615,6 +615,7 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_backslash_operators_import, "cases", "backslash_operators_import.mll"),
         (ghc_oracle_case_alt_where, "cases", "case_alt_where.mll"),
         (ghc_oracle_block_semicolons, "cases", "block_semicolons.mll"),
+        (ghc_oracle_case_match_failure, "cases", "case_match_failure.mll"),
         (ghc_oracle_checked_lambda_generator_order, "cases", "checked_lambda_generator_order.mll"),
         (ghc_oracle_own_name_locals, "cases", "own_name_locals.mll"),
         (ghc_oracle_function_values_shared_copies, "cases", "function_values_shared_copies.mll"),

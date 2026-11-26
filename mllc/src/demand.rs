@@ -1660,7 +1660,11 @@ fn demanded_vars_in(
             // Per-branch demand sets, plus whether the branch demands one of
             // its own pattern binders (for an irrefutable pattern every
             // binder aliases the WHOLE scrutinee, so demanding one forces it).
-            let branch_data: Vec<(HashSet<String>, bool)> = branches.iter().map(|b| {
+            // The alternative that fails is bottom and no party to the
+            // intersection below (`TCaseBranch::is_match_failure`).
+            let branch_data: Vec<(HashSet<String>, bool)> = branches.iter()
+                .filter(|b| !b.is_match_failure())
+                .map(|b| {
                 let body_demanded = if b.guards.is_empty() {
                     rec(b.plain_body())
                 } else {
@@ -2345,7 +2349,11 @@ fn demand_expr<'t>(cx: &RowCx<'_, 't>, expr: &'t TExpr, rd: &Demand, run_pos: bo
                     _ => None,
                 }
             };
-            let branch_data: Vec<(DemandMap, Option<Demand>)> = branches.iter().map(|b| {
+            // The alternative that fails is bottom and no party to the
+            // meet below (`TCaseBranch::is_match_failure`).
+            let branch_data: Vec<(DemandMap, Option<Demand>)> = branches.iter()
+                .filter(|b| !b.is_match_failure())
+                .map(|b| {
                 let mut bm = if b.guards.is_empty() {
                     demand_expr(cx, b.plain_body(), rd, run_pos)
                 } else {
