@@ -987,16 +987,21 @@ impl Checker {
             ("max", sel_ty.clone(), Some(vec![a.clone()]), vec![("Ord", "a")]),
             ("min", sel_ty, Some(vec![a.clone()]), vec![("Ord", "a")]),
         ]);
-        // GHC's Ord defaults: an instance may give `compare` alone or `<=`
-        // alone (the minimal complete definitions) and every other method
-        // follows. Without these a `compare`-only instance failed at each
-        // use of `<`/`max`/… as "No instance for '<'".
+        // GHC's Ord defaults (base 4.22, GHC.Classes): an instance may give
+        // `compare` alone or `<=` alone (the minimal complete definitions)
+        // and every other method follows. The bodies are base's, call for
+        // call: `<=` reads `compare`, and `<`, `>`, `>=`, `max` and `min`
+        // read `<=` — `<` and `>=` with the operands exchanged. Which
+        // method of the instance a default calls, and on which operand
+        // order, is what a program sees when the instance is not a total
+        // order (`compare` on a NaN is GT in both directions, so `x < y`
+        // and `x >= y` answer by `compare y x`) or defines `<=` alone.
         for (method, source) in [
             ("compare", "compare x y = if x == y then EQ else if x <= y then LT else GT"),
-            ("<", "x < y = case compare x y of { LT -> True; _ -> False }"),
+            ("<", "x < y = not (y <= x)"),
             ("<=", "x <= y = case compare x y of { GT -> False; _ -> True }"),
-            (">", "x > y = case compare x y of { GT -> True; _ -> False }"),
-            (">=", "x >= y = case compare x y of { LT -> False; _ -> True }"),
+            (">", "x > y = not (x <= y)"),
+            (">=", "x >= y = y <= x"),
             ("max", "max x y = if x <= y then y else x"),
             ("min", "min x y = if x <= y then x else y"),
         ] {

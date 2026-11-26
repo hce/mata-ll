@@ -559,13 +559,10 @@ and a `Set Int` compares with a `Map Int Bool` where GHC reports a type
 error); and a map or set is not itself a KEY type — `Set (Set Int)` and
 `Map (Map k v) w`, which containers accepts because its keys need only
 `Ord`, are rejected with `No instance for 'Hashable (HashMap …)'` (see
-the key types above). One answer differs at a map holding a NaN, and it
-is not the map instance's: `<` and `>=` are `Ord` class defaults, which
-here read `compare x y` where base 4.22's read `y <= x`, so on an order
-that is not antisymmetric (`compare nan nan` is `GT` both ways) `m < m`
-is `False` and `m >= m` is `True` where GHC answers `True` and `False` —
-as for every instance that defines `compare` alone. `==`, `/=`,
-`compare`, `<=`, `>`, `max` and `min` agree with GHC there too.
+the key types above). The six defaulted methods are base's defaults, so a
+map holding a NaN value answers as under GHC: `compare nan nan` is `GT`
+both ways, `x < y` and `x >= y` ask `compare y x`, and `m < m` is `True`
+and `m >= m` is `False` for such a map `m`.
 
 A `Number` key reads back as the double it was stored as — `M.keys`,
 `M.toList`, `M.foldrWithKey` and `show` on a `Map Number v` hand out
@@ -746,26 +743,26 @@ an all-nullary enum). There is no `deriving` for `Read`, `Hashable`,
 `NFData`, `Foldable`, `Traversable` or arbitrary classes. There is no
 `DeriveAnyClass`.
 
-**Newtypes.** A `newtype` derives by the same rules as a `data` type with
-that one constructor: `Show`, `Eq`, `Ord`, `Bounded`, `Functor` and
-`Generic`. Matching its constructor evaluates nothing, so the derived
-methods are exactly as strict as the wrapped type's (`N x == N y` is
-`x == y`). `ToJSON`/`FromJSON` on a newtype are the wrapped type's codec
-— the value is written bare, also for `newtype N = N { unN :: T }`.
+**Newtypes.** A `newtype` derives `Show`, `Eq`, `Ord`, `Bounded`,
+`Functor` and `Generic`. `Eq` and `Ord` are the wrapped type's instance,
+method for method (`N x /= N y` is `x /= y`, `max (N x) (N y)` is `N (max x
+y)`): GHC derives these two for a newtype by coercing the wrapped
+instance, with or without GeneralizedNewtypeDeriving, and so a written
+`/=`, `<` or `max` of the wrapped type is the newtype's. `Show`,
+`Bounded`, `Functor` and `Generic` follow the rules for a `data` type with
+that one constructor, which give GHC's results (GHC coerces `Bounded` as
+well; `N minBound` is the same value). Matching a newtype constructor
+evaluates nothing, so every derived method is exactly as strict as the
+wrapped type's. `ToJSON`/`FromJSON` on a newtype are the wrapped type's
+codec — the value is written bare, also for `newtype N = N { unN :: T }`.
 `LuaDict` is rejected (a newtype has no runtime layout of its own).
 There is no `GeneralizedNewtypeDeriving`, which GHC2021 turns on and
 under which GHC gives a newtype any class of the type it wraps by
-reusing that instance. Two consequences:
-
-- `newtype E = E Bool deriving (Enum)` and `newtype Age = Age Int
-  deriving (Num)` — any class outside the list above — compile under
-  GHC and are rejected here; the diagnostic says so and names the
-  instance to write.
-- For `Eq`, `Ord` and `Bounded` GHC reuses the wrapped type's methods
-  where mata-ll derives them from `==`/`compare` of the field. The two
-  agree for every lawful instance; they differ where the wrapped type's
-  `/=`, `<`, `max`, … are not what `==`/`compare` imply (a `Number`
-  field at NaN, a hand-written instance with inconsistent methods).
+reusing that instance: `newtype E = E Bool deriving (Enum)` and `newtype
+Age = Age Int deriving (Num)` — any class outside the list above —
+compile under GHC and are rejected here; the diagnostic says so and names
+the instance to write. For the classes in the list no result differs
+from GHC's.
 
 **Derived contexts.** The context of a derived instance is inferred as
 GHC infers it: the class at every field type, reduced through the
@@ -1156,7 +1153,39 @@ type-checks and stays sound. Differences from GHC:
 `ByteString`, `Bool` (GHC's `False < True`), `()`, anything that derives
 it — and, structurally, the compiler-owned containers: `Ord [a]`
 (lexicographic), `Ord (a, b, …)` (element-wise), and `Ord (Maybe a)`
-(`Nothing < Just _`), exactly GHC's derived orderings. `sort` and
+(`Nothing < Just _`), exactly GHC's derived orderings.
+
+Every `Ord` instance — builtin, derived, or completed by the class
+defaults — has GHC's seven methods, each calling the methods of the
+component types that GHC's calls, with the operands in GHC's order. For a
+lawful total order that is invisible. It shows where the order is partial
+— a `Number` NaN is below, above and equal to nothing, while `compare`
+calls it `GT` in both directions — and where a written instance's methods
+disagree with each other:
+
+- The class defaults are base 4.22's: `x <= y` asks `compare x y`, and
+  `x < y = not (y <= x)`, `x > y = not (x <= y)`, `x >= y = y <= x`,
+  `max x y = if x <= y then y else x`, `min x y = if x <= y then x else
+  y`. An instance that defines `compare` alone therefore answers `x < y`
+  by `compare y x`.
+- A derived instance of a type with one to three constructors has a
+  generated `<` (field by field: `compare` on every field but the last,
+  the last field's own `<`) and `a <= b = not (b < a)`, `a > b = b < a`,
+  `a >= b = not (a < b)`; `max` and `min` are the defaults over that
+  `<=`. With four or more constructors (not an enumeration) only
+  `compare` is generated and the defaults give the rest. So `data W = W
+  Number` has `W nan <= W 1` `True` and `W nan < W 1` `False`, and the
+  same field in a four-constructor type has them the other way round —
+  as under GHC.
+- `Maybe`, `Either` and the tuples are GHC's derived instances (the first
+  rule), the list is base's `compare` with the defaults: `Just nan <=
+  Just 1` and `(nan, 1) <= (1, 1)` are `True`, `[nan] <= [1]` is `False`
+  and `[nan] < [1]` is `True`.
+- `Eq` is `==` and the default `x /= y = not (x == y)` for every derived
+  and builtin instance; a newtype has the wrapped type's two methods (see
+  "No deriving for all classes").
+
+`sort` and
 `sortBy` are GHC 9.14.1's `Data.List` implementation (base 4.22's
 `Data.OldList.sortBy`: the natural mergesort with the four-way merge,
 ported clause for clause — `sort` under `(>)`, `sortBy cmp` under

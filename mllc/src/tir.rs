@@ -764,6 +764,14 @@ pub enum SpecKind {
     MaybeCmp(String),
     /// Tuple `compare`: one comparator per element, in element order.
     TupleCmp(Vec<String>),
+    /// Structural `<` of the two shapes whose GHC instance is a derived
+    /// one that generates `<` itself (see `OrdFromLt`). `MaybeLt` threads
+    /// the element's `<` (`Nothing < Just _`, `Just a < Just b = a < b`).
+    /// `TupleLt` is `compare` on every element but the last — one
+    /// comparator per such element, in `cmps` — and the last element's
+    /// own `<`, `lt`.
+    MaybeLt(String),
+    TupleLt { cmps: Vec<String>, lt: String },
     /// Structural-key HashMap threading (A17). `KeyEnc*` build the
     /// injective string encoder for a structural key type, threading
     /// element encoders exactly as ListEq threads element eqs (the scalar
@@ -785,12 +793,24 @@ pub enum SpecKind {
     KeyEncMaybe(String),
     KeyEncTuple(Vec<String>),
     HmOp { op: String, enc: Option<String>, cmp: Option<String>, erased: bool, number: bool },
-    /// An Ord operator/selector derived from a structural `compare`:
-    /// `op` is the method as written ("<", "<=", ">", ">=", "max", "min"),
-    /// `cmp` the generated compare's name. Ordering is its constructor
-    /// index at runtime (LT=1, EQ=2, GT=3), so the operators are integer
-    /// comparisons on the compare result.
+    /// An Ord operator/selector of a shape whose GHC instance defines
+    /// `compare` alone — the list — so every other method is the class
+    /// default over it: `op` is the method as written ("<", "<=", ">",
+    /// ">=", "max", "min"), `cmp` the generated compare's name. Ordering
+    /// is its constructor index at runtime (LT=1, EQ=2, GT=3), and the
+    /// defaults all ask one question, "is `compare` GT": `x <= y` and
+    /// `x > y` of `compare x y`, `x < y` and `x >= y` of `compare y x`
+    /// (base: `x < y = not (y <= x)`, `x >= y = y <= x`), `max`/`min`
+    /// select by `x <= y`.
     OrdFromCmp { op: String, cmp: String },
+    /// An Ord operator/selector of a shape whose GHC instance is a derived
+    /// one with at most three constructors — `Maybe` and the tuples — so
+    /// `<` is generated (`lt`, a `MaybeLt`/`TupleLt` function) and the
+    /// rest follow from it as the deriving mechanism writes them:
+    /// `a <= b = not (b < a)`, `a > b = b < a`, `a >= b = not (a < b)`,
+    /// and `max`/`min` the class defaults over that `<=`. `op` is one of
+    /// "<=", ">", ">=", "max", "min".
+    OrdFromLt { op: String, lt: String },
     /// Derived tuple-show projection: force field `idx` (1-based).
     TupGet(usize),
     /// The constructor's DECLARATION INDEX (1-based) of a value of the

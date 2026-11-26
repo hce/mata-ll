@@ -81,7 +81,8 @@ chain, and the largest such functions are the derived instance methods
 of a type with many constructors:
 
 - A derived `Ord`/`Eq` is linear in the constructor count: `compare` of a
-  type with fields is one clause per constructor plus one
+  type with fields (and `<`, which is generated for a type of up to three
+  constructors) is one clause per constructor plus one
   constructor-index comparison, and every derived method of an
   enumeration is a single index comparison (constant size). They never
   hit the limit. (Earlier releases emitted the derived `compare` — and an

@@ -414,7 +414,31 @@ are admitted under the Paterson conditions.  The derived \texttt{fmap}
 (\texttt{functor\_map\_value}) follows GHC's generator shape by shape and
 carries a direction flag that flips at every function argument.  A newtype
 is derived over a synthetic one-constructor shape with every
-\texttt{derived\_strict} claim dropped.
+\texttt{derived\_strict} claim dropped; its \texttt{Eq} and \texttt{Ord}
+are the wrapped type's methods one for one (\texttt{newtype\_method}), as
+GHC derives them by coercion.
+
+\paragraph{The methods of an \texttt{Ord} instance.}
+Which methods of a component's instance an \texttt{Ord} method calls, and
+with which operand first, is visible wherever the component's order is not
+total (a \texttt{Number} NaN) or its instance is written inconsistently, so
+every instance the compiler supplies has GHC's methods call for call.  The
+class defaults (\texttt{register\_builtin\_default}) are base's:
+\texttt{<=} over \texttt{compare}, and \texttt{<}, \texttt{>},
+\texttt{>=}, \texttt{max}, \texttt{min} over \texttt{<=}.  A derived
+instance (\texttt{derive\_ord}) of one to three constructors generates
+\texttt{<} field by field --- \texttt{compare} on every field but the
+last, the last field's own \texttt{<} --- and writes \texttt{a <= b = not
+(b < a)}, \texttt{a > b = b < a}, \texttt{a >= b = not (a < b)}; one of
+four or more generates \texttt{compare} alone and spells the defaults out;
+\texttt{max} and \texttt{min} are always the defaults; an enumeration
+compares constructor indices.  The compiler-owned shapes follow base's
+instances by the same rules, on the specialized path
+(\texttt{structural\_ord\_impl}: \texttt{MaybeLt}, \texttt{TupleLt} and
+\texttt{OrdFromLt} for \texttt{Maybe} and the tuples, which are derived
+instances; \texttt{OrdFromCmp} for the list, which defines
+\texttt{compare} alone) and in the dictionary forms
+(\texttt{structural\_dict}).
 
 %----------------------------------------------------------------------
 \subsection{Monomorphizer (\texttt{mllc/src/mono.rs})}

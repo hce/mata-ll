@@ -1202,6 +1202,25 @@ impl CodeGen {
         None
     }
 
+    /// `if cond then return then_e else return else_e end`, as an
+    /// expression — the selection of an operand by a test (`max`/`min`).
+    /// An IIFE because the operand is an arbitrary value: `cond and a or
+    /// b` would mis-select on false/Nothing.
+    fn select_iife(cond: Expr, then_e: Expr, else_e: Expr) -> Expr {
+        Expr::call(
+            Expr::paren(Expr::Func(
+                vec![],
+                FuncBody::Block(Block(vec![Stmt::If {
+                    cond,
+                    then_b: Block(vec![Stmt::Return(then_e)]),
+                    elseifs: vec![],
+                    else_b: Some(Block(vec![Stmt::Return(else_e)])),
+                }])),
+            )),
+            vec![],
+        )
+    }
+
     /// The Lua reference for a mata-ll function name embedded in a
     /// specialization payload (an element eq/show/compare, a key encoder):
     /// the payload carries the MONO name, which must be sanitized before
@@ -2494,44 +2513,96 @@ impl CodeGen {
                 Expr::call_named(&runtime, cargs)
             }
             SpecKind::OrdFromCmp { op, cmp } => {
+                // The class defaults over `compare` (base: `x <= y = case
+                // compare x y of { GT -> False; _ -> True }`, `x >= y =
+                // y <= x`, `x > y = not (x <= y)`, `x < y = not (y <= x)`).
                 // Ordering is its constructor index (LT=1, EQ=2, GT=3), so
-                // the four operators are integer tests on the compare
-                // result; max/min select an operand — through an IIFE, since
-                // the operand is an arbitrary value (`x and a or b` would
-                // mis-select on false/Nothing). The operands are the
-                // synthetic function's parameters: reading one twice repeats
-                // no work.
+                // each is one test for GT of `compare x y` — or of
+                // `compare y x`, for `<` and `>=`. The operands are the
+                // synthetic function's parameters: reading one twice
+                // repeats no work.
                 let cmp_ref = self.spec_ref(cmp);
                 let a0 = self.expr_ast(&args[0]);
                 let a1 = self.expr_ast(&args[1]);
                 let call = Expr::call_named(&cmp_ref, vec![a0.clone(), a1.clone()]);
+                let flipped = Expr::call_named(&cmp_ref, vec![a1.clone(), a0.clone()]);
                 match op.as_str() {
-                    "<" => Expr::binop("==", call, Expr::lit("1")),
+                    "<" => Expr::binop("==", flipped, Expr::lit("3")),
                     "<=" => Expr::binop("~=", call, Expr::lit("3")),
                     ">" => Expr::binop("==", call, Expr::lit("3")),
-                    ">=" => Expr::binop("~=", call, Expr::lit("1")),
-                    // GHC: max x y = if x <= y then y else x (y on EQ);
-                    //      min x y = if x <= y then x else y (x on EQ).
+                    ">=" => Expr::binop("~=", flipped, Expr::lit("3")),
+                    // max x y = if x <= y then y else x (y on EQ);
+                    // min x y = if x <= y then x else y (x on EQ).
                     sel => {
                         let (then_e, else_e) = if sel == "max" {
                             (a1, a0)
                         } else {
                             (a0, a1)
                         };
-                        Expr::call(
-                            Expr::paren(Expr::Func(
-                                vec![],
-                                FuncBody::Block(Block(vec![Stmt::If {
-                                    cond: Expr::binop("~=", call, Expr::lit("3")),
-                                    then_b: Block(vec![Stmt::Return(then_e)]),
-                                    elseifs: vec![],
-                                    else_b: Some(Block(vec![Stmt::Return(else_e)])),
-                                }])),
-                            )),
-                            vec![],
-                        )
+                        Self::select_iife(Expr::binop("~=", call, Expr::lit("3")), then_e, else_e)
                     }
                 }
+            }
+            SpecKind::OrdFromLt { op, lt } => {
+                // What the deriving mechanism writes beside a generated
+                // `<`: `a <= b = not (b < a)`, `a > b = b < a`, `a >= b =
+                // not (a < b)`, and the class defaults `max`/`min` over
+                // that `<=` — so `max a b` is `a` exactly when `b < a`,
+                // and `min a b` is `b` exactly then.
+                let lt_ref = self.spec_ref(lt);
+                let a0 = self.expr_ast(&args[0]);
+                let a1 = self.expr_ast(&args[1]);
+                let straight = Expr::call_named(&lt_ref, vec![a0.clone(), a1.clone()]);
+                let flipped = Expr::call_named(&lt_ref, vec![a1.clone(), a0.clone()]);
+                let not = |e: Expr| Expr::paren(Expr::binop("==", e, Expr::lit("false")));
+                match op.as_str() {
+                    "<=" => not(flipped),
+                    ">" => flipped,
+                    ">=" => not(straight),
+                    "max" => Self::select_iife(flipped, a0, a1),
+                    _ => Self::select_iife(flipped, a1, a0),
+                }
+            }
+            SpecKind::MaybeLt(elem_lt) => {
+                let lt_ref = self.spec_ref(elem_lt);
+                let a0 = self.expr_ast(&args[0]);
+                let a1 = self.expr_ast(&args[1]);
+                Expr::call_named("__mll_maybe_lt", vec![Expr::name(lt_ref), a0, a1])
+            }
+            SpecKind::TupleLt { cmps, lt } => {
+                // `compare` on every element but the last — LT is True, GT
+                // is False, EQ goes on — then the last element's own `<`.
+                // The statement chain of `TupleCmp`, with its discipline
+                // (each comparator runs at most once; the arguments are
+                // the synthetic function's parameters).
+                let mut stmts: Vec<Stmt> = Vec::new();
+                let elem = |slf: &mut Self, i: usize| {
+                    let l = slf.forced_prefix_ast(&args[0]);
+                    let r = slf.forced_prefix_ast(&args[1]);
+                    vec![
+                        Expr::index(l, format!("[{}]", i + 1)),
+                        Expr::index(r, format!("[{}]", i + 1)),
+                    ]
+                };
+                for (i, cmp_fn) in cmps.iter().enumerate() {
+                    let cmp_ref = self.spec_ref(cmp_fn);
+                    let operands = elem(self, i);
+                    let c = format!("_c{}", i);
+                    stmts.push(Stmt::Local(vec![c.clone()], Some(Expr::call_named(&cmp_ref, operands))));
+                    stmts.push(Stmt::If {
+                        cond: Expr::binop("~=", Expr::name(c.clone()), Expr::lit("2")),
+                        then_b: Block(vec![Stmt::Return(Expr::binop("==", Expr::name(c), Expr::lit("1")))]),
+                        elseifs: vec![],
+                        else_b: None,
+                    });
+                }
+                let lt_ref = self.spec_ref(lt);
+                let operands = elem(self, cmps.len());
+                stmts.push(Stmt::Return(Expr::call_named(&lt_ref, operands)));
+                Expr::call(
+                    Expr::paren(Expr::Func(vec![], FuncBody::Block(Block(stmts)))),
+                    vec![],
+                )
             }
             SpecKind::TupleEq(eq_fns) => {
                 // Tuple eq: compare element-wise

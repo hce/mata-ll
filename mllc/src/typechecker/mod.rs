@@ -3213,25 +3213,28 @@ impl Checker {
                     }
                     // GHC2021 turns on GeneralizedNewtypeDeriving, and
                     // with it GHC gives a newtype ANY class its wrapped
-                    // type has, by reusing that instance. The classes
-                    // derived here are derived by the one-constructor
-                    // rules instead (for Eq, Ord, Bounded and Functor the
-                    // two agree wherever the wrapped type's instance is
-                    // lawful); what those rules do not cover is refused
-                    // with that reason, not with the `data` one.
+                    // type has, by reusing that instance. Here Eq and Ord
+                    // are the wrapped type's instance (GHC coerces those
+                    // two in every language mode, see `newtype_method`)
+                    // and the other derivable classes follow the
+                    // one-constructor rules, which give GHC's results;
+                    // a class outside that set is refused with that
+                    // reason, not with the `data` one.
                     let derivable = self.derivable(class);
                     if matches!(derivable, Some("Enum") | None) && self.scope_error(class).is_none() {
                         let shown = self.source_name(name).to_string();
                         self.push_error_ctx_note(
                             DiagnosticKind::Other(format!(
-                                "Cannot derive '{}' for newtype '{}': mata-ll derives a \
-                                 newtype's instances by the rules for a data type with \
-                                 one constructor, and those rules {}",
+                                "Cannot derive '{}' for newtype '{}': {}",
                                 self.source_name(class), shown,
                                 if derivable.is_some() {
-                                    "give Enum to enumerations only (constructors without fields)"
+                                    "mata-ll derives a newtype's Enum by the rules for a data \
+                                     type with one constructor, and those rules give Enum to \
+                                     enumerations only (constructors without fields)"
                                 } else {
-                                    "cover Show, Eq, Ord, Bounded, Functor, Generic, ToJSON and FromJSON"
+                                    "mata-ll's deriving rules for a newtype cover Show, Eq, Ord, \
+                                     Bounded, Functor, Generic, ToJSON and FromJSON, and no \
+                                     other class"
                                 },
                             )),
                             format!("newtype {name}"),

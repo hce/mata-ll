@@ -44,6 +44,48 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **Every `Ord` instance has GHC's methods, call for call** (wrong
+  results where an order is not total or an instance is written
+  inconsistently; review id U2, queue note Q78). `data W = W Number
+  deriving (Eq, Ord)`: `W nan <= W 1` was `False` and `max (W nan) (W 1)`
+  was `W NaN`; GHC answers `True` and `W 1.0`. `Just nan <= Just 1` and
+  `(nan, 1) <= (1, 1)` were `False` (GHC: `True`), `[nan] < [1]` was
+  `False` (GHC: `True`), and an instance that defined `compare` alone
+  answered `x < y` by `compare x y` where base asks `compare y x`. A
+  NaN is the everyday case — `compare` calls it `GT` in both directions
+  while `<`, `<=`, `>`, `>=` are all `False` — and a written instance
+  whose methods disagree shows the same thing. The mechanism: mata-ll
+  built `<`, `<=`, `>`, `>=`, `max` and `min` of every derived and
+  builtin instance from that instance's `compare`, and its class defaults
+  were `case compare x y of …` for all four operators. GHC does
+  something else in each place, and all of it is now what mata-ll does:
+  - *the class defaults* are base 4.22's: `x <= y` over `compare x y`,
+    then `x < y = not (y <= x)`, `x > y = not (x <= y)`, `x >= y = y <=
+    x`, `max`/`min` by `x <= y`;
+  - *a derived instance of one to three constructors* generates `<`
+    field by field (`compare` on every field but the last, the last
+    field's own `<`) and writes `a <= b = not (b < a)`, `a > b = b < a`,
+    `a >= b = not (a < b)`; one of four or more constructors generates
+    `compare` alone and takes the defaults; `max` and `min` are the
+    defaults in both;
+  - *`Maybe`, `Either` and the tuples* are such derived instances in
+    base, the *list* defines `compare` alone — on the specialized path
+    and in the dictionaries built for a shape over a constrained or
+    hidden element type alike;
+  - *a newtype's `Eq` and `Ord`* are the wrapped type's instance, method
+    for method (`N x /= N y` is `x /= y`, `max (N x) (N y)` is `N (max x
+    y)`): GHC derives these two by coercion in every language mode, where
+    mata-ll applied the one-constructor rules. This is not
+    GeneralizedNewtypeDeriving, which stays absent.
+  `Data.Map`'s and `Data.Set`'s `Ord` (containers' `compare` with the
+  defaults) follows from the first point, which removes the deviation
+  HASKDIFF recorded for `m < m` at a map holding a NaN. Comparisons at
+  `Int`, `Number`, `String` and enumerations emit what they emitted
+  before. (GHC-goldened cases `ord_method_calls` — a component type whose
+  methods report every call, so each line is the list of component calls
+  a method makes —, `ord_partial_order_nan` and
+  `ord_partial_order_shapes`.)
+
 - **Derived instances are the instances GHC derives** (wrong results,
   crashes and wrong rejections; review ids U1, U3, U16, U17, Q27, Q103,
   Q104).

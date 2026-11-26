@@ -2672,6 +2672,12 @@ local function __mll_cmp(a, b)
     if a < b then return 1 end
     return 3
 end
+local function __mll_lt(a, b)
+    -- Type-erased `<` (the twin of __mll_cmp for the element `<` a Maybe's
+    -- or a tuple's `<` threads): at a position no instance reaches, below
+    -- is what __mll_cmp calls LT.
+    return __mll_cmp(a, b) == 1
+end
 local function __mll_list_cmp(elem_cmp, a, b)
     -- Lexicographic list compare threading the element comparator (the
     -- compare analog of __mll_list_eq, walking the same way). Ordering is
@@ -2693,6 +2699,14 @@ local function __mll_maybe_cmp(elem_cmp, a, b)
     if a == nil then return 1 end
     if b == nil then return 3 end
     return elem_cmp(a[1], b[1])
+end
+local function __mll_maybe_lt(elem_lt, a, b)
+    -- `<` of GHC's derived Ord for Maybe: Nothing is below every Just and
+    -- nothing else, and two Justs compare by the payload's own `<`.
+    a = __force(a); b = __force(b)
+    if a == nil then return b ~= nil end
+    if b == nil then return false end
+    return elem_lt(a[1], b[1])
 end
 
 local function __mll_show_maybe(elem_shows_prec, x)

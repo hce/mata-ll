@@ -1,0 +1,765 @@
+C lt compare: x`compare`y
+C lt <: y`compare`x
+C lt <=: x`compare`y
+C lt >: x`compare`y
+C lt >=: y`compare`x
+C lt max: x`compare`y
+C lt min: x`compare`y
+C lt ==: x==y
+C lt /=: x==y
+C eq compare: x`compare`y
+C eq <: y`compare`x
+C eq <=: x`compare`y
+C eq >: x`compare`y
+C eq >=: y`compare`x
+C eq max: x`compare`y
+C eq min: x`compare`y
+C eq ==: x==y
+C eq /=: x==y
+L lt compare: x==y x<=y
+L lt <: y<=x
+L lt <=: x<=y
+L lt >: x<=y
+L lt >=: y<=x
+L lt max: x<=y
+L lt min: x<=y
+L lt ==: x==y
+L lt /=: x==y
+L eq compare: x==y
+L eq <: y<=x
+L eq <=: x<=y
+L eq >: x<=y
+L eq >=: y<=x
+L eq max: x<=y
+L eq min: x<=y
+L eq ==: x==y
+L eq /=: x==y
+L gt compare: x==y x<=y
+L gt <: y<=x
+L gt <=: x<=y
+L gt >: x<=y
+L gt >=: y<=x
+L gt max: x<=y
+L gt min: x<=y
+L gt ==: x==y
+L gt /=: x==y
+W1 compare: x`compare`y
+W1 <: x<y
+W1 <=: y<x
+W1 >: y<x
+W1 >=: x<y
+W1 max: y<x
+W1 min: y<x
+W1 ==: x==y
+W1 /=: x==y
+N compare: x`compare`y
+N <: x<y
+N <=: x<=y
+N >: x>y
+N >=: x>=y
+N max: max x y
+N min: min x y
+N ==: x==y
+N /=: x/=y
+W2 lt1 compare: x1`compare`y1
+W2 lt1 <: x1`compare`y1
+W2 lt1 <=: y1`compare`x1
+W2 lt1 >: y1`compare`x1
+W2 lt1 >=: x1`compare`y1
+W2 lt1 max: y1`compare`x1
+W2 lt1 min: y1`compare`x1
+W2 lt1 ==: x1==y1
+W2 lt1 /=: x1==y1
+W2 eq1 compare: x1`compare`y1 x2`compare`y2
+W2 eq1 <: x1`compare`y1 x2<y2
+W2 eq1 <=: y1`compare`x1 y2<x2
+W2 eq1 >: y1`compare`x1 y2<x2
+W2 eq1 >=: x1`compare`y1 x2<y2
+W2 eq1 max: y1`compare`x1 y2<x2
+W2 eq1 min: y1`compare`x1 y2<x2
+W2 eq1 ==: x1==y1 x2==y2
+W2 eq1 /=: x1==y1 x2==y2
+W3 eq2 compare: x1`compare`y1 x2`compare`y2 x3`compare`y3
+W3 eq2 <: x1`compare`y1 x2`compare`y2 x3<y3
+W3 eq2 <=: y1`compare`x1 y2`compare`x2 y3<x3
+W3 eq2 >: y1`compare`x1 y2`compare`x2 y3<x3
+W3 eq2 >=: x1`compare`y1 x2`compare`y2 x3<y3
+W3 eq2 max: y1`compare`x1 y2`compare`x2 y3<x3
+W3 eq2 min: y1`compare`x1 y2`compare`x2 y3<x3
+W3 eq2 ==: x1==y1 x2==y2 x3==y3
+W3 eq2 /=: x1==y1 x2==y2 x3==y3
+S2 AA compare: x`compare`y
+S2 AA <: x<y
+S2 AA <=: y<x
+S2 AA >: y<x
+S2 AA >=: x<y
+S2 AA max: y<x
+S2 AA min: y<x
+S2 AA ==: x==y
+S2 AA /=: x==y
+S2 BB compare: x1`compare`y1 x2`compare`y2
+S2 BB <: x1`compare`y1 x2<y2
+S2 BB <=: y1`compare`x1 y2<x2
+S2 BB >: y1`compare`x1 y2<x2
+S2 BB >=: x1`compare`y1 x2<y2
+S2 BB max: y1`compare`x1 y2<x2
+S2 BB min: y1`compare`x1 y2<x2
+S2 BB ==: x1==y1 x2==y2
+S2 BB /=: x1==y1 x2==y2
+S2 AB compare:
+S2 AB <:
+S2 AB <=:
+S2 AB >:
+S2 AB >=:
+S2 AB max:
+S2 AB min:
+S2 AB ==:
+S2 AB /=:
+S3 AA compare: x`compare`y
+S3 AA <: x<y
+S3 AA <=: y<x
+S3 AA >: y<x
+S3 AA >=: x<y
+S3 AA max: y<x
+S3 AA min: y<x
+S3 AA ==: x==y
+S3 AA /=: x==y
+S3 BB compare: x1`compare`y1 x2`compare`y2
+S3 BB <: x1`compare`y1 x2<y2
+S3 BB <=: y1`compare`x1 y2<x2
+S3 BB >: y1`compare`x1 y2<x2
+S3 BB >=: x1`compare`y1 x2<y2
+S3 BB max: y1`compare`x1 y2<x2
+S3 BB min: y1`compare`x1 y2<x2
+S3 BB ==: x1==y1 x2==y2
+S3 BB /=: x1==y1 x2==y2
+S4 AA compare: x`compare`y
+S4 AA <: y`compare`x
+S4 AA <=: x`compare`y
+S4 AA >: x`compare`y
+S4 AA >=: y`compare`x
+S4 AA max: x`compare`y
+S4 AA min: x`compare`y
+S4 AA ==: x==y
+S4 AA /=: x==y
+S4 BB compare: x1`compare`y1 x2`compare`y2
+S4 BB <: y1`compare`x1 y2`compare`x2
+S4 BB <=: x1`compare`y1 x2`compare`y2
+S4 BB >: x1`compare`y1 x2`compare`y2
+S4 BB >=: y1`compare`x1 y2`compare`x2
+S4 BB max: x1`compare`y1 x2`compare`y2
+S4 BB min: x1`compare`y1 x2`compare`y2
+S4 BB ==: x1==y1 x2==y2
+S4 BB /=: x1==y1 x2==y2
+S4 DD compare: x`compare`y
+S4 DD <: y`compare`x
+S4 DD <=: x`compare`y
+S4 DD >: x`compare`y
+S4 DD >=: y`compare`x
+S4 DD max: x`compare`y
+S4 DD min: x`compare`y
+S4 DD ==: x==y
+S4 DD /=: x==y
+S5 AA compare: x1`compare`y1 x2`compare`y2
+S5 AA <: y1`compare`x1 y2`compare`x2
+S5 AA <=: x1`compare`y1 x2`compare`y2
+S5 AA >: x1`compare`y1 x2`compare`y2
+S5 AA >=: y1`compare`x1 y2`compare`x2
+S5 AA max: x1`compare`y1 x2`compare`y2
+S5 AA min: x1`compare`y1 x2`compare`y2
+S5 AA ==: x1==y1 x2==y2
+S5 AA /=: x1==y1 x2==y2
+S5 EE compare: x`compare`y
+S5 EE <: y`compare`x
+S5 EE <=: x`compare`y
+S5 EE >: x`compare`y
+S5 EE >=: y`compare`x
+S5 EE max: x`compare`y
+S5 EE min: x`compare`y
+S5 EE ==: x==y
+S5 EE /=: x==y
+G compare: x1`compare`y1 x2`compare`y2
+G <: x1`compare`y1 x2<y2
+G <=: y1`compare`x1 y2<x2
+G >: y1`compare`x1 y2<x2
+G >=: x1`compare`y1 x2<y2
+G max: y1`compare`x1 y2<x2
+G min: y1`compare`x1 y2<x2
+G ==: x1==y1 x2==y2
+G /=: x1==y1 x2==y2
+H compare: x`compare`y
+H <: y`compare`x
+H <=: x`compare`y
+H >: x`compare`y
+H >=: y`compare`x
+H max: x`compare`y
+H min: x`compare`y
+H ==: x==y
+H /=: x==y
+G G compare: x1`compare`y1 x2`compare`y2
+G G <: x1`compare`y1 x2`compare`y2 x2<y2
+G G <=: y1`compare`x1 y2`compare`x2 y2<x2
+G G >: y1`compare`x1 y2`compare`x2 y2<x2
+G G >=: x1`compare`y1 x2`compare`y2 x2<y2
+G G max: y1`compare`x1 y2`compare`x2 y2<x2
+G G min: y1`compare`x1 y2`compare`x2 y2<x2
+G G ==: x1==y1 x2==y2
+G G /=: x1==y1 x2==y2
+Maybe compare: x`compare`y
+Maybe <: x<y
+Maybe <=: y<x
+Maybe >: y<x
+Maybe >=: x<y
+Maybe max: y<x
+Maybe min: y<x
+Maybe ==: x==y
+Maybe /=: x==y
+Either L compare: x`compare`y
+Either L <: x<y
+Either L <=: y<x
+Either L >: y<x
+Either L >=: x<y
+Either L max: y<x
+Either L min: y<x
+Either L ==: x==y
+Either L /=: x==y
+Either R compare: x`compare`y
+Either R <: x<y
+Either R <=: y<x
+Either R >: y<x
+Either R >=: x<y
+Either R max: y<x
+Either R min: y<x
+Either R ==: x==y
+Either R /=: x==y
+tup2 eq1 compare: x1`compare`y1 x2`compare`y2
+tup2 eq1 <: x1`compare`y1 x2<y2
+tup2 eq1 <=: y1`compare`x1 y2<x2
+tup2 eq1 >: y1`compare`x1 y2<x2
+tup2 eq1 >=: x1`compare`y1 x2<y2
+tup2 eq1 max: y1`compare`x1 y2<x2
+tup2 eq1 min: y1`compare`x1 y2<x2
+tup2 eq1 ==: x1==y1 x2==y2
+tup2 eq1 /=: x1==y1 x2==y2
+tup2 lt1 compare: x1`compare`y1
+tup2 lt1 <: x1`compare`y1
+tup2 lt1 <=: y1`compare`x1
+tup2 lt1 >: y1`compare`x1
+tup2 lt1 >=: x1`compare`y1
+tup2 lt1 max: y1`compare`x1
+tup2 lt1 min: y1`compare`x1
+tup2 lt1 ==: x1==y1
+tup2 lt1 /=: x1==y1
+tup3 eq2 compare: x1`compare`y1 x2`compare`y2 x3`compare`y3
+tup3 eq2 <: x1`compare`y1 x2`compare`y2 x3<y3
+tup3 eq2 <=: y1`compare`x1 y2`compare`x2 y3<x3
+tup3 eq2 >: y1`compare`x1 y2`compare`x2 y3<x3
+tup3 eq2 >=: x1`compare`y1 x2`compare`y2 x3<y3
+tup3 eq2 max: y1`compare`x1 y2`compare`x2 y3<x3
+tup3 eq2 min: y1`compare`x1 y2`compare`x2 y3<x3
+tup3 eq2 ==: x1==y1 x2==y2 x3==y3
+tup3 eq2 /=: x1==y1 x2==y2 x3==y3
+list1 compare: x`compare`y
+list1 <: y`compare`x
+list1 <=: x`compare`y
+list1 >: x`compare`y
+list1 >=: y`compare`x
+list1 max: x`compare`y
+list1 min: x`compare`y
+list1 ==: x==y
+list1 /=: x==y
+list2 eq1 compare: x1`compare`y1 x2`compare`y2
+list2 eq1 <: y1`compare`x1 y2`compare`x2
+list2 eq1 <=: x1`compare`y1 x2`compare`y2
+list2 eq1 >: x1`compare`y1 x2`compare`y2
+list2 eq1 >=: y1`compare`x1 y2`compare`x2
+list2 eq1 max: x1`compare`y1 x2`compare`y2
+list2 eq1 min: x1`compare`y1 x2`compare`y2
+list2 eq1 ==: x1==y1 x2==y2
+list2 eq1 /=: x1==y1 x2==y2
+list eq compare: x`compare`y
+list eq <: y`compare`x
+list eq <=: x`compare`y
+list eq >: x`compare`y
+list eq >=: y`compare`x
+list eq max: x`compare`y
+list eq min: x`compare`y
+list eq ==: x==y
+list eq /=: x==y
+nested compare: x1`compare`y1 x2`compare`y2
+nested <: x1`compare`y1 y2`compare`x2
+nested <=: y1`compare`x1 x2`compare`y2
+nested >: y1`compare`x1 x2`compare`y2
+nested >=: x1`compare`y1 y2`compare`x2
+nested max: y1`compare`x1 x2`compare`y2
+nested min: y1`compare`x1 x2`compare`y2
+nested ==: x1==y1 x2==y2
+nested /=: x1==y1 x2==y2
+hidden C compare: x`compare`y
+hidden C <: y`compare`x
+hidden C <=: x`compare`y
+hidden C >: x`compare`y
+hidden C >=: y`compare`x
+hidden C max: x`compare`y
+hidden C min: x`compare`y
+hidden C ==: x==y
+hidden C /=: x==y
+hidden L compare: x==y x<=y
+hidden L <: y<=x
+hidden L <=: x<=y
+hidden L >: x<=y
+hidden L >=: y<=x
+hidden L max: x<=y
+hidden L min: x<=y
+hidden L ==: x==y
+hidden L /=: x==y
+hidden W2 compare: x1`compare`y1 x2`compare`y2
+hidden W2 <: x1`compare`y1 x2<y2
+hidden W2 <=: y1`compare`x1 y2<x2
+hidden W2 >: y1`compare`x1 y2<x2
+hidden W2 >=: x1`compare`y1 x2<y2
+hidden W2 max: y1`compare`x1 y2<x2
+hidden W2 min: y1`compare`x1 y2<x2
+hidden W2 ==: x1==y1 x2==y2
+hidden W2 /=: x1==y1 x2==y2
+hidden S4 compare: x1`compare`y1 x2`compare`y2
+hidden S4 <: y1`compare`x1 y2`compare`x2
+hidden S4 <=: x1`compare`y1 x2`compare`y2
+hidden S4 >: x1`compare`y1 x2`compare`y2
+hidden S4 >=: y1`compare`x1 y2`compare`x2
+hidden S4 max: x1`compare`y1 x2`compare`y2
+hidden S4 min: x1`compare`y1 x2`compare`y2
+hidden S4 ==: x1==y1 x2==y2
+hidden S4 /=: x1==y1 x2==y2
+hidden N compare: x`compare`y
+hidden N <: x<y
+hidden N <=: x<=y
+hidden N >: x>y
+hidden N >=: x>=y
+hidden N max: max x y
+hidden N min: min x y
+hidden N ==: x==y
+hidden N /=: x/=y
+hidden G compare: x1`compare`y1 x2`compare`y2
+hidden G <: x1`compare`y1 x2<y2
+hidden G <=: y1`compare`x1 y2<x2
+hidden G >: y1`compare`x1 y2<x2
+hidden G >=: x1`compare`y1 x2<y2
+hidden G max: y1`compare`x1 y2<x2
+hidden G min: y1`compare`x1 y2<x2
+hidden G ==: x1==y1 x2==y2
+hidden G /=: x1==y1 x2==y2
+hidden H compare: x`compare`y
+hidden H <: y`compare`x
+hidden H <=: x`compare`y
+hidden H >: x`compare`y
+hidden H >=: y`compare`x
+hidden H max: x`compare`y
+hidden H min: x`compare`y
+hidden H ==: x==y
+hidden H /=: x==y
+hidden Maybe compare: x`compare`y
+hidden Maybe <: x<y
+hidden Maybe <=: y<x
+hidden Maybe >: y<x
+hidden Maybe >=: x<y
+hidden Maybe max: y<x
+hidden Maybe min: y<x
+hidden Maybe ==: x==y
+hidden Maybe /=: x==y
+hidden Either compare: x`compare`y
+hidden Either <: x<y
+hidden Either <=: y<x
+hidden Either >: y<x
+hidden Either >=: x<y
+hidden Either max: y<x
+hidden Either min: y<x
+hidden Either ==: x==y
+hidden Either /=: x==y
+hidden tup2 compare: x1`compare`y1 x2`compare`y2
+hidden tup2 <: x1`compare`y1 x2<y2
+hidden tup2 <=: y1`compare`x1 y2<x2
+hidden tup2 >: y1`compare`x1 y2<x2
+hidden tup2 >=: x1`compare`y1 x2<y2
+hidden tup2 max: y1`compare`x1 y2<x2
+hidden tup2 min: y1`compare`x1 y2<x2
+hidden tup2 ==: x1==y1 x2==y2
+hidden tup2 /=: x1==y1 x2==y2
+hidden list compare: x1`compare`y1 x2`compare`y2
+hidden list <: y1`compare`x1 y2`compare`x2
+hidden list <=: x1`compare`y1 x2`compare`y2
+hidden list >: x1`compare`y1 x2`compare`y2
+hidden list >=: y1`compare`x1 y2`compare`x2
+hidden list max: x1`compare`y1 x2`compare`y2
+hidden list min: x1`compare`y1 x2`compare`y2
+hidden list ==: x1==y1 x2==y2
+hidden list /=: x1==y1 x2==y2
+hidden nested compare: x1`compare`y1 x2`compare`y2
+hidden nested <: x1`compare`y1 y2`compare`x2
+hidden nested <=: y1`compare`x1 x2`compare`y2
+hidden nested >: y1`compare`x1 x2`compare`y2
+hidden nested >=: x1`compare`y1 y2`compare`x2
+hidden nested max: y1`compare`x1 x2`compare`y2
+hidden nested min: y1`compare`x1 x2`compare`y2
+hidden nested ==: x1==y1 x2==y2
+hidden nested /=: x1==y1 x2==y2
+dict P list compare: x1`compare`y1 x2`compare`y2
+dict P list <: y1`compare`x1 y2`compare`x2
+dict P list <=: x1`compare`y1 x2`compare`y2
+dict P list >: x1`compare`y1 x2`compare`y2
+dict P list >=: y1`compare`x1 y2`compare`x2
+dict P list max: x1`compare`y1 x2`compare`y2
+dict P list min: x1`compare`y1 x2`compare`y2
+dict P list ==: x1==y1 x2==y2
+dict P list /=: x1==y1 x2==y2
+dict P pair compare: x1`compare`y1 x2`compare`y2
+dict P pair <: x1`compare`y1 x2<y2
+dict P pair <=: y1`compare`x1 y2<x2
+dict P pair >: y1`compare`x1 y2<x2
+dict P pair >=: x1`compare`y1 x2<y2
+dict P pair max: y1`compare`x1 y2<x2
+dict P pair min: y1`compare`x1 y2<x2
+dict P pair ==: x1==y1 x2==y2
+dict P pair /=: x1==y1 x2==y2
+dict P triple compare: x1`compare`y1 x2`compare`y2
+dict P triple <: x1`compare`y1 x2<y2
+dict P triple <=: y1`compare`x1 y2<x2
+dict P triple >: y1`compare`x1 y2<x2
+dict P triple >=: x1`compare`y1 x2<y2
+dict P triple max: y1`compare`x1 y2<x2
+dict P triple min: y1`compare`x1 y2<x2
+dict P triple ==: x1==y1 x2==y2
+dict P triple /=: x1==y1 x2==y2
+dict P Maybe compare:
+dict P Maybe <:
+dict P Maybe <=:
+dict P Maybe >:
+dict P Maybe >=:
+dict P Maybe max:
+dict P Maybe min:
+dict P Maybe ==:
+dict P Maybe /=:
+dict P Nothing compare:
+dict P Nothing <:
+dict P Nothing <=:
+dict P Nothing >:
+dict P Nothing >=:
+dict P Nothing max:
+dict P Nothing min:
+dict P Nothing ==:
+dict P Nothing /=:
+dict P Either compare:
+dict P Either <:
+dict P Either <=:
+dict P Either >:
+dict P Either >=:
+dict P Either max:
+dict P Either min:
+dict P Either ==:
+dict P Either /=:
+dict P G compare: x1`compare`y1 x2`compare`y2
+dict P G <: x1`compare`y1 x2<y2
+dict P G <=: y1`compare`x1 y2<x2
+dict P G >: y1`compare`x1 y2<x2
+dict P G >=: x1`compare`y1 x2<y2
+dict P G max: y1`compare`x1 y2<x2
+dict P G min: y1`compare`x1 y2<x2
+dict P G ==: x1==y1 x2==y2
+dict P G /=: x1==y1 x2==y2
+dict P H compare:
+dict P H <:
+dict P H <=:
+dict P H >:
+dict P H >=:
+dict P H max:
+dict P H min:
+dict P H ==:
+dict P H /=:
+dict P NP compare:
+dict P NP <:
+dict P NP <=:
+dict P NP >:
+dict P NP >=:
+dict P NP max:
+dict P NP min:
+dict P NP ==:
+dict P NP /=:
+dict P nested compare: x1`compare`y1 x2`compare`y2
+dict P nested <: x1`compare`y1 y2`compare`x2
+dict P nested <=: y1`compare`x1 x2`compare`y2
+dict P nested >: y1`compare`x1 x2`compare`y2
+dict P nested >=: x1`compare`y1 y2`compare`x2
+dict P nested max: y1`compare`x1 x2`compare`y2
+dict P nested min: y1`compare`x1 x2`compare`y2
+dict P nested ==: x1==y1 x2==y2
+dict P nested /=: x1==y1 x2==y2
+dict L list compare: x1==y1 x2==y2 x2<=y2
+dict L list <: y1==x1 y2==x2 y2<=x2
+dict L list <=: x1==y1 x2==y2 x2<=y2
+dict L list >: x1==y1 x2==y2 x2<=y2
+dict L list >=: y1==x1 y2==x2 y2<=x2
+dict L list max: x1==y1 x2==y2 x2<=y2
+dict L list min: x1==y1 x2==y2 x2<=y2
+dict L list ==: x1==y1 x2==y2
+dict L list /=: x1==y1 x2==y2
+dict L pair compare: x1==y1 x2==y2 x2<=y2
+dict L pair <: x1==y1 y2<=x2
+dict L pair <=: y1==x1 x2<=y2
+dict L pair >: y1==x1 x2<=y2
+dict L pair >=: x1==y1 y2<=x2
+dict L pair max: y1==x1 x2<=y2
+dict L pair min: y1==x1 x2<=y2
+dict L pair ==: x1==y1 x2==y2
+dict L pair /=: x1==y1 x2==y2
+dict L triple compare: x1==y1 x2==y2 x2<=y2
+dict L triple <: x1==y1 y2<=x2
+dict L triple <=: y1==x1 x2<=y2
+dict L triple >: y1==x1 x2<=y2
+dict L triple >=: x1==y1 y2<=x2
+dict L triple max: y1==x1 x2<=y2
+dict L triple min: y1==x1 x2<=y2
+dict L triple ==: x1==y1 x2==y2
+dict L triple /=: x1==y1 x2==y2
+dict L Maybe compare:
+dict L Maybe <:
+dict L Maybe <=:
+dict L Maybe >:
+dict L Maybe >=:
+dict L Maybe max:
+dict L Maybe min:
+dict L Maybe ==:
+dict L Maybe /=:
+dict L Nothing compare:
+dict L Nothing <:
+dict L Nothing <=:
+dict L Nothing >:
+dict L Nothing >=:
+dict L Nothing max:
+dict L Nothing min:
+dict L Nothing ==:
+dict L Nothing /=:
+dict L Either compare:
+dict L Either <:
+dict L Either <=:
+dict L Either >:
+dict L Either >=:
+dict L Either max:
+dict L Either min:
+dict L Either ==:
+dict L Either /=:
+dict L G compare: x1==y1 x2==y2 x2<=y2
+dict L G <: x1==y1 y2<=x2
+dict L G <=: y1==x1 x2<=y2
+dict L G >: y1==x1 x2<=y2
+dict L G >=: x1==y1 y2<=x2
+dict L G max: y1==x1 x2<=y2
+dict L G min: y1==x1 x2<=y2
+dict L G ==: x1==y1 x2==y2
+dict L G /=: x1==y1 x2==y2
+dict L H compare:
+dict L H <:
+dict L H <=:
+dict L H >:
+dict L H >=:
+dict L H max:
+dict L H min:
+dict L H ==:
+dict L H /=:
+dict L NP compare:
+dict L NP <:
+dict L NP <=:
+dict L NP >:
+dict L NP >=:
+dict L NP max:
+dict L NP min:
+dict L NP ==:
+dict L NP /=:
+dict L nested compare: x1==y1 x2==y2 x2<=y2
+dict L nested <: x1==y1 y2==x2 y2<=x2
+dict L nested <=: y1==x1 x2==y2 x2<=y2
+dict L nested >: y1==x1 x2==y2 x2<=y2
+dict L nested >=: x1==y1 y2==x2 y2<=x2
+dict L nested max: y1==x1 x2==y2 x2<=y2
+dict L nested min: y1==x1 x2==y2 x2<=y2
+dict L nested ==: x1==y1 x2==y2
+dict L nested /=: x1==y1 x2==y2
+exist P list compare: x1`compare`y1 x2`compare`y2
+exist P list <: y1`compare`x1 y2`compare`x2
+exist P list <=: x1`compare`y1 x2`compare`y2
+exist P list >: x1`compare`y1 x2`compare`y2
+exist P list >=: y1`compare`x1 y2`compare`x2
+exist P list max: x1`compare`y1 x2`compare`y2
+exist P list min: x1`compare`y1 x2`compare`y2
+exist P list ==: x1==y1 x2==y2
+exist P list /=: x1==y1 x2==y2
+exist P pair compare: x1`compare`y1 x2`compare`y2
+exist P pair <: x1`compare`y1 x2<y2
+exist P pair <=: y1`compare`x1 y2<x2
+exist P pair >: y1`compare`x1 y2<x2
+exist P pair >=: x1`compare`y1 x2<y2
+exist P pair max: y1`compare`x1 y2<x2
+exist P pair min: y1`compare`x1 y2<x2
+exist P pair ==: x1==y1 x2==y2
+exist P pair /=: x1==y1 x2==y2
+exist P triple compare: x1`compare`y1 x2`compare`y2
+exist P triple <: x1`compare`y1 x2<y2
+exist P triple <=: y1`compare`x1 y2<x2
+exist P triple >: y1`compare`x1 y2<x2
+exist P triple >=: x1`compare`y1 x2<y2
+exist P triple max: y1`compare`x1 y2<x2
+exist P triple min: y1`compare`x1 y2<x2
+exist P triple ==: x1==y1 x2==y2
+exist P triple /=: x1==y1 x2==y2
+exist P Maybe compare:
+exist P Maybe <:
+exist P Maybe <=:
+exist P Maybe >:
+exist P Maybe >=:
+exist P Maybe max:
+exist P Maybe min:
+exist P Maybe ==:
+exist P Maybe /=:
+exist P Nothing compare:
+exist P Nothing <:
+exist P Nothing <=:
+exist P Nothing >:
+exist P Nothing >=:
+exist P Nothing max:
+exist P Nothing min:
+exist P Nothing ==:
+exist P Nothing /=:
+exist P Either compare:
+exist P Either <:
+exist P Either <=:
+exist P Either >:
+exist P Either >=:
+exist P Either max:
+exist P Either min:
+exist P Either ==:
+exist P Either /=:
+exist P G compare: x1`compare`y1 x2`compare`y2
+exist P G <: x1`compare`y1 x2<y2
+exist P G <=: y1`compare`x1 y2<x2
+exist P G >: y1`compare`x1 y2<x2
+exist P G >=: x1`compare`y1 x2<y2
+exist P G max: y1`compare`x1 y2<x2
+exist P G min: y1`compare`x1 y2<x2
+exist P G ==: x1==y1 x2==y2
+exist P G /=: x1==y1 x2==y2
+exist P H compare:
+exist P H <:
+exist P H <=:
+exist P H >:
+exist P H >=:
+exist P H max:
+exist P H min:
+exist P H ==:
+exist P H /=:
+exist P NP compare:
+exist P NP <:
+exist P NP <=:
+exist P NP >:
+exist P NP >=:
+exist P NP max:
+exist P NP min:
+exist P NP ==:
+exist P NP /=:
+exist P nested compare: x1`compare`y1 x2`compare`y2
+exist P nested <: x1`compare`y1 y2`compare`x2
+exist P nested <=: y1`compare`x1 x2`compare`y2
+exist P nested >: y1`compare`x1 x2`compare`y2
+exist P nested >=: x1`compare`y1 y2`compare`x2
+exist P nested max: y1`compare`x1 x2`compare`y2
+exist P nested min: y1`compare`x1 x2`compare`y2
+exist P nested ==: x1==y1 x2==y2
+exist P nested /=: x1==y1 x2==y2
+exist W2 list compare: x1`compare`y1 x2`compare`y2
+exist W2 list <: y1`compare`x1 y2`compare`x2
+exist W2 list <=: x1`compare`y1 x2`compare`y2
+exist W2 list >: x1`compare`y1 x2`compare`y2
+exist W2 list >=: y1`compare`x1 y2`compare`x2
+exist W2 list max: x1`compare`y1 x2`compare`y2
+exist W2 list min: x1`compare`y1 x2`compare`y2
+exist W2 list ==: x1==y1 x2==y2
+exist W2 list /=: x1==y1 x2==y2
+exist W2 pair compare: x1`compare`y1 x2`compare`y2
+exist W2 pair <: x1`compare`y1 x2`compare`y2 x2<y2
+exist W2 pair <=: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 pair >: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 pair >=: x1`compare`y1 x2`compare`y2 x2<y2
+exist W2 pair max: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 pair min: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 pair ==: x1==y1 x2==y2
+exist W2 pair /=: x1==y1 x2==y2
+exist W2 triple compare: x1`compare`y1 x2`compare`y2
+exist W2 triple <: x1`compare`y1 x2`compare`y2 x2<y2
+exist W2 triple <=: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 triple >: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 triple >=: x1`compare`y1 x2`compare`y2 x2<y2
+exist W2 triple max: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 triple min: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 triple ==: x1==y1 x2==y2
+exist W2 triple /=: x1==y1 x2==y2
+exist W2 Maybe compare:
+exist W2 Maybe <:
+exist W2 Maybe <=:
+exist W2 Maybe >:
+exist W2 Maybe >=:
+exist W2 Maybe max:
+exist W2 Maybe min:
+exist W2 Maybe ==:
+exist W2 Maybe /=:
+exist W2 Nothing compare:
+exist W2 Nothing <:
+exist W2 Nothing <=:
+exist W2 Nothing >:
+exist W2 Nothing >=:
+exist W2 Nothing max:
+exist W2 Nothing min:
+exist W2 Nothing ==:
+exist W2 Nothing /=:
+exist W2 Either compare:
+exist W2 Either <:
+exist W2 Either <=:
+exist W2 Either >:
+exist W2 Either >=:
+exist W2 Either max:
+exist W2 Either min:
+exist W2 Either ==:
+exist W2 Either /=:
+exist W2 G compare: x1`compare`y1 x2`compare`y2
+exist W2 G <: x1`compare`y1 x2`compare`y2 x2<y2
+exist W2 G <=: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 G >: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 G >=: x1`compare`y1 x2`compare`y2 x2<y2
+exist W2 G max: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 G min: y1`compare`x1 y2`compare`x2 y2<x2
+exist W2 G ==: x1==y1 x2==y2
+exist W2 G /=: x1==y1 x2==y2
+exist W2 H compare:
+exist W2 H <:
+exist W2 H <=:
+exist W2 H >:
+exist W2 H >=:
+exist W2 H max:
+exist W2 H min:
+exist W2 H ==:
+exist W2 H /=:
+exist W2 NP compare:
+exist W2 NP <:
+exist W2 NP <=:
+exist W2 NP >:
+exist W2 NP >=:
+exist W2 NP max:
+exist W2 NP min:
+exist W2 NP ==:
+exist W2 NP /=:
+exist W2 nested compare: x1`compare`y1 x2`compare`y2
+exist W2 nested <: x1`compare`y1 y2`compare`x2
+exist W2 nested <=: y1`compare`x1 x2`compare`y2
+exist W2 nested >: y1`compare`x1 x2`compare`y2
+exist W2 nested >=: x1`compare`y1 y2`compare`x2
+exist W2 nested max: y1`compare`x1 x2`compare`y2
+exist W2 nested min: y1`compare`x1 x2`compare`y2
+exist W2 nested ==: x1==y1 x2==y2
+exist W2 nested /=: x1==y1 x2==y2

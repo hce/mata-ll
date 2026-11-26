@@ -1825,25 +1825,34 @@ impl Monomorphizer {
     }
 
     /// The structural Ord family for a compiler-owned shape (A16), the
-    /// compare analog of `structural_eq_impl`: `compare` is generated per
-    /// shape (lexicographic lists, Nothing < Just, element-wise tuples),
-    /// and every other Ord method derives from it (`OrdFromCmp` — the
-    /// Ordering result is its constructor index, so the operators are
-    /// integer tests on the compare result, and max/min select an operand).
+    /// compare analog of `structural_eq_impl`. Each shape's methods are
+    /// the methods of GHC's instance for it, call for call — which
+    /// element method runs, on which operand order, is what a program
+    /// sees when the element's instance is not a lawful total order (a
+    /// `Number` holding a NaN, a written instance):
+    ///
+    ///   * `[a]` — base's instance defines `compare` alone (lexicographic,
+    ///     over the element's `compare`), so the other six are the class
+    ///     defaults over it (`OrdFromCmp`);
+    ///   * `Maybe a` and the tuples — base's instances are derived ones of
+    ///     a type with at most three constructors, so `compare` and `<`
+    ///     are generated per shape (`MaybeCmp`/`TupleCmp`, and
+    ///     `MaybeLt`/`TupleLt`: `compare` on every element but the last,
+    ///     the last element's own `<`), and `<=`, `>`, `>=`, `max`, `min`
+    ///     follow from that `<` (`OrdFromLt`).
+    ///
+    /// The derived instances of user types follow the same two rules
+    /// (`derive_ord`), and so do the dictionary forms (`structural_dict`).
     fn structural_ord_impl(&mut self, method: &str, binding: &Ty) -> Option<String> {
-        let cmp = match binding {
-            Ty::List(elem_ty) => self.generate_list_cmp(&elem_ty.clone()),
-            m if Self::is_maybe_type(m) => {
-                let inner = Self::maybe_inner_type(m).unwrap();
-                self.generate_maybe_cmp(&inner)
-            }
-            Ty::Tuple(elem_tys) => self.generate_tuple_cmp(&elem_tys.clone()),
+        let is_list = match binding {
+            Ty::List(_) => true,
+            Ty::Tuple(_) => false,
+            m if Self::is_maybe_type(m) => false,
             _ => return None,
         };
-        if method == "compare" {
-            return Some(cmp);
-        }
         let (base, result_ty) = match method {
+            "compare" => return Some(self.structural_cmp_impl(binding)),
+            "<" if !is_list => return Some(self.structural_lt_impl(binding)),
             "<" => ("ord_lt_", Ty::Con("Bool".into())),
             "<=" => ("ord_le_", Ty::Con("Bool".into())),
             ">" => ("ord_gt_", Ty::Con("Bool".into())),
@@ -1853,8 +1862,51 @@ impl Monomorphizer {
             _ => return None,
         };
         let op = method.to_string();
+        let basis = if is_list {
+            self.structural_cmp_impl(binding)
+        } else {
+            self.structural_lt_impl(binding)
+        };
         Some(self.synthetic_spec_fn(method, base, binding, &["_a", "_b"], result_ty,
-            move |_| SpecKind::OrdFromCmp { op, cmp }))
+            move |_| if is_list {
+                SpecKind::OrdFromCmp { op, cmp: basis }
+            } else {
+                SpecKind::OrdFromLt { op, lt: basis }
+            }))
+    }
+
+    /// The structural `compare` of a list, Maybe or tuple type.
+    fn structural_cmp_impl(&mut self, binding: &Ty) -> String {
+        match binding {
+            Ty::List(elem_ty) => self.generate_list_cmp(&elem_ty.clone()),
+            Ty::Tuple(elem_tys) => self.generate_tuple_cmp(&elem_tys.clone()),
+            m => {
+                let inner = Self::maybe_inner_type(m).expect("structural_cmp_impl: a list, tuple or Maybe");
+                self.generate_maybe_cmp(&inner)
+            }
+        }
+    }
+
+    /// The structural `<` of a Maybe or tuple type (see
+    /// `structural_ord_impl`; a list's `<` is a class default).
+    fn structural_lt_impl(&mut self, binding: &Ty) -> String {
+        let bool_ty = Ty::Con("Bool".into());
+        match binding {
+            Ty::Tuple(elem_tys) => {
+                let elem_tys = elem_tys.clone();
+                self.synthetic_spec_fn("<", "ord_lt_", binding, &["_a", "_b"], bool_ty,
+                    move |slf| {
+                        let (last, init) = elem_tys.split_last().expect("tuple shapes are non-empty");
+                        let cmps = init.iter().map(|et| slf.resolve_elem_cmp(et)).collect();
+                        SpecKind::TupleLt { cmps, lt: slf.resolve_elem_lt(last) }
+                    })
+            }
+            m => {
+                let inner = Self::maybe_inner_type(m).expect("structural_lt_impl: a tuple or Maybe");
+                self.synthetic_spec_fn("<", "ord_lt_", binding, &["_a", "_b"], bool_ty,
+                    move |slf| SpecKind::MaybeLt(slf.resolve_elem_lt(&inner)))
+            }
+        }
     }
 
     fn generate_list_cmp(&mut self, elem_ty: &Ty) -> String {
@@ -1897,6 +1949,20 @@ impl Monomorphizer {
         match self.resolve_at_type("compare", ty, &cmp_use_ty) {
             Some(name) => name,
             None => "__mll_cmp".to_string(),
+        }
+    }
+
+    /// Element `<`, the twin of `resolve_elem_cmp`: the concrete `<` where
+    /// the type resolves one, `__mll_lt` (the type-erased runtime
+    /// fallback, `__mll_cmp`'s LT) at a genuinely polymorphic position.
+    fn resolve_elem_lt(&mut self, ty: &Ty) -> String {
+        if matches!(ty, Ty::Var(_)) {
+            return "__mll_lt".to_string();
+        }
+        let lt_use_ty = Ty::fun(&[ty.clone(), ty.clone()], Ty::Con("Bool".into()));
+        match self.resolve_at_type("<", ty, &lt_use_ty) {
+            Some(name) => name,
+            None => "__mll_lt".to_string(),
         }
     }
 
@@ -3646,8 +3712,17 @@ impl Monomorphizer {
                     | SpecKind::NotEq(n)
                     | SpecKind::ShowList(n)
                     | SpecKind::ShowMaybe(n)
-                    | SpecKind::ShowsPrecOf(n) => fix(n),
-                    SpecKind::TupleEq(ns) => ns.iter_mut().for_each(&mut { fix }),
+                    | SpecKind::ShowsPrecOf(n)
+                    | SpecKind::ListCmp(n)
+                    | SpecKind::MaybeCmp(n)
+                    | SpecKind::MaybeLt(n)
+                    | SpecKind::OrdFromCmp { cmp: n, .. }
+                    | SpecKind::OrdFromLt { lt: n, .. } => fix(n),
+                    SpecKind::TupleEq(ns) | SpecKind::TupleCmp(ns) => ns.iter_mut().for_each(&mut { fix }),
+                    SpecKind::TupleLt { cmps, lt } => {
+                        cmps.iter_mut().for_each(&mut { fix });
+                        fix(lt);
+                    }
                     _ => {}
                 }
                 TExpr {
@@ -5717,54 +5792,85 @@ impl Monomorphizer {
                 let cmp = self.structural_cmp_dictform(&shape, n_dicts, "compare", "ord_compare_dictform");
                 let bool_ty = Ty::Con("Bool".into());
                 let mut methods = vec![("compare".to_string(), cmp.clone(), 2)];
-                // The operators and selectors: GHC's class defaults over
-                // `compare` — `x < y = case compare x y of LT -> True; _ ->
-                // False`, …, `max x y = if x <= y then y else x` (`y` on EQ),
-                // `min x y = if x <= y then x else y` (`x` on EQ) — as a
-                // case on the Ordering constructor.
-                let bool_lit = |b: bool| TExpr::new(TExprKind::Lit(TLiteral::Bool(b)), Ty::Con("Bool".into()));
                 let var = |n: &str| TExpr::new(TExprKind::Var(n.to_string()), Ty::Unit);
-                let on_ordering = |call: TExpr, con: &str, then: TExpr, otherwise: TExpr, result_ty: Ty| TExpr::new(
-                    TExprKind::Case {
-                        scrutinee: Box::new(call),
-                        branches: vec![
-                            TCaseBranch {
-                                pattern: TPattern::ctor(con.to_string(), vec![]),
-                                guards: vec![],
-                                body: Some(then),
-                            },
-                            TCaseBranch {
-                                pattern: TPattern::Wildcard,
-                                guards: vec![],
-                                body: Some(otherwise),
-                            },
-                        ],
-                    },
-                    result_ty,
+                let not = |e: TExpr| TExpr::new(
+                    TExprKind::App(
+                        Box::new(TExpr::new(TExprKind::Var("not".to_string()), Ty::Unit)),
+                        Box::new(e),
+                    ),
+                    Ty::Con("Bool".into()),
                 );
-                for (method, base, con, hit, miss) in [
-                    ("<", "ord_lt_dictform", "LT", true, false),
-                    ("<=", "ord_le_dictform", "GT", false, true),
-                    (">", "ord_gt_dictform", "GT", true, false),
-                    (">=", "ord_ge_dictform", "LT", false, true),
-                ] {
-                    let name = self.derived_default_dictform(
-                        (&format!("{method}__dictform"), shape.clone()), base, n_dicts,
-                        &["_a", "_b"], &["_a", "_b"], bool_ty.clone(),
-                        |call| on_ordering(call, con, bool_lit(hit), bool_lit(miss), bool_ty.clone()),
-                        &cmp,
+                let select = |cond: TExpr, then: &str, otherwise: &str| TExpr::new(
+                    TExprKind::If {
+                        cond: Box::new(cond),
+                        then_branch: Box::new(var(then)),
+                        else_branch: Box::new(var(otherwise)),
+                    },
+                    shape.clone(),
+                );
+                // The six other methods, as `structural_ord_impl` builds
+                // them on the specialized path — the same two rules, with
+                // the element methods read from the element dictionaries.
+                // `basis` is the generated method the others are written
+                // over, `swap` whether a method hands it `(b, a)`, and the
+                // wrapper what it makes of the basis's answer.
+                type Wrap<'w> = Box<dyn Fn(TExpr) -> TExpr + 'w>;
+                let (basis, rules): (String, Vec<(&str, &str, bool, Wrap, Ty)>) = if matches!(shape, Ty::List(_)) {
+                    // The list: base defines `compare` alone, so these
+                    // are the class defaults, each one question of
+                    // `compare` — is it GT:
+                    //   x <= y = case compare x y of { GT -> False; _ -> True }
+                    //   x >= y = y <= x    x > y = not (x <= y)    x < y = not (y <= x)
+                    //   max x y = if x <= y then y else x
+                    //   min x y = if x <= y then x else y
+                    let is_gt = |call: TExpr, hit: bool| TExpr::new(
+                        TExprKind::Case {
+                            scrutinee: Box::new(call),
+                            branches: vec![
+                                TCaseBranch {
+                                    pattern: TPattern::ctor("GT".to_string(), vec![]),
+                                    guards: vec![],
+                                    body: Some(TExpr::new(TExprKind::Lit(TLiteral::Bool(hit)), Ty::Con("Bool".into()))),
+                                },
+                                TCaseBranch {
+                                    pattern: TPattern::Wildcard,
+                                    guards: vec![],
+                                    body: Some(TExpr::new(TExprKind::Lit(TLiteral::Bool(!hit)), Ty::Con("Bool".into()))),
+                                },
+                            ],
+                        },
+                        Ty::Con("Bool".into()),
                     );
-                    methods.push((method.to_string(), name, 2));
-                }
-                for (method, base, on_gt, otherwise) in [
-                    ("max", "ord_max_dictform", "_a", "_b"),
-                    ("min", "ord_min_dictform", "_b", "_a"),
-                ] {
+                    (cmp.clone(), vec![
+                        ("<", "ord_lt_dictform", true, Box::new(move |c| is_gt(c, true)), bool_ty.clone()),
+                        ("<=", "ord_le_dictform", false, Box::new(move |c| is_gt(c, false)), bool_ty.clone()),
+                        (">", "ord_gt_dictform", false, Box::new(move |c| is_gt(c, true)), bool_ty.clone()),
+                        (">=", "ord_ge_dictform", true, Box::new(move |c| is_gt(c, false)), bool_ty.clone()),
+                        ("max", "ord_max_dictform", false, Box::new(move |c| select(is_gt(c, false), "_b", "_a")), shape.clone()),
+                        ("min", "ord_min_dictform", false, Box::new(move |c| select(is_gt(c, false), "_a", "_b")), shape.clone()),
+                    ])
+                } else {
+                    // Maybe and the tuples: derived instances that
+                    // generate `<`, and from it
+                    //   a <= b = not (b < a)    a > b = b < a    a >= b = not (a < b)
+                    // with `max`/`min` the class defaults over that `<=`.
+                    let lt = self.structural_lt_dictform(&shape, n_dicts);
+                    methods.push(("<".to_string(), lt.clone(), 2));
+                    (lt, vec![
+                        ("<=", "ord_le_dictform", true, Box::new(not), bool_ty.clone()),
+                        (">", "ord_gt_dictform", true, Box::new(|c| c), bool_ty.clone()),
+                        (">=", "ord_ge_dictform", false, Box::new(not), bool_ty.clone()),
+                        ("max", "ord_max_dictform", true, Box::new(move |c| select(c, "_a", "_b")), shape.clone()),
+                        ("min", "ord_min_dictform", true, Box::new(move |c| select(c, "_b", "_a")), shape.clone()),
+                    ])
+                };
+                for (method, base, swap, wrap, result_ty) in rules {
+                    let base_args: &[&str] = if swap { &["_b", "_a"] } else { &["_a", "_b"] };
                     let name = self.derived_default_dictform(
                         (&format!("{method}__dictform"), shape.clone()), base, n_dicts,
-                        &["_a", "_b"], &["_a", "_b"], shape.clone(),
-                        |call| on_ordering(call, "GT", var(on_gt), var(otherwise), shape.clone()),
-                        &cmp,
+                        &["_a", "_b"], base_args, result_ty,
+                        wrap,
+                        &basis,
                     );
                     methods.push((method.to_string(), name, 2));
                 }
@@ -6033,6 +6139,58 @@ impl Monomorphizer {
         })
     }
 
+    /// The dictionary-form `<` of a Maybe or tuple shape — the specialized
+    /// path's `MaybeLt`/`TupleLt` with the element methods read from the
+    /// element dictionaries: `__mll_maybe_lt` threading the element's `<`,
+    /// or, for a tuple, `compare` on every field but the last and the last
+    /// field's own `<`:
+    ///   case d0.compare a1 b1 of { LT -> True; EQ -> <the rest>; GT -> False }
+    fn structural_lt_dictform(&mut self, shape: &Ty, n_dicts: usize) -> String {
+        let bool_ty = Ty::Con("Bool".into());
+        let shape_owned = shape.clone();
+        self.structural_dictform(("<__dictform", shape), "ord_lt_dictform", n_dicts, &["_a", "_b"], bool_ty.clone(), move |dicts| {
+            let var = |n: &str| TExpr::new(TExprKind::Var(n.to_string()), Ty::Unit);
+            let app = |f: TExpr, a: TExpr, t: Ty| TExpr::new(
+                TExprKind::App(Box::new(f), Box::new(a)), t);
+            match &shape_owned {
+                Ty::Tuple(es) => {
+                    let field = |i: usize, method: &str, t: Ty| app(
+                        app(Self::dictform_elem_method(&dicts[i], method),
+                            Self::dictform_tuple_field("_a", i + 1), Ty::Unit),
+                        Self::dictform_tuple_field("_b", i + 1),
+                        t,
+                    );
+                    let lit = |b: bool| TExpr::new(TExprKind::Lit(TLiteral::Bool(b)), bool_ty.clone());
+                    let mut acc = field(es.len() - 1, "<", bool_ty.clone());
+                    for i in (0..es.len() - 1).rev() {
+                        let branch = |con: &str, body: TExpr| TCaseBranch {
+                            pattern: TPattern::ctor(con.to_string(), vec![]),
+                            guards: vec![],
+                            body: Some(body),
+                        };
+                        acc = TExpr::new(
+                            TExprKind::Case {
+                                scrutinee: Box::new(field(i, "compare", Ty::Con("Ordering".into()))),
+                                branches: vec![
+                                    branch("LT", lit(true)),
+                                    branch("EQ", acc),
+                                    branch("GT", lit(false)),
+                                ],
+                            },
+                            bool_ty.clone(),
+                        );
+                    }
+                    acc
+                }
+                _ => app(
+                    app(app(var("__mll_maybe_lt"), Self::dictform_elem_method(&dicts[0], "<"), Ty::Unit),
+                        var("_a"), Ty::Unit),
+                    var("_b"), bool_ty.clone(),
+                ),
+            }
+        })
+    }
+
     /// The dictionary-form key encoder of a structural shape (Hashable's
     /// `__hashKey`): `__mll_key_list`/`__mll_key_maybe` threading the
     /// element dictionary's encoder, or the tuple's `"(" e1 "," e2 … ")"`
@@ -6119,9 +6277,9 @@ impl Monomorphizer {
         })
     }
 
-    /// A dictionary-form method that is a class DEFAULT over another
-    /// dictform method of the same shape (`/=` over `==`, the Ord operators
-    /// and `max`/`min` over `compare`, `showsPrec` over `show`):
+    /// A dictionary-form method written over another dictform method of
+    /// the same shape (`/=` over `==`, the Ord operators and `max`/`min`
+    /// over `compare` or `<`, `showsPrec` over `show`):
     /// `name(dicts…, params…) = wrap(base(dicts…, base_args…))`,
     /// where the base call forwards the same context dictionaries and the
     /// value parameters named in `base_args`. Memoized per (key, shape)

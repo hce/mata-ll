@@ -493,6 +493,13 @@ mll_test!(derive_ord_large_enum, "derive_ord_large_enum.mll");
 mll_test!(derive_ord_large_sum, "derive_ord_large_sum.mll");
 mll_test!(luadict_enum_ord, "luadict_enum_ord.mll");
 mll_test!(ord_max_min, "ord_max_min.mll");
+// U2: every Ord/Eq method of a derived, defaulted or builtin instance calls
+// the component methods GHC's calls, operands in GHC's order — shown by a
+// component whose methods report their calls, and by NaN, where the order
+// is not total and the methods of `Number` disagree with each other.
+mll_test!(ord_method_calls, "ord_method_calls.mll");
+mll_test!(ord_partial_order_nan, "ord_partial_order_nan.mll");
+mll_test!(ord_partial_order_shapes, "ord_partial_order_shapes.mll");
 mll_test!(action_value_bindings, "action_value_bindings.mll");
 mll_test!(action_value_positions, "action_value_positions.mll");
 mll_test!(try_catch_first_class, "try_catch_first_class.mll");

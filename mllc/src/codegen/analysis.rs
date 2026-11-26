@@ -482,13 +482,16 @@ impl CodeGen {
         match spec {
             SpecKind::ListEq(n) | SpecKind::MaybeEq(n) | SpecKind::NotEq(n)
             | SpecKind::ShowList(n) | SpecKind::ShowMaybe(n) | SpecKind::ShowsPrecOf(n)
-            | SpecKind::ListCmp(n) | SpecKind::MaybeCmp(n)
+            | SpecKind::ListCmp(n) | SpecKind::MaybeCmp(n) | SpecKind::MaybeLt(n)
             | SpecKind::KeyEncList(n) | SpecKind::KeyEncMaybe(n) => vec![n.as_str()],
             SpecKind::TupleEq(ns) | SpecKind::TupleCmp(ns) | SpecKind::KeyEncTuple(ns) =>
                 ns.iter().map(|s| s.as_str()).collect(),
             SpecKind::HmOp { enc, cmp, .. } =>
                 enc.iter().chain(cmp.iter()).map(|s| s.as_str()).collect(),
             SpecKind::OrdFromCmp { cmp, .. } => vec![cmp.as_str()],
+            SpecKind::OrdFromLt { lt, .. } => vec![lt.as_str()],
+            SpecKind::TupleLt { cmps, lt } =>
+                cmps.iter().map(|s| s.as_str()).chain(std::iter::once(lt.as_str())).collect(),
             SpecKind::Dict { methods, .. } =>
                 methods.iter().map(|(_, impl_fn)| impl_fn.as_str()).collect(),
             SpecKind::DictCtor { methods, .. } =>

@@ -237,6 +237,127 @@ impl Checker {
         }
     }
 
+    /// The patterns `K _a0 … _ak` and `K _b0 … _bk` of one constructor,
+    /// and per field the two bound names with the field's type — the
+    /// same-constructor clause head of a derived `compare` or `<`. The
+    /// fields carry their real types so the monomorphizer resolves each
+    /// field's method at the field type.
+    fn same_constructor_patterns(&self, con: &Constructor) -> (TPattern, TPattern, Vec<(String, String, Ty)>) {
+        let field_tys = self.derived_field_tys(con);
+        let fields: Vec<(String, String, Ty)> = field_tys.into_iter().enumerate()
+            .map(|(k, ty)| (format!("_a{}", k), format!("_b{}", k), ty))
+            .collect();
+        let pat = |pick: fn(&(String, String, Ty)) -> &String| TPattern::ctor(
+            con.name.clone(),
+            fields.iter().map(|f| TPattern::Var(pick(f).clone(), f.2.clone())).collect(),
+        );
+        (pat(|f| &f.0), pat(|f| &f.1), fields)
+    }
+
+    /// `compare a b` at field type `fty` — the field type's own `compare`.
+    fn field_compare(a: &str, b: &str, fty: &Ty) -> TExpr {
+        let ordering_ty = Ty::Con("Ordering".into());
+        Self::method_call("compare", a, b, fty, ordering_ty)
+    }
+
+    /// The class method `method` applied to the variables `a` and `b` of
+    /// type `fty`, yielding `result_ty`: an operator as the infix node the
+    /// monomorphizer resolves (to the native Lua operator at a primitive
+    /// type), a named method as an application.
+    fn method_call(method: &str, a: &str, b: &str, fty: &Ty, result_ty: Ty) -> TExpr {
+        let var = |n: &str| TExpr::new(TExprKind::Var(n.to_string()), fty.clone());
+        if method.chars().all(|c| !c.is_alphanumeric()) {
+            return TExpr::new(
+                TExprKind::InfixApp { op: method.into(), lhs: Box::new(var(a)), rhs: Box::new(var(b)) },
+                result_ty,
+            );
+        }
+        let method_ty = Ty::fun(&[fty.clone(), fty.clone()], result_ty.clone());
+        let partial_ty = Ty::fun(std::slice::from_ref(fty), result_ty.clone());
+        TExpr::new(
+            TExprKind::App(
+                Box::new(TExpr::new(
+                    TExprKind::App(
+                        Box::new(TExpr::new(TExprKind::Var(method.into()), method_ty)),
+                        Box::new(var(a)),
+                    ),
+                    partial_ty,
+                )),
+                Box::new(var(b)),
+            ),
+            result_ty,
+        )
+    }
+
+    /// The constructor and wrapped type of `type_name` when it is a
+    /// newtype, for the derives that GHC never generates for one: `Eq` and
+    /// `Ord` of a newtype are the wrapped type's instance, coerced.
+    fn newtype_field<'c>(&self, type_name: &str, constructors: &'c [Constructor]) -> Option<(&'c Constructor, Ty)> {
+        if !self.newtype_types.contains(type_name) {
+            return None;
+        }
+        let [con] = constructors else { return None };
+        let [fty] = &self.derived_field_tys(con)[..] else { return None };
+        Some((con, fty.clone()))
+    }
+
+    /// One method of a newtype's derived `Eq` or `Ord`:
+    /// `m (N a) (N b) = m a b`, and `N (m a b)` for `max`/`min`.
+    ///
+    /// GHC derives `Eq` and `Ord` (with `Ix` and `Bounded`) of a newtype
+    /// by coercing the wrapped type's instance, with or without
+    /// GeneralizedNewtypeDeriving — in Haskell 2010 mode too — so every
+    /// method of the newtype's instance IS the wrapped type's method: a
+    /// written `/=`, `<` or `max` of the wrapped type is the newtype's,
+    /// where the one-constructor rules would build `/=` from `==`, `<=`
+    /// from `<` and `max` from `<=`. The two differ exactly where the
+    /// wrapped instance's methods disagree with each other (a `Number` at
+    /// NaN: `max nan 1` is NaN by `<=`, 1.0 by `not (1 < nan)`).
+    ///
+    /// Matching a newtype constructor evaluates nothing, so the method is
+    /// as strict as the wrapped type's and claims nothing itself.
+    fn newtype_method(
+        mangled: String,
+        method: &str,
+        con: &Constructor,
+        fty: &Ty,
+        value_ty: &Ty,
+        result: NewtypeResult,
+    ) -> TFunction {
+        let pat = |n: &str| TPattern::ctor(con.name.clone(), vec![TPattern::Var(n.into(), fty.clone())]);
+        let (result_ty, body) = match result {
+            NewtypeResult::Plain(ty) => (ty.clone(), Self::method_call(method, "_a0", "_b0", fty, ty)),
+            NewtypeResult::Wrapped => (
+                value_ty.clone(),
+                TExpr::new(
+                    TExprKind::App(
+                        Box::new(TExpr::new(
+                            TExprKind::Con(con.name.clone()),
+                            Ty::arrow(fty.clone(), value_ty.clone()),
+                        )),
+                        Box::new(Self::method_call(method, "_a0", "_b0", fty, fty.clone())),
+                    ),
+                    value_ty.clone(),
+                ),
+            ),
+        };
+        TFunction {
+            name: mangled,
+            ty: Ty::fun(&[value_ty.clone(), value_ty.clone()], result_ty),
+            clauses: vec![TClause {
+                span: None,
+                patterns: vec![pat("_a0"), pat("_b0")],
+                guards: vec![],
+                body: Some(body),
+                where_binds: vec![],
+            }],
+            specialized: false,
+            spec_origin: None,
+            dict_params: vec![],
+            derived_strict: false,
+        }
+    }
+
     /// Every field a structural derive walks, as the requirement it makes
     /// of the field's type — the derived class at that type (GHC: "arising
     /// from the first field of 'P' (type 'A')"), see `DerivedObligation`.
@@ -770,6 +891,22 @@ impl Checker {
         let mangled = minted("eq", type_name);
         let fn_ty = Ty::fun(&[result_type.clone(), result_type.clone()], Ty::Con("Bool".into()));
 
+        if let Some((con, fty)) = self.newtype_field(type_name, constructors) {
+            // A newtype's Eq is the wrapped type's Eq (see
+            // `newtype_method`): `==` and `/=`, each the field's own.
+            let ne_mangled = minted("ne", type_name);
+            let bool_ty = Ty::Con("Bool".into());
+            let functions = vec![
+                Self::newtype_method(mangled.clone(), "==", con, &fty, &result_type, NewtypeResult::Plain(bool_ty.clone())),
+                Self::newtype_method(ne_mangled.clone(), "/=", con, &fty, &result_type, NewtypeResult::Plain(bool_ty)),
+            ];
+            let mut method_fns = HashMap::new();
+            method_fns.insert("==".to_string(), mangled);
+            method_fns.insert("/=".to_string(), ne_mangled);
+            self.register_derived_instance("Eq".to_string(), result_type, method_fns, type_name, self.derived_field_demands(constructors));
+            return functions;
+        }
+
         let mut clauses = Vec::new();
 
         // An enumeration of two or more constructors: there are no fields
@@ -967,6 +1104,28 @@ impl Checker {
         let compare_name = minted("ord_compare_", type_name);
         let n = constructors.len();
 
+        if let Some((con, fty)) = self.newtype_field(type_name, constructors) {
+            // A newtype's Ord is the wrapped type's Ord (see
+            // `newtype_method`): all seven methods, each the field's own.
+            let mut functions = Vec::new();
+            let mut method_fns = HashMap::new();
+            for (method, base, result) in [
+                ("compare", "ord_compare_", NewtypeResult::Plain(ordering_ty.clone())),
+                ("<", "ord_lt_", NewtypeResult::Plain(bool_ty.clone())),
+                (">", "ord_gt_", NewtypeResult::Plain(bool_ty.clone())),
+                ("<=", "ord_le_", NewtypeResult::Plain(bool_ty.clone())),
+                (">=", "ord_ge_", NewtypeResult::Plain(bool_ty.clone())),
+                ("max", "ord_max_", NewtypeResult::Wrapped),
+                ("min", "ord_min_", NewtypeResult::Wrapped),
+            ] {
+                let mangled = minted(base, type_name);
+                functions.push(Self::newtype_method(mangled.clone(), method, con, &fty, &result_type, result));
+                method_fns.insert(method.to_string(), mangled);
+            }
+            self.register_derived_instance("Ord".to_string(), result_type, method_fns, type_name, self.derived_field_demands(constructors));
+            return functions;
+        }
+
         // An enumeration (every constructor nullary) of two or more
         // constructors: the constructor index decides every method, so
         // each is ONE clause over `conTag _a` and `conTag _b` (a constant
@@ -1030,54 +1189,20 @@ impl Checker {
                 });
             }
             for con in constructors {
-                // Bind the fields with their real types (as derive_eq does)
-                // so the monomorphizer can resolve `compare` per field type.
-                let con_key = con.name.clone();
-                let field_tys = self.derived_field_tys(con);
-                let fc = field_tys.len();
-                let a_names: Vec<String> = (0..fc).map(|k| format!("_a{}", k)).collect();
-                let b_names: Vec<String> = (0..fc).map(|k| format!("_b{}", k)).collect();
-                let pat_a = TPattern::ctor(con_key.clone(), a_names.iter().enumerate().map(|(k, nm)| {
-                    let ty = field_tys.get(k).cloned().unwrap_or(Ty::Unit);
-                    TPattern::Var(nm.clone(), ty)
-                }).collect());
-                let pat_b = TPattern::ctor(con_key, b_names.iter().enumerate().map(|(k, nm)| {
-                    let ty = field_tys.get(k).cloned().unwrap_or(Ty::Unit);
-                    TPattern::Var(nm.clone(), ty)
-                }).collect());
+                let (pat_a, pat_b, fields) = self.same_constructor_patterns(con);
 
                 // Lexicographic chain, built inside-out:
                 //   case compare a0 b0 of { EQ -> <compare remaining>; o -> o }
                 // The innermost step is the last field's bare `compare`;
                 // zero fields is simply EQ.
-                let mk_field_compare = |k: usize| {
-                    let fty = field_tys.get(k).cloned().unwrap_or(Ty::Unit);
-                    let cmp_ty = Ty::fun(&[fty.clone(), fty.clone()], ordering_ty.clone());
-                    let partial_ty = Ty::fun(std::slice::from_ref(&fty), ordering_ty.clone());
-                    TExpr::new(
-                        TExprKind::App(
-                            Box::new(TExpr::new(
-                                TExprKind::App(
-                                    Box::new(TExpr::new(TExprKind::Var("compare".into()), cmp_ty)),
-                                    Box::new(TExpr::new(TExprKind::Var(a_names[k].clone()), fty.clone())),
-                                ),
-                                partial_ty,
-                            )),
-                            Box::new(TExpr::new(TExprKind::Var(b_names[k].clone()), fty)),
-                        ),
-                        ordering_ty.clone(),
-                    )
+                let mut body = match fields.last() {
+                    None => TExpr::new(TExprKind::Con("EQ".into()), ordering_ty.clone()),
+                    Some((a, b, fty)) => Self::field_compare(a, b, fty),
                 };
-
-                let mut body = if fc == 0 {
-                    TExpr::new(TExprKind::Con("EQ".into()), ordering_ty.clone())
-                } else {
-                    mk_field_compare(fc - 1)
-                };
-                for k in (0..fc.saturating_sub(1)).rev() {
+                for (a, b, fty) in fields[..fields.len().saturating_sub(1)].iter().rev() {
                     body = TExpr::new(
                         TExprKind::Case {
-                            scrutinee: Box::new(mk_field_compare(k)),
+                            scrutinee: Box::new(Self::field_compare(a, b, fty)),
                             branches: vec![
                                 TCaseBranch {
                                     pattern: TPattern::ctor("EQ".into(), vec![]),
@@ -1145,13 +1270,54 @@ impl Checker {
             derived_strict: n > 0,
         });
 
-        // The class method `compare` at this type, as GHC's default
-        // bodies spell it — not the mangled `compare` function by name:
-        // method dispatch resolves it to that function (and its
-        // specialization) on the specialized path, and the dictionary form
-        // of this instance reads it from the instance's own composed
-        // dictionary — a direct call by name would reach the unspecialized
-        // original there.
+        // The methods beside `compare` are GHC's, call for call
+        // (GHC.Tc.Deriv.Generate, gen_Ord_binds; max and min are never
+        // generated and stay the class defaults). Which methods of a
+        // FIELD's instance a derived method calls, and with which operand
+        // first, is what a program sees wherever the field's instance is
+        // not a lawful total order — a `Number` field holding a NaN, on
+        // which `compare` answers GT in both directions and every operator
+        // answers False, or a written instance whose methods disagree:
+        //
+        //   * an enumeration: the constructor index decides every method
+        //     (no field, so no instance to call);
+        //   * one to three constructors: `<` is generated field by field
+        //     like `compare` — `compare` on every field but the last, the
+        //     field's own `<` on the last — and
+        //         a <= b = not (b < a)    a > b = b < a    a >= b = not (a < b)
+        //   * four or more constructors (not an enumeration), and a type
+        //     without constructors: `compare` alone is generated, and the
+        //     class defaults apply —
+        //         a <= b = case compare a b of { GT -> False; _ -> True }
+        //         a >= b = b <= a    a > b = not (a <= b)    a < b = not (b <= a)
+        //
+        // Each body names the class method at this type (`<`, `<=`,
+        // `compare`), never the generated function: method dispatch
+        // resolves it to that function (and its specialization) on the
+        // specialized path, and the dictionary form of this instance reads
+        // it from the instance's own composed dictionary — a direct call
+        // by name would reach the unspecialized original there.
+        let few = (1..=3).contains(&n);
+        let own_var = |name: &str| TExpr::new(TExprKind::Var(name.into()), result_type.clone());
+        let own_op = |op: &str, l: &str, r: &str| TExpr::new(
+            TExprKind::InfixApp {
+                op: op.into(),
+                lhs: Box::new(own_var(l)),
+                rhs: Box::new(own_var(r)),
+            },
+            bool_ty.clone(),
+        );
+        let not = |e: TExpr| TExpr::new(
+            TExprKind::App(
+                Box::new(TExpr::new(
+                    TExprKind::Var("not".into()),
+                    Ty::arrow(bool_ty.clone(), bool_ty.clone()),
+                )),
+                Box::new(e),
+            ),
+            bool_ty.clone(),
+        );
+        let bool_lit = |v: bool| TExpr::new(TExprKind::Lit(TLiteral::Bool(v)), bool_ty.clone());
         let cmp_call = || TExpr::new(
             TExprKind::App(
                 Box::new(TExpr::new(
@@ -1160,14 +1326,78 @@ impl Checker {
                             TExprKind::Var("compare".into()),
                             compare_fn_ty.clone(),
                         )),
-                        Box::new(TExpr::new(TExprKind::Var("_a".into()), result_type.clone())),
+                        Box::new(own_var("_a")),
                     ),
                     Ty::fun(std::slice::from_ref(&result_type), ordering_ty.clone()),
                 )),
-                Box::new(TExpr::new(TExprKind::Var("_b".into()), result_type.clone())),
+                Box::new(own_var("_b")),
             ),
             ordering_ty.clone(),
         );
+
+        // `<` of a type with one to three constructors: one clause per
+        // constructor for the same-constructor pairs, then the index
+        // comparison for every cross-constructor pair (GHC nests the same
+        // decision as a case on the first operand, then the second).
+        //   K a0 … ak < K b0 … bk =
+        //     case compare a0 b0 of { LT -> True; GT -> False; EQ -> … ak < bk }
+        // and a constructor without fields is not below itself.
+        let lt_clauses = |slf: &Self| {
+            let mut clauses = Vec::new();
+            for con in constructors {
+                let (pat_a, pat_b, fields) = slf.same_constructor_patterns(con);
+                let fc = fields.len();
+                let mut body = match fields.last() {
+                    None => bool_lit(false),
+                    Some((a, b, fty)) => TExpr::new(
+                        TExprKind::InfixApp {
+                            op: "<".into(),
+                            lhs: Box::new(TExpr::new(TExprKind::Var(a.clone()), fty.clone())),
+                            rhs: Box::new(TExpr::new(TExprKind::Var(b.clone()), fty.clone())),
+                        },
+                        bool_ty.clone(),
+                    ),
+                };
+                for (a, b, fty) in fields[..fc.saturating_sub(1)].iter().rev() {
+                    let branch = |con: &str, body: TExpr| TCaseBranch {
+                        pattern: TPattern::ctor(con.into(), vec![]),
+                        guards: vec![],
+                        body: Some(body),
+                    };
+                    body = TExpr::new(
+                        TExprKind::Case {
+                            scrutinee: Box::new(Self::field_compare(a, b, fty)),
+                            branches: vec![
+                                branch("LT", bool_lit(true)),
+                                branch("EQ", body),
+                                branch("GT", bool_lit(false)),
+                            ],
+                        },
+                        bool_ty.clone(),
+                    );
+                }
+                clauses.push(TClause {
+                    span: None,
+                    patterns: vec![pat_a, pat_b],
+                    guards: vec![],
+                    body: Some(body),
+                    where_binds: vec![],
+                });
+            }
+            if n > 1 {
+                clauses.push(TClause {
+                    span: None,
+                    patterns: vec![
+                        TPattern::Var("_a".into(), result_type.clone()),
+                        TPattern::Var("_b".into(), result_type.clone()),
+                    ],
+                    guards: vec![],
+                    body: Some(Self::con_tag_compare(type_name, "<", &result_type)),
+                    where_binds: vec![],
+                });
+            }
+            clauses
+        };
 
         for (op, op_name) in &[("<", "lt"), (">", "gt"), ("<=", "le"), (">=", "ge")] {
             let mangled = minted(&format!("ord_{}_", op_name), type_name);
@@ -1176,92 +1406,86 @@ impl Checker {
                 // op — the native Int comparison of the two indices, no
                 // Ordering round-trip.
                 Self::con_tag_compare(type_name, op, &result_type)
-            } else {
-                // Non-enum: derive each relational op from `compare` so the
-                // lexicographic field ordering above is the single source of
-                // truth:  a < b = case compare a b of { LT -> True; _ -> False }
-                // (match_con, on_match): < and > are True exactly on their
-                // own Ordering; <= and >= are False exactly on the opposite
-                // strict Ordering.
-                let (match_con, on_match) = match *op {
-                    "<" => ("LT", true),
-                    ">" => ("GT", true),
-                    "<=" => ("GT", false),
-                    ">=" => ("LT", false),
+            } else if few {
+                match *op {
+                    "<" => {
+                        // Strict in both operands like `compare`: every
+                        // same-constructor clause matches a constructor on
+                        // both positions, and the fall-through reads both
+                        // indices.
+                        functions.push(TFunction {
+                            name: mangled,
+                            ty: Ty::fun(&[result_type.clone(), result_type.clone()], bool_ty.clone()),
+                            clauses: lt_clauses(self),
+                            specialized: false,
+                            spec_origin: None,
+                            dict_params: vec![],
+                            derived_strict: true,
+                        });
+                        continue;
+                    }
+                    "<=" => not(own_op("<", "_b", "_a")),
+                    ">" => own_op("<", "_b", "_a"),
+                    ">=" => not(own_op("<", "_a", "_b")),
                     _ => unreachable!(),
-                };
-                TExpr::new(
-                    TExprKind::Case {
-                        scrutinee: Box::new(cmp_call()),
-                        branches: vec![
-                            TCaseBranch {
-                                pattern: TPattern::ctor(match_con.into(), vec![]),
-                                guards: vec![],
-                                body: Some(TExpr::new(TExprKind::Lit(TLiteral::Bool(on_match)), bool_ty.clone())),
-                            },
-                            TCaseBranch {
-                                pattern: TPattern::Wildcard,
-                                guards: vec![],
-                                body: Some(TExpr::new(TExprKind::Lit(TLiteral::Bool(!on_match)), bool_ty.clone())),
-                            },
-                        ],
-                    },
-                    bool_ty.clone(),
-                )
+                }
+            } else {
+                match *op {
+                    "<=" => TExpr::new(
+                        TExprKind::Case {
+                            scrutinee: Box::new(cmp_call()),
+                            branches: vec![
+                                TCaseBranch {
+                                    pattern: TPattern::ctor("GT".into(), vec![]),
+                                    guards: vec![],
+                                    body: Some(bool_lit(false)),
+                                },
+                                TCaseBranch {
+                                    pattern: TPattern::Wildcard,
+                                    guards: vec![],
+                                    body: Some(bool_lit(true)),
+                                },
+                            ],
+                        },
+                        bool_ty.clone(),
+                    ),
+                    ">=" => own_op("<=", "_b", "_a"),
+                    ">" => not(own_op("<=", "_a", "_b")),
+                    "<" => not(own_op("<=", "_b", "_a")),
+                    _ => unreachable!(),
+                }
             };
-            // Strict in both operands in both shapes: the enum body reads
-            // both constructor indices, and the non-enum body immediately
-            // scrutinizes `compare _a _b`, whose derived implementation
-            // (above) forces both.
+            // Strict in both operands in every shape of a type that has
+            // constructors: the enum body reads both constructor indices,
+            // and every other body ends in this instance's `<` or
+            // `compare` on both operands, whose derived implementations
+            // (above) force both.
             functions.push(Self::two_arg_fn(mangled, &result_type, bool_ty.clone(), body, n > 0));
         }
 
-        // max/min. GHC's default bodies are
+        // max/min: never generated by GHC, so the class defaults
         //   max x y = if x <= y then y else x   -- tie: SECOND argument
         //   min x y = if x <= y then x else y   -- tie: FIRST argument
-        // An enum spells `x <= y` as the index comparison; a non-enum
-        // derives it from `compare` like the relational ops, so the
-        // lexicographic ordering stays the single source of truth — in
-        // Ordering terms max is `_a` exactly on GT, min is `_b` exactly on
-        // GT.
+        // over this instance's own `<=` (above). An enum spells `x <= y`
+        // as the index comparison.
         for (method, on_le, otherwise) in &[("max", "_b", "_a"), ("min", "_a", "_b")] {
             let mangled = minted(&format!("ord_{}_", method), type_name);
-            let (on_le, otherwise) = (
-                TExpr::new(TExprKind::Var((*on_le).into()), result_type.clone()),
-                TExpr::new(TExprKind::Var((*otherwise).into()), result_type.clone()),
-            );
-            let body = if is_enum {
-                TExpr::new(
-                    TExprKind::If {
-                        cond: Box::new(Self::con_tag_compare(type_name, "<=", &result_type)),
-                        then_branch: Box::new(on_le),
-                        else_branch: Box::new(otherwise),
-                    },
-                    result_type.clone(),
-                )
+            let cond = if is_enum {
+                Self::con_tag_compare(type_name, "<=", &result_type)
             } else {
-                TExpr::new(
-                    TExprKind::Case {
-                        scrutinee: Box::new(cmp_call()),
-                        branches: vec![
-                            TCaseBranch {
-                                pattern: TPattern::ctor("GT".into(), vec![]),
-                                guards: vec![],
-                                body: Some(otherwise),
-                            },
-                            TCaseBranch {
-                                pattern: TPattern::Wildcard,
-                                guards: vec![],
-                                body: Some(on_le),
-                            },
-                        ],
-                    },
-                    result_type.clone(),
-                )
+                own_op("<=", "_a", "_b")
             };
-            // Strict in both operands: the body's test reads both indices
-            // or scrutinizes `compare _a _b`, whose derived implementation
-            // forces both — exactly GHC's `if x <= y then ...` strictness.
+            let body = TExpr::new(
+                TExprKind::If {
+                    cond: Box::new(cond),
+                    then_branch: Box::new(own_var(on_le)),
+                    else_branch: Box::new(own_var(otherwise)),
+                },
+                result_type.clone(),
+            );
+            // Strict in both operands: the test reads both indices or is
+            // this instance's `<=`, which forces both — exactly GHC's
+            // `if x <= y then ...` strictness.
             functions.push(Self::two_arg_fn(mangled, &result_type, result_type.clone(), body, n > 0));
         }
 
@@ -3636,6 +3860,14 @@ impl Checker {
             derived_strict: false,
         }]
     }
+}
+
+/// What a method of a newtype's derived `Eq`/`Ord` yields from the wrapped
+/// type's method: its result as it is (`Bool`, `Ordering`), or the wrapped
+/// value put back under the constructor (`max`, `min`).
+enum NewtypeResult {
+    Plain(Ty),
+    Wrapped,
 }
 
 /// The two derived JSON codecs differ only in these words and types; the

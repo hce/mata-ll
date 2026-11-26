@@ -1002,7 +1002,13 @@ A \texttt{newtype} derives \texttt{Show}, \texttt{Eq}, \texttt{Ord},
 \texttt{Bounded}, \texttt{Functor}, \texttt{Generic}, \texttt{ToJSON} and
 \texttt{FromJSON} (its JSON form is the wrapped value's); other classes on
 a newtype are written by hand, since there is no generalized newtype
-deriving.
+deriving.  \texttt{Eq} and \texttt{Ord} of a newtype are the wrapped type's
+methods, as in GHC.
+A derived or builtin \texttt{Ord} instance calls the same methods of its
+component types as GHC's, in the same order: where an order is not total
+(a \texttt{Number} NaN is neither below, above nor equal to anything) the
+answers are GHC's --- \texttt{Just nan <= Just 1} is \texttt{True},
+\texttt{[nan] <= [1]} is \texttt{False}.
 A derived \texttt{Functor} maps through tuples, lists, \texttt{Maybe}, other
 functors and function results, and through a function argument that itself
 consumes the parameter (\texttt{(a -> Int) -> Int}).

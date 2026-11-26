@@ -210,7 +210,9 @@ fn collect_expr(e: &TExpr, refs: &mut HashSet<String>) {
                 | SpecKind::ShowsPrecOf(name)
                 | SpecKind::ListCmp(name)
                 | SpecKind::MaybeCmp(name)
+                | SpecKind::MaybeLt(name)
                 | SpecKind::OrdFromCmp { cmp: name, .. }
+                | SpecKind::OrdFromLt { lt: name, .. }
                 | SpecKind::KeyEncList(name)
                 | SpecKind::KeyEncMaybe(name) => {
                     refs.insert(name.clone());
@@ -219,6 +221,12 @@ fn collect_expr(e: &TExpr, refs: &mut HashSet<String>) {
                     for name in names {
                         refs.insert(name.clone());
                     }
+                }
+                SpecKind::TupleLt { cmps, lt } => {
+                    for name in cmps {
+                        refs.insert(name.clone());
+                    }
+                    refs.insert(lt.clone());
                 }
                 SpecKind::HmOp { enc, cmp, .. } => {
                     for name in enc.iter().chain(cmp.iter()) {
