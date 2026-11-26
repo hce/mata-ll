@@ -330,6 +330,13 @@ struct Parser {
     block_semicolons: Vec<(usize, usize)>,
     /// The 0-based column of the module's declarations.
     module_col: usize,
+    /// `Some(n)` while the argument patterns of a type-family equation are
+    /// parsed, the one place a type may hold the wildcard `_`: `n`
+    /// wildcards have been read in the equation so far. Each becomes a
+    /// type variable of its own (two wildcards are two unrelated
+    /// positions; one shared name would make the pattern non-linear), under
+    /// a name no source variable can have (`ast::MINT`).
+    family_wildcards: Option<u32>,
 }
 
 /// A parser position to rewind to when a speculative parse fails. Captures
@@ -361,6 +368,7 @@ impl Parser {
             layout_empty_cases: Vec::new(),
             block_semicolons: Vec::new(),
             module_col: 0,
+            family_wildcards: None,
             declared: Vec::new(),
         }
     }
@@ -3049,10 +3057,31 @@ impl Parser {
                     }
                     p.advance(); // consume family name
                     let mut args = Vec::new();
+                    // The patterns may hold wildcards; the result may not
+                    // (it has to name a type).
+                    p.family_wildcards = Some(0);
+                    let mut parsed_args: PResult<()> = Ok(());
                     while !p.at(&Token::Eq) && !p.at_eof() {
-                        args.push(p.parse_type_atom()?);
+                        match p.parse_type_atom() {
+                            Ok(arg) => args.push(arg),
+                            Err(e) => {
+                                parsed_args = Err(e);
+                                break;
+                            }
+                        }
                     }
+                    p.family_wildcards = None;
+                    parsed_args?;
                     p.expect(&Token::Eq)?;
+                    if p.at(&Token::Underscore) {
+                        return Err(p.err_here(format!(
+                            "A wildcard '_' cannot be the result of a type family equation: \
+                             the result is the type an application of '{}' stands for, so it \
+                             has to name one (a wildcard is a pattern: it may stand for an \
+                             argument on the left of '=')",
+                            name
+                        )));
+                    }
                     let result = p.parse_type()?;
                     equations.push(TypeFamilyEq { args, result });
                 }
@@ -4565,7 +4594,7 @@ impl Parser {
                 | Token::LeftBracket
                 | Token::StrLit(_)
                 | Token::Tick
-        )
+        ) || (self.family_wildcards.is_some() && matches!(self.peek(), Token::Underscore))
     }
 
     /// Parse the FFI target string of `LuaPure "…"`, `LuaIO "…"`,
@@ -4701,6 +4730,12 @@ impl Parser {
             Token::Ident(name) => {
                 self.advance();
                 Ok(Type::Var(name))
+            }
+            Token::Underscore if self.family_wildcards.is_some() => {
+                self.advance();
+                let n = self.family_wildcards.map_or(1, |n| n + 1);
+                self.family_wildcards = Some(n);
+                Ok(Type::Var(format!("_{}{}", crate::ast::MINT, n)))
             }
             Token::LeftParen => {
                 self.advance();

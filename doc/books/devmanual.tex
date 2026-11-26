@@ -592,13 +592,23 @@ silent prepass (\texttt{infer\_declared\_kinds}, before pass~1 of
 \texttt{check\_module}) assigns every data/newtype/alias/family a
 provisional kind built from fresh kind variables, walks all their
 bodies against one shared substitution (so mutually recursive
-declarations constrain each other), then defaults leftover variables to
-\texttt{Type} --- Haskell-2010 defaulting.  A second such prepass
-(\texttt{infer\_class\_kinds}, pass~1b) infers every class's
-type-variable kind the same way --- provisional variables plus one
-shared substitution --- from both the method signatures AND the
-superclasses, so the result is order-independent (a superclass declared
-\emph{after} its subclass still constrains it).  Results are stored in
+declarations constrain each other, and a parameter its own declaration
+leaves open takes the kind another declaration uses it at), then
+defaults leftover variables to \texttt{Type} --- Haskell-2010
+defaulting.  The walk is in dependency order
+(\texttt{dependency\_groups}: Tarjan's algorithm over ``mentions the
+declared type''), which decides only who keeps its kind where two
+declarations disagree: a type's own body is walked before a declaration
+that uses it, so \texttt{data Q = Q (P Maybe)} is the ill-kinded
+declaration next to \texttt{data P a = P a}, whichever stands first.
+A second such prepass (\texttt{infer\_class\_kinds}, pass~1b) infers
+every class's type-variable kind the same way --- provisional variables
+plus one shared substitution, superclasses first --- from both the
+method signatures AND the superclasses.  The parameters nothing
+constrained are remembered (\texttt{defaulted\_kind\_params},
+\texttt{defaulted\_class\_kinds}): a kind error at one is a program
+GHC2021 accepts through \texttt{PolyKinds}, and the diagnostic says so.
+Results are stored in
 \texttt{Checker::class\_kinds} (builtins are seeded in
 \texttt{init\_kinds}: the container classes at \texttt{Type -> Type}).
 Reporting walks then kind-check every written type --- signatures, data
@@ -656,7 +666,55 @@ Intrinsic type families for FFI:
         \texttt{pcall}, result \texttt{IO (Either String a)}
 \end{itemize}
 
-User-defined closed type families (equation-based reduction) are also supported.
+User-defined closed type families (equation-based reduction) are also
+supported.  One engine in \texttt{types.rs}
+(\texttt{reduce\_type\_families}, iterative and fuel-bounded) reduces
+them when a written type is lowered, inside unification, and in the
+monomorphizer.
+\begin{itemize}[nosep]
+  \item \emph{Matching} (\texttt{tf\_match}): every monotype is a
+        pattern --- a function type matches a function type of the same
+        multiplicity (a multiplicity variable matches either), a wildcard
+        is a variable of its own, and \texttt{f a} matches every type
+        GHC reads as an application (\texttt{as\_type\_app}): a
+        constructor application, a list, an action, a tuple and a
+        function type.  The tuple and arrow constructors
+        (\texttt{Ty::tuple\_con}, \texttt{Ty::arrow\_con}) exist for
+        this only; \texttt{Ty::app} turns a saturated application back
+        into the tuple or function type.
+  \item \emph{One step} (\texttt{tf\_step}): the first equation that
+        matches fires if the arguments are apart from every earlier
+        equation it is not compatible with (\texttt{tf\_compatible},
+        GHC's \texttt{compatibleBranches}, computed per pair when the
+        family is registered).  The other outcomes --- no equation can
+        ever match, or one still could --- are what
+        \texttt{family\_stuck\_note} turns into a diagnostic's note.
+  \item \emph{The declaration} (\texttt{check\_family\_equations}):
+        the pattern count is the family's arity, no pattern holds a
+        family application or a \texttt{forall}, and every variable of
+        the result is bound by a pattern.
+  \item \emph{Class constraints}: \texttt{entail\_step} answers
+        \texttt{Stuck} for a constraint at an application that does not
+        reduce (and at a type variable applied to arguments).  Only a
+        given at exactly that type provides it --- a compound constraint
+        of the enclosing signature --- and
+        \texttt{discharge\_wanted\_constraints} reports every other
+        one as ``No instance''.  A use owes the callee's compound
+        constraints at its own type (\texttt{emit\_use\_constraints}).
+  \item \emph{Normal form}: a typed tree leaves the checker with every
+        reducible application reduced
+        (\texttt{TClause::normalize\_types}), and the monomorphizer
+        re-normalizes after each body substitution, because everything
+        downstream reads types structurally (one Lua parameter per
+        arrow).  A use that turns a family application the function
+        calls through into a function type takes a copy of the function
+        at that type (\texttt{family\_widening}); a class method with
+        such a result is held in a dictionary behind an adapter of the
+        signature's arity (\texttt{family\_arity\_adapter}); where no
+        copy can exist --- a dictionary-passing function, a polymorphic
+        recursion past the copy limit --- the program is a compile error
+        (HASKDIFF).
+\end{itemize}
 
 \subsection{DataKinds}
 
@@ -680,7 +738,8 @@ Safety)}), so a promoted index is pinned through a GADT constructor
 return type as above. Limits: parameterised / GADT data types keep the
 older \texttt{Type -> ... -> Type} approximation for their promoted
 constructors (a precise promotion would need kind polymorphism), and a
-non-GADT phantom parameter's kind defaults to \texttt{Type}.
+non-GADT phantom parameter that no declaration indexes defaults to
+\texttt{Type}.
 
 \subsection{Linear Types}
 

@@ -554,22 +554,31 @@ impl TExpr {
     /// `visit_children_mut`; only the non-expression payloads that carry
     /// types (lambda parameters, patterns) need their own arms.
     pub fn demote_skolems(&mut self, demote: &std::collections::HashMap<u32, Ty>) {
-        self.ty = self.ty.demote_skolems(demote);
+        self.map_types(&|t| t.demote_skolems(demote));
+    }
+
+    /// Rewrite every type this expression tree carries with `f`, in place:
+    /// each node's own type, the types of lambda parameters, and the types
+    /// inside case and let patterns. THE coverage list for a whole-tree
+    /// type rewrite that is not a substitution (`demote_skolems`, the
+    /// type-family normalization of `TClause::normalize_types`).
+    pub fn map_types(&mut self, f: &impl Fn(&Ty) -> Ty) {
+        self.ty = f(&self.ty);
         match &mut self.kind {
             TExprKind::Lambda { params, .. } => {
-                for (_, t) in params.iter_mut() { *t = t.demote_skolems(demote); }
+                for (_, t) in params.iter_mut() { *t = f(t); }
             }
             TExprKind::Case { branches, .. } => {
-                for b in branches.iter_mut() { b.pattern.demote_skolems(demote); }
+                for b in branches.iter_mut() { b.pattern.map_types(f); }
             }
             TExprKind::Let { binds, .. } => {
                 for bind in binds.iter_mut() {
-                    for p in bind.patterns.iter_mut() { p.demote_skolems(demote); }
+                    for p in bind.patterns.iter_mut() { p.map_types(f); }
                 }
             }
             _ => {}
         }
-        self.visit_children_mut(&mut |c| c.demote_skolems(demote));
+        self.visit_children_mut(&mut |c| c.map_types(f));
     }
 }
 
@@ -598,15 +607,24 @@ impl TPattern {
     /// In-place skolem demotion for pattern type annotations (see
     /// `Ty::demote_skolems`).
     pub fn demote_skolems(&mut self, demote: &std::collections::HashMap<u32, Ty>) {
+        self.map_types(&|t| t.demote_skolems(demote));
+    }
+
+    /// Rewrite every type annotation of this pattern with `f` (see
+    /// `TExpr::map_types`).
+    pub fn map_types(&mut self, f: &impl Fn(&Ty) -> Ty) {
         match self {
-            TPattern::Var(_, ty) => *ty = ty.demote_skolems(demote),
-            TPattern::Constructor { args, .. } => { for p in args.iter_mut() { p.demote_skolems(demote); } }
-            TPattern::Paren(p) => p.demote_skolems(demote),
-            TPattern::As(_, p) | TPattern::Bang(p) => p.demote_skolems(demote),
-            TPattern::Tuple(ps) => { for p in ps.iter_mut() { p.demote_skolems(demote); } }
-            TPattern::LitPat(_, ty) => *ty = ty.demote_skolems(demote),
-            // Minted by the monomorphizer, after every checker demotion.
-            TPattern::LitEq { .. } | TPattern::Wildcard => {}
+            TPattern::Var(_, ty) => *ty = f(ty),
+            TPattern::Constructor { args, .. } => { for p in args.iter_mut() { p.map_types(f); } }
+            TPattern::Paren(p) => p.map_types(f),
+            TPattern::As(_, p) | TPattern::Bang(p) => p.map_types(f),
+            TPattern::Tuple(ps) => { for p in ps.iter_mut() { p.map_types(f); } }
+            TPattern::LitPat(_, ty) => *ty = f(ty),
+            TPattern::LitEq { eq, value } => {
+                eq.map_types(f);
+                value.map_types(f);
+            }
+            TPattern::Wildcard => {}
         }
     }
 }
@@ -654,16 +672,50 @@ impl TClause {
     /// caller-visible flexible types the monomorphizer expects — not the rigid
     /// skolems used only to reject an over-general body.
     pub fn demote_skolems(&mut self, demote: &std::collections::HashMap<u32, Ty>) {
-        for p in &mut self.patterns { p.demote_skolems(demote); }
+        self.map_types(&|t| t.demote_skolems(demote));
+    }
+
+    /// Rewrite every type this clause carries with `f` (see
+    /// `TExpr::map_types`).
+    pub fn map_types(&mut self, f: &impl Fn(&Ty) -> Ty) {
+        for p in &mut self.patterns { p.map_types(f); }
         for g in &mut self.guards {
-            g.condition.demote_skolems(demote);
-            g.body.demote_skolems(demote);
+            g.condition.map_types(f);
+            g.body.map_types(f);
         }
-        if let Some(b) = &mut self.body { b.demote_skolems(demote); }
+        if let Some(b) = &mut self.body { b.map_types(f); }
         for b in &mut self.where_binds {
-            for p in &mut b.patterns { p.demote_skolems(demote); }
-            b.body.demote_skolems(demote);
+            for p in &mut b.patterns { p.map_types(f); }
+            b.body.map_types(f);
         }
+    }
+
+    /// Bring every type of this clause to type-family normal form: each
+    /// family application that reduces is replaced by its reduct. The
+    /// types of a typed tree are read structurally by everything after the
+    /// checker — a function value has as many parameters as its type has
+    /// arrows, a method is resolved by its type's head constructor — and a
+    /// reducible application hides that structure: `Fn Int`, with `Fn Int
+    /// = Int -> Int`, is a function type that shows no arrow. Unification
+    /// reduces as it goes but stores the types it was given, and a
+    /// substitution (`a := Int` into `Fn a`) builds a reducible
+    /// application out of a stuck one; so this is applied wherever a
+    /// clause's types have just been substituted — the checker's final
+    /// substitution, the monomorphizer's per-copy one. What stays
+    /// unreduced after it waits on a type variable.
+    pub fn normalize_types(&mut self, fams: &crate::types::TyFamilies) {
+        if fams.is_empty() {
+            return;
+        }
+        // Most types of a program mention no family at all, also in a
+        // program that declares some: those are left as they are, without
+        // being rebuilt.
+        self.map_types(&|t| {
+            if !crate::types::mentions_type_family(t, fams) {
+                return t.clone();
+            }
+            crate::types::reduce_type_families(t, fams).unwrap_or_else(|_| t.clone())
+        });
     }
 }
 

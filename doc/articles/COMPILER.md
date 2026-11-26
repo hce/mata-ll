@@ -522,6 +522,9 @@ signatures), and `usage.rs` (linear-usage checking for `%1` arrows).
 - `Kind` (`types.rs`) — `Type` / `Symbol` / `Arrow` / `Promoted` (the kind
   of a promoted data type) / `Var` (a kind variable during inference), for
   kind checking.
+- `TyFamilies` (`types.rs`) — the closed families in `Ty` form: each
+  family's equations, its arity, and which pairs of equations are
+  compatible.
 
 ### The three HM primitives
 - `instantiate` (`instantiate_with_map` in `typechecker/mod.rs`) — replaces a scheme's quantified vars
@@ -550,6 +553,79 @@ The mental model: inference walks expressions producing types and accumulating
 a `Subst`; `instantiate` opens schemes at use sites, `generalize` closes them
 at definition sites, `unify` reconciles. At the end the final substitution is
 applied so every `TExpr.ty` is fully resolved.
+
+### Type families: one reduction engine, and a typed tree in normal form
+Closed families are reduced by one engine in `types.rs`
+(`reduce_type_families`, an iterative, fuel-bounded normalizer), used
+when a written type is lowered (`try_reduce_type_family`), inside
+unification (`unify_tf` normalizes both sides) and by the monomorphizer.
+- *Matching* (`tf_match`). Every monotype is a pattern, as in GHC: a
+  function type matches a function type of the same multiplicity (`a ->
+  b` and `a %1 -> b` are two patterns; a multiplicity variable, `a %m ->
+  b`, matches either and is bound in the same map as the type variables,
+  `tf_match_mult`), a wildcard is a variable under a parser-made name
+  (`Parser::family_wildcards`), a repeated variable matches equal types,
+  and an application `f a` matches whatever `as_type_app` reads as one —
+  which is every type GHC reads as one: a constructor application, a
+  list, an action, a tuple (`Ty::tuple_con` applied to all components
+  but the last) and a function type (`Ty::arrow_con`). Those two
+  constructors exist for this purpose only; `Ty::app` turns a saturated
+  application of one back into the tuple or function type, so a result
+  `f b` at `f := (,) Int` is `(Int, b)`. An equation is lowered as one
+  type (`build_ty_families`), so that a multiplicity variable is one
+  variable across its patterns and its result.
+- *One step* (`tf_step`). Equations are tried in order; the first that
+  matches fires only if the arguments are apart from every earlier
+  equation it is not *compatible* with (`tf_compatible`, computed per
+  pair when the family is registered: the left-hand sides do not unify,
+  or unify to equal right-hand sides — GHC's `compatibleBranches`).
+  The three outcomes other than a reduct are what a diagnostic says
+  (`family_stuck_note`). An application with more arguments than the
+  family's arity (`TyFamilies::arity`, the header's parameter count)
+  reduces on that many and applies the reduct to the rest.
+- *The declaration* (`check_family_equations`, pass 2b) rejects what the
+  matcher could never honour, as GHC does: a pattern count that is not
+  the arity, a family application or a `forall` in a pattern, a result
+  variable (type or multiplicity) no pattern binds. `check_instance`
+  rejects a family application in an instance head before the head is
+  lowered.
+- *Normal form.* Unification reduces as it goes but stores the types it
+  was given, and a substitution builds a reducible application out of a
+  stuck one (`a := Int` into `Fn a`). Everything after the checker reads
+  types structurally — a function value has one Lua parameter per arrow
+  of its type — so `TClause::normalize_types` is applied wherever a
+  clause's types have just been substituted: the checker's final
+  substitution in `check_function`, and each body substitution of the
+  monomorphizer (`generate_specialization`, `widening_copy`, the
+  dictionary-form copy). An instance method's declared type is the class
+  signature reduced at the instance. What stays unreduced after that
+  waits on a type variable.
+- *Not there:* an equality between a stuck application over a variable
+  inference has not determined yet and another type is decided where it
+  is met — a mismatch — and not deferred as GHC defers it (the error's
+  note says so).
+
+### Kinds: one solution for the program, walked in dependency order (`typechecker/kind.rs`)
+`infer_declared_kinds` (before pass 1) gives every data type, newtype,
+alias and family a provisional kind of fresh kind variables, walks all
+their bodies against ONE substitution and defaults what is left to
+`Type`. One substitution is what lets a parameter its own declaration
+leaves open take the kind another declaration uses it at (`data P a = P`
+with `data Q = Q (P Maybe)`); GHC2021 accepts such programs through kind
+polymorphism, mata-ll by giving the parameter the one kind the program
+uses. The walk is in dependency order (`dependency_groups`: Tarjan's
+algorithm over "mentions the declared type", `declared_type_refs`;
+mutually dependent declarations form a group and are walked together),
+which matters only where two declarations disagree: the first-solved
+kind is kept and the checking walk of pass 2b reports the other use, so
+a type's own body decides its kind before a declaration that uses it —
+the error is at the user, where GHC puts it, whichever stands first in
+the module. `infer_class_kinds` (pass 1b) is the same for classes,
+superclasses first. The parameters nothing constrained are remembered
+(`defaulted_kind_params`, `defaulted_class_kinds`): a kind error at one
+— a signature or an instance head using it at another kind — is a
+program GHC2021 accepts, and the diagnostic says so
+(`defaulted_kind_note`).
 
 ### Module checking is multi-pass (`check_module`, `typechecker/mod.rs`)
 Order matters because later passes depend on earlier registrations:
@@ -781,15 +857,42 @@ argument. Pinned, position by position against GHC, in
   (`reduce_wanted_over`), so no decided constraint reaches the boundary
   as an undetermined one. Instance resolution itself is one recursion,
   `entail_step`: what satisfying `class ty` at this node reduces to
-  (satisfied, failed, deferred, or demands on the arguments — through a
-  registered instance's context, or the structural rule for Eq/Ord/
-  Show/Hashable over lists, tuples and Maybe). `has_instance` (a use
-  site: a deferred variable is satisfiable, the enclosing context
-  discharges it), `entailed_under_givens` (an instance declaration's
-  superclass check: a deferred variable is satisfied only by the
-  instance's context or a superclass of a context class, since nothing
-  discharges it later), `collect_required_var_constraints` and
-  `context_failure_note` are all thin walks over it. The last is the
+  (satisfied, failed, deferred, stuck, or demands on the arguments —
+  through a registered instance's context, or the structural rule for
+  Eq/Ord/Show/Hashable over lists, tuples and Maybe). `has_instance`
+  (refutation only: is there a part that can never have an instance),
+  `entailed_under_givens` (an instance declaration's superclass check: a
+  deferred variable is satisfied only by the instance's context or a
+  superclass of a context class, since nothing discharges it later),
+  `collect_required_var_constraints`, `stuck_leaves` and
+  `context_failure_note` are all thin walks over it. `Stuck` is the
+  answer for a constraint no instance decides and none ever will at
+  that type: its argument is a type-family application that does not
+  reduce (`Show (F a)`) or a type variable applied to arguments (`Show
+  (f a)`); instance resolution goes by the head type constructor and
+  neither has one. Such a constraint is GHC's unsolved wanted — neither
+  satisfied nor refuted — and only a given at exactly that type provides
+  it: a compound constraint the enclosing signature declares
+  (`FnContext::at_dict`, compared in family-normal form, a superclass
+  counting: `stuck_leaf_given`), an instance context's constraint at an
+  applied variable. `discharge_wanted_constraints` demands one for every
+  stuck leaf of every wanted and reports the rest as "No instance for
+  'Show (F a)'", with the reason the application does not reduce
+  (`types::family_stuck_note`: no equation matches and none can; which
+  equation applies depends on a named variable; it matches an equation
+  an earlier one could still claim); `entailed_under_givens` does the
+  same for a derived instance's field types. No consumer may drop a
+  stuck constraint as satisfied — that is how a `show` at `F a` once
+  reached the monomorphizer with nothing to resolve to. The wanted
+  exists because a use owes the callee's whole declared context at the
+  type it instantiates it at, compound constraints included
+  (`emit_use_constraints`), and the context is recorded with the scheme
+  it belongs to from the start: `preregister_signatures` registers a
+  constrained signature over freshened variables with its context in
+  that spelling (`FnContext::at_use`, `context_at_use`), as
+  `check_function` does again when it checks the body, so a use that
+  comes before the definition is charged like one that comes after. The
+  last of the walks is the
   one explanation a "No instance" error carries for a compound type:
   it follows the first unsatisfied demand down to the type that has no
   instance, through an instance context ("there is an instance '(Ord k,
@@ -1046,6 +1149,41 @@ constant folding (§7) can then recognize them.
   them; more than 17 shapes of one function (a polymorphic recursion
   that uses itself at a function type one arrow longer at every level)
   is a compile error, the one case with nothing to fall back to.
+  A TYPE-FAMILY APPLICATION hides arrows as a variable does — `Fn a`
+  shows none and is `Int -> Int` at `a := Int` — with one difference:
+  the arrows are a function of the whole image, not of its shape (`Fn
+  Int` and `Fn Bool` are images of one shape). So a use that turns an
+  arrow-exposed family application the function depends on into a
+  function type (`family_widening`) takes the copy at the use's TYPE
+  (`arity_shape` returns the canonicalized use type), compiled with the
+  application reduced. Which applications count is `family_templates`:
+  those in an arrow-exposed position of the declared type, of the type
+  of anything the body calls or hands to code that may call it (the
+  function part of an application, an operator's operands, the
+  instantiated type of a referenced function that is not one of the
+  body's binders) and of every lambda the body builds. A value the body
+  only moves — a pattern variable, a constructor argument — needs no
+  copy. The declared-type matcher behind all of this
+  (`collect_subst_with`) binds nothing through a family application of
+  the pattern: what stands opposite it at a use is the reduct, whose
+  parts are not the pattern variables' images. Copies per type are
+  counted like copies per shape, and two uses have none: a polymorphic
+  recursion whose application is a function type at every level runs
+  into the shape limit, and a dictionary-passing function has copies
+  over its own variables only (`push_family_arrow_error`). Both are
+  compile errors, documented in HASKDIFF. A class METHOD whose result
+  is such an application is reconciled instead: the instance's method
+  has the arity of its reduced type, the reader of a dictionary calls
+  it at the arity the class signature shows, and a dictionary holds the
+  method behind an adapter of that arity (`family_arity_adapter` for a
+  static dictionary: a function whose declared type is the unreduced
+  signature at the instance, returning the implementation applied to
+  its arguments; `generate_dictform` emits the same around an
+  instance's dictionary form, the dictionaries passed through). What no
+  adapter reconciles — such an application in another exposed position
+  of a method signature, the result of a function the method is handed
+  — is refused where the dictionary is decided
+  (`check_dict_method_arrows`).
   A DICTIONARY cannot be copied per use — the body that reads a method
   from it does not know which instance it holds — so the same rule is
   kept from the other side: a dictionary carries each method once per
@@ -1319,8 +1457,16 @@ constant folding (§7) can then recognize them.
   spelling as a Lua operator, which made `(^)` Lua's float power and a
   user operator a Lua syntax error.
 - **Dictionary construction** (`build_dict_expr`) is one decision tree
-  per demanded (class, type): the body's parameter for a constrained
-  variable, the captured binder for an existential skolem, and
+  per demanded (class, type), the type taken in family-normal form: the
+  body's parameter for a constrained variable, the captured binder for
+  an existential skolem, the body's parameter for a compound constraint
+  it declares (`Show (f a)`, `Show (F a)`: `dict_param_for_arg`) — and
+  for such a type with no parameter, an applied variable or a family
+  application that does not reduce, no dictionary: that body is the
+  retained generic copy of a function whose uses are all served by
+  copies where the type is known, exactly as for a bare variable (the
+  checker admits a class at such a type only under a declared
+  constraint) — and
   otherwise `decide_dict` — the instance's dictionary form closed over
   the dictionaries its context demands (`compose_instance_dict`, a
   `SpecKind::DictCtor`) for a type over the body's variables or hidden

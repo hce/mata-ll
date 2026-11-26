@@ -929,20 +929,13 @@ impl Checker {
         // variable actually occurs in the scheme provides such evidence — a
         // compound argument constrains no single variable, and a variable
         // absent from the type cannot be instantiated by a caller.
-        let mut declared_cvars: Vec<(String, TyVar)> = Vec::new();
-        let at_use: Vec<(String, Ty)> = declared_context.declared.iter()
-            .map(|(cls, arg)| {
-                let mut t = arg.clone();
-                for sv in t.free_vars() {
-                    let fresh_name = renames.get(&sv.name).unwrap_or(&sv.name);
-                    if let Some(tv) = name_to_var.get(fresh_name) {
-                        if matches!(arg, Ty::Var(_)) {
-                            declared_cvars.push((cls.clone(), tv.clone()));
-                        }
-                        t = t.apply_subst(&Subst::singleton(sv, Ty::Var(tv.clone())));
-                    }
-                }
-                (cls.clone(), t)
+        let at_use = Self::context_at_use(&declared_context.declared, &fresh_ty, &renames);
+        let declared_cvars: Vec<(String, TyVar)> = declared_context.declared.iter()
+            .zip(at_use.iter())
+            .filter_map(|((cls, arg), (_, at))| match (arg, at) {
+                (Ty::Var(_), Ty::Var(tv)) if name_to_var.get(&tv.name) == Some(tv) =>
+                    Some((cls.clone(), tv.clone())),
+                _ => None,
             })
             .collect();
         if !at_use.is_empty() && let Some(cx) = self.fn_contexts.get_mut(name) {
@@ -1038,6 +1031,10 @@ impl Checker {
         // way the generalized function type spells it — otherwise a call
         // site's substitution (keyed by the final names) never lands on it.
         // A variable absent from the final type keeps its declared spelling.
+        // The declared constraints at COMPOUND types, in that same spelling:
+        // the givens a stuck wanted is discharged by (`Show (F a)`, `Show (f
+        // a)` — see `Entailment::Stuck`).
+        let mut compound_givens: Vec<(String, Ty)> = Vec::new();
         if !declared_context.declared.is_empty() {
             let at_dict: Vec<(String, Ty)> = declared_context.declared.iter()
                 .map(|(cls, arg)| {
@@ -1056,6 +1053,10 @@ impl Checker {
                     }
                     (cls.clone(), t)
                 })
+                .collect();
+            compound_givens = at_dict.iter()
+                .filter(|(_, t)| !matches!(t, Ty::Var(_)))
+                .cloned()
                 .collect();
             if let Some(cx) = self.fn_contexts.get_mut(name) {
                 cx.at_dict = at_dict;
@@ -1098,13 +1099,16 @@ impl Checker {
             .map(|c| {
                 let mut c = c.apply_subst(&overall_subst);
                 if !demote.is_empty() { c.demote_skolems(&demote); }
+                // The typed tree leaves the checker in type-family normal
+                // form: see `TClause::normalize_types`.
+                c.normalize_types(&self.ty_families);
                 c
             })
             .collect();
 
         let span = clauses.first().map(|c| c.span).unwrap_or_default();
         self.discharge_wanted_constraints(
-            name, span, &final_ty, &declared_cvars, &overall_subst, &demote, &renames);
+            name, span, &final_ty, &declared_cvars, &compound_givens, &overall_subst, &demote, &renames);
         // Check exhaustiveness of the clauses' pattern matrix — every
         // argument column, not just the first (F4). Only rows of the
         // common arity participate (an arity mismatch is its own error).
@@ -1221,6 +1225,7 @@ impl Checker {
         span: Span,
         final_ty: &Ty,
         declared_cvars: &[(String, TyVar)],
+        compound_givens: &[(String, Ty)],
         overall_subst: &Subst,
         demote: &HashMap<u32, Ty>,
         renames: &HashMap<String, String>,
@@ -1311,6 +1316,69 @@ impl Checker {
                 // declared context (or a superclass of it) must provide the
                 // class. If it does not, reject and point at the missing
                 // constraint — the reachable-but-unconstrained case GHC rejects.
+                //
+                // A constraint that bottoms out at a STUCK leaf — an
+                // unreduced type-family application, a type variable
+                // applied to arguments — has no instance to be solved by
+                // either, and the same remedy: the declared context must
+                // hold it at that very type (`Show (F a) =>`), which hands
+                // it to the caller, at whose type the application reduces.
+                // Otherwise it is GHC's unsolved wanted, "No instance for
+                // (Show (F a))". Accepting it here (as this did while the
+                // leaf was merely "deferred") sent a method use at a type
+                // nothing can ever resolve to the monomorphizer.
+                let mut leaves: Vec<(String, Ty)> = Vec::new();
+                self.stuck_leaves(&class, &rty, &mut leaves);
+                for (lc, lty) in leaves {
+                    if self.stuck_leaf_given(compound_givens, &lc, &lty) {
+                        continue;
+                    }
+                    let leaf_vars = lty.free_vars();
+                    // The leaf under the SOURCE spelling of the signature's
+                    // variables (they carry freshened names here, as in the
+                    // missing-context report below).
+                    let mut shown = lty.clone();
+                    for v in &leaf_vars {
+                        let source = renames.iter()
+                            .find(|(_, fresh)| fresh.as_str() == v.name)
+                            .map(|(src, _)| src)
+                            .or_else(|| self.instance_var_spelling.get(&v.name));
+                        if let Some(src) = source {
+                            shown = shown.apply_subst(&Subst::singleton(
+                                v.clone(),
+                                Ty::Var(TyVar { name: src.clone(), id: v.id }),
+                            ));
+                        }
+                    }
+                    let why = self.stuck_leaf_note(&shown);
+                    // The constraint can be handed to the caller when it
+                    // is about the signature's own variables — of a
+                    // function: an instance method has no signature of its
+                    // own to add to (its context is the instance's, which
+                    // holds constraints on the head's type variables only).
+                    let is_instance_method = crate::ast::minted_parts(name).1.is_some();
+                    let remedy = (!is_instance_method
+                        && !leaf_vars.is_empty()
+                        && leaf_vars.iter().all(|v| type_vars.contains(v)))
+                        .then(|| {
+                            format!(
+                                "if '{name}' is meant to work at every type its signature allows, \
+                                 add '{lc} {}' to the context of its signature: the constraint is \
+                                 then the caller's to provide, at the type the caller picks. GHC \
+                                 reports this too (\"No instance for ({lc} {}) arising from …\")",
+                                crate::types::paren_ty(&shown), crate::types::paren_ty(&shown),
+                            )
+                        });
+                    self.push_error_span(
+                        DiagnosticKind::NoInstance { class: lc, ty: shown },
+                        format!("definition of '{}'", name),
+                        span,
+                    );
+                    if let Some(diag) = self.errors.last_mut() {
+                        diag.notes.push(why);
+                        diag.notes.extend(remedy);
+                    }
+                }
                 let mut required: Vec<(String, TyVar)> = Vec::new();
                 self.collect_required_var_constraints(&class, &rty, &mut required);
                 for (rc, v) in required {

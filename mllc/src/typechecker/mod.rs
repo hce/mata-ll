@@ -674,6 +674,10 @@ pub struct Checker {
     /// User-defined type families: name -> equations (AST form). Reduced
     /// eagerly on CONCRETE arguments during `ast_type_to_ty`.
     type_families: HashMap<String, Vec<TypeFamilyEq>>,
+    /// The number of parameters each type family's header declares: how
+    /// many arguments an application reduces on, and how many patterns
+    /// every equation must have (`check_family_equations`).
+    type_family_arity: HashMap<String, usize>,
     /// The same families lowered to `Ty` form for reduction DURING
     /// unification (symbolic reduction over type variables). Built once by
     /// `build_ty_families` after pass 2 registers `type_families`, and handed
@@ -711,6 +715,14 @@ pub struct Checker {
     /// before pass 2 registers the classes). Instance heads are checked
     /// against this.
     class_kinds: HashMap<String, Kind>,
+    /// The parameters whose kind kind inference DEFAULTED to `Type`:
+    /// `(type name, parameter index)` for a data type, newtype, alias or
+    /// family parameter that no declaration of the module constrains,
+    /// and the classes whose variable is in the same position. A kind
+    /// error at such a parameter is one GHC does not report — it makes
+    /// the parameter kind-polymorphic — and the diagnostic says so.
+    defaulted_kind_params: HashSet<(String, usize)>,
+    defaulted_class_kinds: HashSet<String>,
     /// What import resolution diagnosed and renamed (see
     /// `ast::Resolution`): the placeholder spellings of references that
     /// denote nothing in their module's scope, each reported where it is
@@ -800,6 +812,12 @@ pub struct Checker {
     /// comparison that wants it. Kept in step with `wanted` (cleared and
     /// rolled back alongside it).
     lit_pat_eq_wanted: Vec<Ty>,
+    /// While the methods of one instance are checked: the freshened name
+    /// each type variable of the instance head goes by in the method
+    /// types (`check_instance` renames them apart from the class's), back
+    /// to the name the instance declaration wrote — for a diagnostic that
+    /// shows a type over them.
+    instance_var_spelling: HashMap<String, String>,
     /// Types assigned to value-level binders (parameters, lambda/case/do binders,
     /// let/where bindings) seen while checking the current function. Their type
     /// variables count as *determined by the program*: a leftover class
@@ -891,6 +909,7 @@ impl Checker {
             newtype_types: HashSet::new(),
             newtype_shapes: HashMap::new(),
             type_families: HashMap::new(),
+            type_family_arity: HashMap::new(),
             ty_families: TyFamilies::new(),
             tf_lowering: false,
             tf_reported_divergence: false,
@@ -898,6 +917,8 @@ impl Checker {
             kinds: HashMap::new(),
             promotable_kinds: HashSet::from(["Bool".to_string()]),
             class_kinds: HashMap::new(),
+            defaulted_kind_params: HashSet::new(),
+            defaulted_class_kinds: HashSet::new(),
             resolution: Resolution::default(),
             local_decl_start: 0,
             prelude_decl_count: 0,
@@ -915,6 +936,7 @@ impl Checker {
             wanted: Vec::new(),
             arising_at: None,
             lit_pat_eq_wanted: Vec::new(),
+            instance_var_spelling: HashMap::new(),
             empty_cases: Vec::new(),
             binder_types: Vec::new(),
             fromjson_types: HashSet::new(),
@@ -1207,6 +1229,19 @@ impl Checker {
         }
     }
 
+    /// Record a type family's equations and its arity: the header's
+    /// parameter count, or — for a header without parameters — the pattern
+    /// count of its first equation.
+    fn register_type_family(&mut self, name: &str, params: &[String], equations: &[TypeFamilyEq]) {
+        let arity = if params.is_empty() {
+            equations.first().map(|eq| eq.args.len()).unwrap_or(0)
+        } else {
+            params.len()
+        };
+        self.type_family_arity.insert(name.to_string(), arity);
+        self.type_families.insert(name.to_string(), equations.to_vec());
+    }
+
     /// Is `name` a registered type family? (`&self`, for constraint solving,
     /// which must treat a family application as instance-less on its own head.)
     pub(super) fn is_type_family(&self, name: &str) -> bool {
@@ -1302,12 +1337,35 @@ impl Checker {
             let lowered: Vec<(Vec<Ty>, Ty)> = eqs
                 .iter()
                 .map(|eq| {
-                    let pats = eq.args.iter().map(|p| self.ast_type_to_ty(p)).collect();
-                    let result = self.ast_type_to_ty(&eq.result);
-                    (pats, result)
+                    // One equation is one scope: a multiplicity variable
+                    // of a pattern (`a %m -> b`) is the same variable in
+                    // the other patterns and in the result, and the
+                    // lowering numbers such a variable per type it is
+                    // handed. So the equation is lowered as one type — the
+                    // tuple of its patterns and its result — and taken
+                    // apart again.
+                    let mut parts: Vec<Type> = eq.args.clone();
+                    parts.push(eq.result.clone());
+                    // A third component keeps a one-pattern equation from
+                    // lowering as a pair nothing distinguishes from a
+                    // source tuple of two; the shape is only taken apart.
+                    parts.push(Type::Unit);
+                    match self.ast_type_to_ty(&Type::Tuple(parts)) {
+                        Ty::Tuple(mut lowered) if lowered.len() == eq.args.len() + 2 => {
+                            lowered.pop();
+                            let result = lowered.pop().unwrap_or(Ty::Unit);
+                            (lowered, result)
+                        }
+                        _ => {
+                            let pats = eq.args.iter().map(|p| self.ast_type_to_ty(p)).collect();
+                            let result = self.ast_type_to_ty(&eq.result);
+                            (pats, result)
+                        }
+                    }
                 })
                 .collect();
-            self.ty_families.insert(name.clone(), lowered);
+            let arity = self.type_family_arity.get(name).copied().unwrap_or(0);
+            self.ty_families.insert(name.clone(), arity, lowered);
         }
         self.tf_lowering = false;
     }
@@ -1764,6 +1822,50 @@ impl Checker {
                 } else {
                     notes.push(note);
                 }
+            }
+        }
+        // A mismatch that involves a type-family application which does not
+        // reduce: the application is named as written in the message, and
+        // the note says why it is not the type the reader expected it to
+        // be (`types::family_stuck_note`).
+        if let DiagnosticKind::Mismatch(a, b) | DiagnosticKind::RigidMismatch(a, b) = kind
+            && !self.ty_families.is_empty()
+        {
+            for t in [a, b] {
+                let normal = self.reduce_family_ty(t).unwrap_or_else(|| t.clone());
+                let Some(app) = crate::types::stuck_family_application(&normal, &self.ty_families) else {
+                    continue;
+                };
+                // A flexible variable in the application is a type
+                // inference has not determined YET (a signature's variable
+                // is rigid while its body is checked): the application may
+                // well reduce once it is, and the mismatch is reported
+                // only because an equality is decided where it is met.
+                let undetermined = app.free_vars();
+                let note = if undetermined.is_empty() {
+                    match crate::types::family_stuck_note(&normal, &self.ty_families) {
+                        Some(why) => format!(
+                            "{}; until it reduces it is equal to no type but itself",
+                            why
+                        ),
+                        None => continue,
+                    }
+                } else {
+                    let blanks: HashMap<TyVar, Ty> = undetermined.iter()
+                        .map(|v| (v.clone(), Ty::Var(TyVar { name: "_".to_string(), id: v.id })))
+                        .collect();
+                    format!(
+                        "the type family application '{}' cannot be reduced where it is compared: \
+                         its argument is a type that inference has not determined at this point. \
+                         mata-ll settles a type equality where it meets it, in the order the \
+                         expression is written, and does not come back to it once the argument \
+                         is known; GHC defers such an equality and accepts the program. Put the \
+                         argument that determines the type first, or annotate the expression \
+                         whose type is the family application",
+                        app.apply_subst(&Subst::from_map(blanks))
+                    )
+                };
+                if !notes.contains(&note) { notes.push(note); }
             }
         }
         notes
@@ -2639,7 +2741,9 @@ impl Checker {
 
         // Pass 1a: infer the kind of everything the module declares at the
         // type level (data, newtype, alias, type family), solving all their
-        // constraints together so mutual recursion and cross-references work.
+        // constraints together so mutual recursion and cross-references
+        // work, in dependency order so that a disagreement is reported at
+        // the declaration that uses a type, not at the type.
         // Must run before pass 1: registration converts field types with
         // these kinds in place, and every later kind check reads this table.
         // Silent — ill-kinded declarations are reported by pass 2b.
@@ -2656,8 +2760,8 @@ impl Checker {
         let module = &*module;
 
         // Pass 1b: infer the type-variable kind of every class the module
-        // declares, order-independently (a superclass declared later still
-        // constrains its subclass — see `infer_class_kinds`). Runs after
+        // declares, superclasses before the classes that build on them
+        // wherever they are declared (see `infer_class_kinds`). Runs after
         // pass 1 so method signatures can look up data-type kinds, and
         // before pass 2 so `register_class` and every instance-head kind
         // check read the finalized `class_kinds` table. Silent — an
@@ -2724,8 +2828,8 @@ impl Checker {
     fn preregister_families_and_aliases(&mut self, module: &Module) {
         for decl in &module.decls {
             match decl {
-                Decl::TypeFamily { name, equations, .. } => {
-                    self.type_families.insert(name.clone(), equations.clone());
+                Decl::TypeFamily { name, params, equations } => {
+                    self.register_type_family(name, params, equations);
                 }
                 Decl::TypeAlias { name, params, ty } => {
                     self.type_aliases.insert(name.clone(), (params.clone(), ty.clone()));
@@ -2838,8 +2942,8 @@ impl Checker {
                     let in_prelude = decl_idx < self.prelude_decl_count;
                     self.register_class(name, type_var, superclasses, methods, in_prelude);
                 }
-                Decl::TypeFamily { name, equations, .. } => {
-                    self.type_families.insert(name.clone(), equations.clone());
+                Decl::TypeFamily { name, params, equations } => {
+                    self.register_type_family(name, params, equations);
                 }
                 Decl::TypeAlias { name, params, ty } => {
                     self.type_aliases.insert(name.clone(), (params.clone(), ty.clone()));
@@ -2952,11 +3056,9 @@ impl Checker {
                     self.check_instance_kind(class_name, target_type, context);
                 }
                 Decl::TypeFamily { name, equations, .. } => {
-                    self.check_family_kinds(
-                        name,
-                        equations,
-                        &format!("the definition of type family '{}'", name),
-                    );
+                    let ctx = format!("the definition of type family '{}'", name);
+                    self.check_family_equations(name, equations, &ctx);
+                    self.check_family_kinds(name, equations, &ctx);
                 }
                 _ => {}
             }
@@ -3010,9 +3112,65 @@ impl Checker {
     /// terms of the JSON module's decoder combinators.
     fn preregister_signatures(&mut self, sigs: &HashMap<String, Ty>) {
         for (name, ty) in sigs {
-            let scheme = self.generalize(&self.env, ty);
+            // A signature with a class context is registered the way
+            // `check_function` will register it again: over freshened
+            // variables, with the context in that same spelling
+            // (`FnContext::at_use`). A use is checked against whichever
+            // scheme is in the environment when it is reached, and owes
+            // the context in either case — also the use that comes before
+            // the function's own definition in the module, or from the
+            // other half of a mutual recursion. With the context recorded
+            // only once the function had been checked, such a use emitted
+            // no wanted at all, and a constraint nobody had asked for was
+            // nobody's to refuse (`main = putStrLn (h id)` above `h :: Show
+            // a => a -> String`).
+            let declared = self.fn_contexts.get(name)
+                .map(|cx| cx.declared.clone())
+                .unwrap_or_default();
+            if declared.is_empty() {
+                let scheme = self.generalize(&self.env, ty);
+                self.env.insert(name.clone(), scheme);
+                continue;
+            }
+            let (fresh_ty, renames) = self.freshen_sig_type_mapped(ty);
+            let at_use = Self::context_at_use(&declared, &fresh_ty, &renames);
+            if let Some(cx) = self.fn_contexts.get_mut(name) {
+                cx.at_use = at_use;
+            }
+            let scheme = self.generalize(&self.env, &fresh_ty);
             self.env.insert(name.clone(), scheme);
         }
+    }
+
+    /// A declared context (`FnContext::declared`) re-expressed over the
+    /// freshened variables of the signature's scheme (`FnContext::at_use`):
+    /// each source variable of a constraint argument becomes the ACTUAL
+    /// freshened `TyVar` of `fresh_ty` — not just a renamed string — so a
+    /// caller can match the constraint to the type it instantiates the
+    /// function at. A variable not in `renames` was already fresh in the
+    /// signature (an instance method's: `check_instance` alpha-renames the
+    /// instance's variables before specializing the method type, and
+    /// declares the instance context over those same names); one that does
+    /// not occur in the type is left as written.
+    pub(super) fn context_at_use(
+        declared: &[(String, Ty)],
+        fresh_ty: &Ty,
+        renames: &HashMap<String, String>,
+    ) -> Vec<(String, Ty)> {
+        let name_to_var: HashMap<String, TyVar> = fresh_ty.free_vars()
+            .into_iter().map(|v| (v.name.clone(), v)).collect();
+        declared.iter()
+            .map(|(cls, arg)| {
+                let mut t = arg.clone();
+                for sv in t.free_vars() {
+                    let fresh_name = renames.get(&sv.name).unwrap_or(&sv.name);
+                    if let Some(tv) = name_to_var.get(fresh_name) {
+                        t = t.apply_subst(&Subst::singleton(sv, Ty::Var(tv.clone())));
+                    }
+                }
+                (cls.clone(), t)
+            })
+            .collect()
     }
 
     /// Collect the sets of types that will carry a ToJSON / FromJSON

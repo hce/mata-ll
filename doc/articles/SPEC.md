@@ -638,13 +638,20 @@ kind defaulting). There is no kind polymorphism.
 
 - A `data`/`newtype` parameter's kind comes from how the parameter is
   used in the fields: `data Wrap f = Wrap (f Int)` gives
-  `Wrap : (Type -> Type) -> Type`. Mutually recursive declarations are
-  solved together.
+  `Wrap : (Type -> Type) -> Type`. All declarations are solved
+  together: mutually recursive ones decide each other's parameters, and
+  a parameter its own declaration leaves open takes the kind another
+  declaration uses it at (`data P a = P` with `data Q = Q (P Maybe)`
+  gives `P : (Type -> Type) -> Type`). A parameter has that one kind in
+  the whole program; where two declarations disagree, the one that uses
+  the other's type is the kind error. The order of the declarations in
+  the module does not matter.
 - A class variable's kind comes from the method signatures:
   in `class Foldable t where foldr :: (a -> b -> b) -> b -> t a -> b`
   the use `t a` forces `t : Type -> Type`. A constraint fixes kinds the
   same way (`Foldable t => …` makes `t : Type -> Type` in that
-  signature). Superclasses must agree with the subclass's variable kind.
+  signature). Superclasses must agree with the subclass's variable kind;
+  where they do not, the subclass is the kind error.
 - Type aliases and type families get kinds from their definitions.
 
 Every type the program writes is then kind-checked: signatures, data
@@ -1055,7 +1062,19 @@ keyword:
 
 These are closed families: equations are matched top-to-bottom, and a
 pattern constructor (`[a]`, `'S n`, …) matches only an argument of that
-exact shape. The compiler reduces a family application both eagerly on
+exact shape. A pattern is any type without a family application or a
+`forall`: a function type (`Arg (a -> b) = a`; `a %1 -> b` is the linear
+arrow, a different pattern, and `a %m -> b` matches either), a tuple, a list, an applied constructor, a
+variable applied to an argument (`Unwrap (f a) = a`, matching every
+type that is an application: a constructor application, a list, an
+action, and a tuple or a function type, read as `(,) a` and `(->) a`
+applied to their last component), a promoted constructor, a wildcard
+`_`, and a
+variable written twice, which matches equal types only. Every equation
+has as many patterns as the family has parameters, and every variable of
+its result is bound by a pattern. An equation fires when it is the first
+that matches and the argument is apart from every earlier equation that
+would give a different result. The compiler reduces a family application both eagerly on
 ground arguments AND **symbolically during unification** — including
 when arguments contain type variables — so length arithmetic works:
 
@@ -1073,6 +1092,12 @@ when arguments contain type variables — so length arithmetic works:
 
 A family application whose scrutinee is still a variable no equation
 matches is *stuck*: it is left irreducible and deferred, not an error.
+It is a type like any other — a value may have it — but no class
+instance can be chosen for it: `show y` with `y :: F a` needs `Show (F
+a)` in the enclosing signature's context, which the caller then owes at
+the type it picks (where the application reduces). Without it the
+program is rejected: "No instance for 'Show (F a)'", with the reason the
+application does not reduce.
 Families are NOT assumed injective — `F a ~ F b` does not imply
 `a ~ b` — so two distinct stuck applications do not unify. A
 non-terminating family (`Loop x = Loop x`) is reported as a

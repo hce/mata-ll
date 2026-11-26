@@ -10287,3 +10287,355 @@ fn the_caret_stands_under_the_column_after_multibyte_characters_and_tabs() {
     let msg = expect_error_at(&source, &[(2, 11)], &["Cannot unify 'Int' with 'String'"]);
     assert!(msg.contains("\n  2 | f x = x + \"a\"\n    |           ^"), "got:\n{msg}");
 }
+
+// ---------------------------------------------------------------------------
+// W85 — type families and kinds (review U4, U14, U21). The positive halves
+// are tests/cases/type_family_equation_patterns.mll,
+// type_family_class_constraints.mll, type_family_function_types.mll and
+// kind_dependency_groups.mll; what follows must stay rejected.
+
+const TF_MAIN: &str = "\nmain :: IO ()\nmain = putStrLn \"ok\"\n";
+
+// U4, the review's program. `F String` matches no equation of the closed
+// family and never will; a class asked of it has no instance (GHC: "No
+// instance for 'Num (F String)' arising from the literal '5'", and the same
+// for Show). The checker refuses both and says why the application does
+// not reduce — the `show` used to reach the monomorphizer and die there as
+// an internal compiler error.
+#[test]
+fn class_at_a_family_application_no_equation_matches_is_no_instance() {
+    let source = "type family F a where\n  F Int = Bool\n\nx :: F String\nx = 5\n\nmain :: IO ()\nmain = putStrLn (show (x, 1 :: Int))\n";
+    let msg = expect_error_at(source, &[(5, 5), (8, 18)], &[
+        "No instance for 'Num (F String)'",
+        "No instance for 'Show (F String)'",
+        "the type family application 'F String' can never reduce: no equation of the closed type family 'F' matches it (its equations are for 'F Int')",
+    ]);
+    assert!(!msg.contains("Internal compiler error"), "got:\n{msg}");
+    // A promoted index is no different.
+    let source = "data Nat = Z | S Nat\ntype family G n where\n  G 'Z = Int\n\ny :: G ('S 'Z)\ny = 5\n\nmain :: IO ()\nmain = print (y + 1)\n";
+    expect_compile_error(source, &[], &[
+        "No instance for 'Num (G ('S 'Z))'",
+        "No instance for 'Show (G ('S 'Z))'",
+        "can never reduce",
+    ]);
+}
+
+// U4: an application that waits on a signature's type variable is neither
+// satisfied nor refuted — GHC's unsolved wanted, "No instance for 'Show (F
+// a)' arising from a use of 'show'". It was accepted (the constraint was
+// "deferred", i.e. dropped), under a list, a Maybe and a tuple as well.
+#[test]
+fn class_at_a_family_application_stuck_on_a_signature_variable_needs_a_given() {
+    let family = "type family F a where\n  F Int = Bool\n  F Bool = Int\n\n";
+    let source = format!("{family}f :: a -> F a -> String\nf _ y = show y\n{TF_MAIN}");
+    expect_error_at(&source, &[(6, 9)], &[
+        "No instance for 'Show (F a)'",
+        "the type family application 'F a' does not reduce: which equation of 'F' applies (the one for 'F Int' could) depends on the type variable 'a', which is not known here",
+        "add 'Show (F a)' to the context of its signature",
+    ]);
+    let source = format!("{family}g :: a -> Maybe (F a) -> String\ng _ y = show [y]\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["No instance for 'Show (F a)'", "in definition of 'g'"]);
+    let source = format!("{family}h :: a -> F a -> F a -> Bool\nh _ p q = (p, 1 :: Int) == (q, 2)\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["No instance for 'Eq (F a)'", "add 'Eq (F a)' to the context"]);
+    // A given for one class is not a given for another (GHC: "Could not
+    // deduce 'Ord (F a)' … from the context: Show (F a)").
+    let source = format!("{family}k :: Show (F a) => a -> F a -> F a -> Bool\nk _ p q = p < q\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["No instance for 'Ord (F a)'"]);
+}
+
+// U4: a caller owes the callee's constraint at the type it calls it at.
+// A polymorphic caller that does not declare it itself has nothing to give
+// (GHC: "No instance for 'Show (F a)' arising from a use of 'f'"); a
+// caller at a type where the application reduces to a type without the
+// instance is refused there (GHC: "No instance for 'Show (Int -> Int)'
+// arising from a use of 'f'"). A constraint at a compound type used to
+// emit no wanted at the use at all — and a use that comes BEFORE the
+// function's definition in the module emitted none for any constraint.
+#[test]
+fn a_use_owes_the_callees_constraint_at_a_family_application() {
+    let family = "type family F a where\n  F Int = Int -> Int\n  F Bool = Int\n\n";
+    let callee = "f :: Show (F a) => a -> F a -> String\nf _ y = show y\n";
+    let source = format!("{family}{callee}\ng :: a -> F a -> String\ng x y = f x y\n{TF_MAIN}");
+    expect_error_at(&source, &[(9, 9)], &[
+        "No instance for 'Show (F a)'",
+        "in definition of 'g'",
+        "add 'Show (F a)' to the context of its signature",
+    ]);
+    let source = format!("{family}{callee}\nmain :: IO ()\nmain = do\n  putStrLn (f True 3)\n  putStrLn (f (1 :: Int) (\\n -> n))\n");
+    expect_error_at(&source, &[(11, 13)], &[
+        "No instance for 'Show (F Int)'",
+        "'Show (F Int)' needs 'Show (Int -> Int)', and there is no instance 'Show (Int -> Int)'",
+    ]);
+    // The same two uses above the definition of the function they use.
+    let source = format!("{family}main :: IO ()\nmain = do\n  putStrLn (f True 3)\n  putStrLn (f (1 :: Int) (\\n -> n))\n\n{callee}");
+    expect_error_at(&source, &[(8, 13)], &["No instance for 'Show (F Int)'", "in definition of 'main'"]);
+    let source = "main :: IO ()\nmain = putStrLn (h (\\n -> n + (1 :: Int)))\n\nh :: Show a => a -> String\nh y = show y\n";
+    expect_error_at(source, &[(2, 18)], &["No instance for 'Show (Int -> Int)'", "in definition of 'main'"]);
+}
+
+// U4: the hidden type of an existential constructor is as unknown as a
+// signature's variable, and the constructor declares nothing for the
+// application over it. This was the surviving route to the internal
+// compiler error ("type-erased 'show' applied at concrete type 'F a'").
+// GHC: "No instance for 'Show (F a)' arising from a use of 'show'".
+#[test]
+fn class_at_a_family_application_over_an_existential_type_is_no_instance() {
+    let source = "type family F a where\n  F Int = Bool\n  F Bool = Int\n\ndata E where\n  E :: a -> F a -> E\n\nse :: E -> String\nse (E _ y) = show y\n\nmain :: IO ()\nmain = putStrLn (se (E (1 :: Int) True))\n";
+    let msg = expect_error_at(source, &[(9, 14)], &[
+        "No instance for 'Show (F a)'",
+        "'a' is the existential type hidden by constructor 'E'",
+        "the type family application 'F a' does not reduce",
+    ]);
+    assert!(!msg.contains("Internal compiler error"), "got:\n{msg}");
+}
+
+// U4: an instance method's body is checked like a function's, and the
+// instance's context cannot hold the constraint. GHC: "No instance for
+// 'Show (F a)' arising from a use of 'show' … In the instance declaration
+// for 'Desc (T a)'".
+#[test]
+fn class_at_a_family_application_in_an_instance_method_is_no_instance() {
+    let source = format!(
+        "type family F a where\n  F Int = Bool\n\ndata T a = T a (F a)\n\nclass Desc a where\n  desc :: a -> String\n\ninstance Desc (T a) where\n  desc (T _ y) = show y\n{TF_MAIN}");
+    let msg = expect_error_at(&source, &[(10, 18)], &["No instance for 'Show (F a)'", "the type family application 'F a' does not reduce"]);
+    assert!(!msg.contains("to the context of its signature"), "an instance method has no signature to add to:\n{msg}");
+}
+
+// U4: a type-family application is no instance head. GHC: "Illegal type
+// synonym family application 'F Int' in instance: C (F Int)". The head was
+// lowered — reduced — and the instance declared for `Bool` without a word.
+#[test]
+fn a_family_application_in_an_instance_head_is_rejected() {
+    let source = format!(
+        "type family F a where\n  F Int = Bool\n\nclass C a where\n  c :: a -> String\n\ninstance C (F Int) where\n  c _ = \"x\"\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "Illegal type family application 'F Int' in the instance head 'instance C (F Int)'",
+        "Illegal type synonym family application",
+    ]);
+    let source = format!(
+        "type family F a where\n  F Int = Bool\n\nclass C a where\n  c :: a -> String\n\ninstance C [F Int] where\n  c _ = \"x\"\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["Illegal type family application 'F Int' in the instance head"]);
+}
+
+// U4: a derived instance needs its class at every field type, and an
+// inferred context holds constraints on type variables only. GHC: "No
+// instance for 'Show (F a)' arising from the first field of 'T' (type 'F
+// a') … When deriving the instance for (Show (T a))". The deriving clause
+// was accepted and the instance's `show` had nothing to show the field
+// with.
+#[test]
+fn deriving_over_a_stuck_family_application_is_rejected_at_the_clause() {
+    let source = format!(
+        "type family F a where\n  F Int = Bool\n  F Bool = Int\n\ndata T a = T (F a) deriving (Show)\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "No instance for 'Show (F a)' arising from a field of constructor 'T' (type 'F a') in the deriving clause of 'T'",
+        "the type family application 'F a' does not reduce",
+        "an inferred context holds constraints on type variables only",
+    ]);
+    // A field whose application reduces derives as the reduct does.
+    let source = "type family F a where\n  F Int = Bool\n\ndata T = T (F Int) deriving (Show)\n\nmain :: IO ()\nmain = print (T True)\n";
+    assert!(compile(source, Path::new("."), &[]).is_ok(), "a field type that reduces must derive");
+}
+
+// U4, the same rule at a type variable applied to arguments: no instance
+// is looked up for an unknown constructor, so `Show (f a)` needs a given.
+// GHC: "No instance for 'Show (f a)' arising from a use of 'show'". It
+// was accepted and ran on the type-erased `show`.
+#[test]
+fn class_at_an_applied_type_variable_needs_a_given() {
+    let source = format!("g :: f a -> String\ng x = show x\n{TF_MAIN}");
+    expect_error_at(&source, &[(2, 7)], &[
+        "No instance for 'Show (f a)'",
+        "an instance is found by a type's constructor, and in 'f a' the constructor is the type variable 'f'",
+        "add 'Show (f a)' to the context of its signature",
+    ]);
+}
+
+// U4 and U14 together: an application that MATCHES a later equation does
+// not reduce while an earlier one could still apply. GHC: "No instance for
+// 'Num (Same a b)' arising from the literal '5'" — `Same a b` is not `Int`
+// for unknown `a`, `b`; nor is `IsFun a` for an `a` that may be a function.
+#[test]
+fn an_application_an_earlier_equation_could_claim_does_not_reduce() {
+    let source = format!(
+        "type family Same a b where\n  Same a a = Bool\n  Same a b = Int\n\nf :: a -> b -> Same a b\nf _ _ = 5\n{TF_MAIN}");
+    expect_error_at(&source, &[(6, 9)], &[
+        "No instance for 'Num (Same a b)'",
+        "it matches the equation for 'Same a b', but a closed type family takes the FIRST equation that applies, and the earlier equation for 'Same a a' would apply instead for some choice of the type variables 'a', 'b'",
+    ]);
+    let source = format!(
+        "type family IsFun t where\n  IsFun (a -> b) = Bool\n  IsFun a = Int\n\nk :: a -> IsFun a\nk _ = 5\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "No instance for 'Num (IsFun a)'",
+        "the earlier equation for 'IsFun (a -> b)' would apply instead for some choice of the type variable 'a'",
+    ]);
+    // Equations that do not agree where both apply: GHC "Couldn't match
+    // expected type 'Ov a Bool' with actual type 'String'".
+    let source = format!(
+        "type family Ov a b where\n  Ov Int b = Bool\n  Ov a Bool = String\n  Ov a b = Int\n\no :: a -> Ov a Bool\no _ = \"s\"\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "Cannot unify 'String' with 'Ov a Bool'",
+        "it matches the equation for 'Ov a Bool', but a closed type family takes the FIRST equation that applies, and the earlier equation for 'Ov Int b' would apply instead",
+    ]);
+}
+
+// U14: what GHC rejects in an equation is rejected at the declaration,
+// with the reason — not accepted as an equation that never matches.
+#[test]
+fn an_ill_formed_family_equation_is_rejected_at_the_declaration() {
+    // GHC: "Illegal type synonym family application 'Bad a' in instance".
+    let source = format!("type family Bad a where\n  Bad (Bad a) = Int\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "Illegal type family application 'Bad a' in a pattern of the equation 'Bad (Bad a) = …'",
+        "in the definition of type family 'Bad'",
+    ]);
+    // GHC: "Illegal polymorphic type: forall b. b -> a".
+    let source = format!("type family Poly a where\n  Poly (forall b. b -> a) = Int\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "'forall b. b -> a' cannot be a pattern of the equation 'Poly (forall b. b -> a) = …'",
+        "Illegal polymorphic type",
+    ]);
+    // GHC: "Number of parameters must match family declaration; expected 2".
+    let source = format!("type family Two a b where\n  Two Int = Bool\n{TF_MAIN}");
+    let msg = expect_compile_error(&source, &[], &[
+        "The equation 'Two Int = …' has 1 argument pattern, but the type family 'Two' takes 2 arguments",
+        "Number of parameters must match family declaration",
+    ]);
+    assert!(!msg.contains("returns kind"), "the arity error is the whole story:\n{msg}");
+    // GHC: "Not in scope: type variable 'b'".
+    let source = format!("type family Rhs a where\n  Rhs a = b\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "Not in scope: type variable 'b' in the result of the equation 'Rhs a = …'",
+    ]);
+    // GHC: "Wildcard '_' not allowed" on the right of an equation.
+    let source = format!("type family W a where\n  W Int = _\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["A wildcard '_' cannot be the result of a type family equation"]);
+    // A wildcard is still no type anywhere else.
+    let source = format!("f :: _ -> Int\nf _ = 1\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["Expected type, found '_'"]);
+}
+
+// U14: a multiplicity variable of an equation is scoped like a type
+// variable — bound by a pattern, usable in the result (the positive half
+// is in type_family_equation_patterns.mll). GHC: "Not in scope: type
+// variable 'm'".
+#[test]
+fn a_multiplicity_variable_of_an_equation_result_must_be_bound_by_a_pattern() {
+    let source = format!("type family M t where\n  M (a -> b) = a %m -> b\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &[
+        "Not in scope: multiplicity variable 'm' in the result of the equation 'M (a -> b) = …'",
+    ]);
+}
+
+// U4, the arrow shapes: a type-family application that is a function type
+// at a use needs a copy of the function compiled at that type, and two
+// situations have no such copy. Each compiled at a9edee8 and called a
+// two-parameter function with one argument ("attempt to perform arithmetic
+// on a nil value"); each is a compile error that says so. GHC runs both —
+// its functions take one argument at a time (HASKDIFF, "Closed type
+// families").
+#[test]
+fn a_family_hidden_function_type_without_a_copy_is_a_compile_error() {
+    let family = "type family Fn a where\n  Fn Int = Int -> Int\n  Fn Bool = Bool\n  Fn [a] = Fn a\n\n";
+    let nest = "data Nest a = Flat a | Nest (Nest [a])\n\ndeep :: Nest Int\ndeep = Nest (Nest (Flat [[1]]))\n\n";
+    // A polymorphic recursion: a copy per type would be a copy per level.
+    let source = format!(
+        "{family}{nest}count :: Nest a -> (Int -> Fn a) -> [Fn a]\ncount (Flat _) f = [f 1, f 2]\ncount (Nest n) f = count n f\n\nmain :: IO ()\nmain = print (map (\\g -> g 10) (count deep (\\x y -> x + y)))\n");
+    expect_compile_error(&source, &[], &[
+        "'count' is used at more than",
+        "distinct function-type shapes",
+        "or that makes a type family application in it a function type",
+    ]);
+    // The same recursion under a class context: one dictionary-passing
+    // body serves every type, and it is the code that sees no arrow.
+    let source = format!(
+        "{family}{nest}class Tag a where\n  tag :: a -> String\n\ninstance Tag Int where\n  tag _ = \"i\"\n\ninstance Tag a => Tag [a] where\n  tag _ = \"l\"\n\ncount :: Tag a => Nest a -> (Int -> Fn a) -> [Fn a]\ncount (Flat x) f = if tag x == \"\" then [] else [f 1, f 2]\ncount (Nest n) f = count n f\n\nmain :: IO ()\nmain = print (map (\\g -> g 10) (count deep (\\x y -> x + y)))\n");
+    expect_compile_error(&source, &[], &[
+        "'count' is used at the type 'Nest Int -> (Int -> Int -> Int) -> [Int -> Int]', where a type family application in its type or body stands for a function type",
+        "GHC compiles this program",
+    ]);
+}
+
+// U21: where two declarations disagree about a kind, the one that is USED
+// keeps the kind its own body gives it and the one that uses it is the
+// error — in whatever order they are written. GHC reports both programs
+// at the same declarations ("Expecting one more argument to 'Maybe' … In
+// the definition of data constructor 'Q'"; "Expected kind '* -> *', but 't'
+// has kind '*' … In the class declaration for 'Sub'"). Declarations were
+// walked in source order: `Q` standing first made `P`'s parameter `Type ->
+// Type` and the error was reported inside `P`, at its own field; `Sub`
+// standing first put the error at `sup`.
+#[test]
+fn a_kind_conflict_is_reported_at_the_declaration_that_uses_the_type() {
+    for source in [
+        "data Q = Q (P Maybe)\ndata P a = P a\n\nmain :: IO ()\nmain = print 1\n",
+        "data P a = P a\ndata Q = Q (P Maybe)\n\nmain :: IO ()\nmain = print 1\n",
+    ] {
+        let msg = expect_compile_error(source, &[], &[
+            "Kind error: in this type application, 'P' needs an argument of kind Type, but 'Maybe' has kind Type -> Type",
+            "in the definition of data type 'Q'",
+        ]);
+        assert!(!msg.contains("in the definition of data type 'P'"), "`P` is well-kinded:\n{msg}");
+        assert!(!msg.contains("PolyKinds"), "GHC rejects this too:\n{msg}");
+    }
+    for source in [
+        "class Sup t => Sub t where\n  sub :: t Int -> Int\n\nclass Sup t where\n  sup :: t -> Int\n\nmain :: IO ()\nmain = print 1\n",
+        "class Sup t where\n  sup :: t -> Int\n\nclass Sup t => Sub t where\n  sub :: t Int -> Int\n\nmain :: IO ()\nmain = print 1\n",
+    ] {
+        let msg = expect_compile_error(source, &[], &[
+            "Kind error: the type variable 't' is applied to the type argument 'Int' here",
+            "in the signature of method 'sub' in class 'Sub'",
+        ]);
+        assert!(!msg.contains("method 'sup'"), "`Sup` is well-kinded:\n{msg}");
+    }
+}
+
+// U21, what did NOT change: a parameter has ONE kind for the whole
+// program. Where a later declaration fixes the kind of a parameter its own
+// declaration leaves open (kind_fixed_by_later_use.mll: that compiles, as
+// in GHC), a use at another kind is a kind error. GHC2021 accepts these
+// programs — PolyKinds makes `P :: forall k. k -> Type` and `Mark ::
+// forall k. k -> Constraint` — and mata-ll has no kind polymorphism
+// (HASKDIFF, "Kinds are inferred"). Pinned as they are at a9edee8.
+#[test]
+fn a_parameter_has_one_kind_for_the_whole_program() {
+    let source = "data P a = P\ndata Q = Q (P Maybe)\n\nf :: P Int -> Int\nf P = 1\n\nmain :: IO ()\nmain = print (f P)\n";
+    expect_compile_error(source, &[], &[
+        "Kind error: in this type application, 'P' needs an argument of kind Type -> Type, but 'Int' has kind Type",
+        "in the type signature for 'f'",
+    ]);
+    let source = "class Mark t\n\nclass Mark t => Shaped t where\n  shape :: t Int -> Int\n\ninstance Mark Int\n\nmain :: IO ()\nmain = print 1\n";
+    expect_compile_error(source, &[], &[
+        "'instance Mark Int' is ill-kinded",
+        "at kind Type -> Type, but 'Int' has kind Type",
+    ]);
+    // A parameter NO declaration uses at a particular kind is `Type`, and
+    // the error at a signature or an instance head that uses it otherwise
+    // says where GHC differs.
+    let source = "data Phantom a = MkPhantom Int\nuseHK :: Phantom Maybe -> Int\nuseHK _ = 0\nmain :: IO ()\nmain = pure ()\n";
+    expect_compile_error(source, &[], &[
+        "'Phantom' needs an argument of kind Type, but 'Maybe' has kind Type -> Type",
+        "no declaration of the program uses this parameter of 'Phantom' at a particular kind",
+        "GHC accepts this program: with PolyKinds",
+    ]);
+    let source = "class Mark t\n\ninstance Mark Maybe\n\nmain :: IO ()\nmain = print 1\n";
+    expect_compile_error(source, &[], &[
+        "'instance Mark Maybe' is ill-kinded",
+        "no declaration of the program uses the type variable of class 'Mark' at a particular kind",
+    ]);
+}
+
+// U21: declarations that mention each other ARE one group, and a use in
+// one decides a parameter of the other: `Q`'s field makes `P`'s parameter
+// `Type -> Type`, and the signature that uses `P` at `Int` is the error.
+// GHC agrees here (no generalization inside a group): "Expected kind '* ->
+// *', but 'Int' has kind '*' … In the type signature: f :: P Int -> Int".
+#[test]
+fn mutually_recursive_declarations_share_one_kind_solution() {
+    let source = "data P a = P | PQ Q\ndata Q = Q (P Maybe)\n\nf :: P Int -> Int\nf _ = 1\n\nmain :: IO ()\nmain = print (f P)\n";
+    let msg = expect_compile_error(source, &[], &[
+        "Kind error: in this type application, 'P' needs an argument of kind Type -> Type, but 'Int' has kind Type",
+        "in the type signature for 'f'",
+    ]);
+    assert!(!msg.contains("PolyKinds"), "GHC rejects this one too:\n{msg}");
+}

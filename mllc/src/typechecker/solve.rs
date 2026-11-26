@@ -10,9 +10,22 @@ enum Entailment<'a> {
     /// Satisfied outright at this node — no further demands.
     Satisfied,
     /// Not decidable at this definition — a type variable, a deferrable
-    /// skolem, a stuck type family, an unknown head. Conservatively treated
-    /// as satisfiable; the enclosing context or the monomorphizer decides.
+    /// skolem. Conservatively treated as satisfiable; the enclosing context
+    /// decides.
     Deferred,
+    /// No instance decides the constraint and none ever will AT THIS TYPE:
+    /// its argument is a type-family application that does not reduce
+    /// (`Show (F a)`) or a type variable applied to arguments (`Show (f
+    /// a)`). Instance resolution goes by the head type constructor, and
+    /// neither has one. GHC leaves such a constraint as an unsolved wanted:
+    /// it is neither satisfied nor refuted, and only a GIVEN at exactly
+    /// that type provides it — a constraint the enclosing signature or
+    /// instance context declares (`f :: Show (F a) => …`), which the
+    /// caller then owes at the type it picks, where the application
+    /// reduces. Without one it is "No instance for (Show (F a))". Every
+    /// consumer of `entail_step` decides what "unsolved" means for it; the
+    /// one thing none may do is drop the constraint as satisfied.
+    Stuck,
     /// No instance can ever exist at this node.
     Failed,
     /// Satisfying the constraint here reduces to satisfying `subs`. `via` is
@@ -155,19 +168,17 @@ impl Checker {
                 // A type-family application (`Rep a`, `Element [a]`) has no
                 // instance of its OWN — the instance belongs to whatever the
                 // family reduces to. If it reduces here (its arguments are
-                // concrete enough), resolve on the reduct; if it is STUCK on a
-                // rigid/flexible variable, defer exactly like a bare type
-                // variable — the constraint (`GToJSON (Rep a)`) is carried by
-                // the enclosing signature's context and discharged once
-                // monomorphization pins `a` and the family reduces. Without
-                // this, resolution would peel to the family's head `Con`,
-                // find no instance registered under it, and wrongly reject the
-                // whole polymorphic definition (see the Generics substrate).
+                // concrete enough), resolve on the reduct; if it does not,
+                // the constraint is `Stuck`: only a given at this very type
+                // provides it (`GToJSON (Rep a)` in the enclosing signature's
+                // context, which the Generics substrate declares). Resolution
+                // must not peel to the family's head `Con` — no instance is
+                // registered under a family's name.
                 if let Ty::Con(name) = head {
                     if self.is_type_family(name) {
                         return match self.reduce_family_ty(ty) {
                             Some(reduced) => Entailment::demands_one(class, &reduced),
-                            None => Entailment::Deferred,
+                            None => Entailment::Stuck,
                         };
                     }
                 }
@@ -220,7 +231,9 @@ impl Checker {
                             },
                         }
                     }
-                    _ => Entailment::Deferred, // unknown head — defer rather than over-reject
+                    // A type variable (or a rigid one) applied to arguments:
+                    // no instance is looked up for an unknown constructor.
+                    _ => Entailment::Stuck,
                 }
             }
         }
@@ -273,14 +286,18 @@ impl Checker {
             .collect::<Vec<_>>().join(", ")
     }
 
-    /// Does `class` have an instance for `ty`? Conservative: a deferred node
-    /// (type variable, rigid skolem, stuck family) is treated as satisfiable —
-    /// the caller's context discharges it. Only the cases that genuinely never
-    /// have an instance — functions, IO/ST actions, a concrete constructor
-    /// with no registered instance — are rejected.
+    /// Is `class ty` free of a part that can NEVER have an instance — a
+    /// function, an IO/ST action, a concrete constructor with no registered
+    /// instance? This is refutation only: a deferred node (type variable,
+    /// rigid skolem) and a stuck one (an unreduced family application, an
+    /// applied type variable) pass, because nothing here says they fail.
+    /// It does not say the constraint is SOLVED: the callers that accept a
+    /// constraint for good (`discharge_wanted_constraints`,
+    /// `entailed_under_givens`) go on to demand a given for every stuck
+    /// leaf (`stuck_leaves`) and every variable leaf.
     pub(super) fn has_instance(&self, class: &str, ty: &Ty) -> bool {
         match self.entail_step(class, ty) {
-            Entailment::Satisfied | Entailment::Deferred => true,
+            Entailment::Satisfied | Entailment::Deferred | Entailment::Stuck => true,
             Entailment::Failed => false,
             Entailment::Demands { subs, .. } => {
                 subs.iter().all(|(c, t)| self.has_instance(c, t))
@@ -298,11 +315,11 @@ impl Checker {
     /// site the enclosing definition's context discharges it later; an
     /// instance declaration has no later — its context IS the whole
     /// evidence (H2010 §4.3.2), so `instance Container [a]` without `Eq a`
-    /// is refused here exactly as GHC refuses it. The other deferred nodes
-    /// (a stuck family, an unknown head) keep `has_instance`'s conservative
-    /// answer. Err carries the first unmet demand: `(class, Var)` for a
-    /// variable the givens do not cover, `(class, ty)` for a type that has
-    /// no instance at all.
+    /// is refused here exactly as GHC refuses it. A stuck leaf (an applied
+    /// type variable, an unreduced family application) is satisfied only by
+    /// a given at exactly that type (`applied`). Err carries the first unmet
+    /// demand: `(class, Var)` for a variable the givens do not cover,
+    /// `(class, ty)` for a type that has no instance at all or no given.
     pub(super) fn entailed_under_givens(
         &self,
         givens: &[(String, String)],
@@ -319,18 +336,20 @@ impl Checker {
                         .any(|(g, gv)| *gv == v.name && self.class_satisfies(g, class));
                     if provided { Ok(()) } else { Err((class.to_string(), ty.clone())) }
                 }
-                // A type variable applied to arguments (`Show (f a)`): no
-                // instance decides it, so only a given at exactly that
-                // type does — `Show (f a)` is not evidence for `Show (f
-                // Int)` (GHC: "Could not deduce (Show (f Int)) from the
-                // context: Show (f a)").
-                _ if Self::applied_var_head(ty).is_some() => {
-                    let provided = applied.iter()
-                        .any(|(g, gt)| gt == ty && self.class_satisfies(g, class));
-                    if provided { Ok(()) } else { Err((class.to_string(), ty.clone())) }
-                }
                 _ => Ok(()),
             },
+            // A type variable applied to arguments (`Show (f a)`) or an
+            // unreduced family application (`Show (F a)`): no instance
+            // decides it, so only a given at exactly that type does —
+            // `Show (f a)` is not evidence for `Show (f Int)` (GHC: "Could
+            // not deduce (Show (f Int)) from the context: Show (f a)").
+            Entailment::Stuck => {
+                if self.stuck_leaf_given(applied, class, ty) {
+                    Ok(())
+                } else {
+                    Err((class.to_string(), ty.clone()))
+                }
+            }
             Entailment::Demands { subs, .. } => {
                 for (c, t) in &subs {
                     self.entailed_under_givens(givens, applied, c, t)?;
@@ -478,7 +497,65 @@ impl Checker {
                     self.collect_required_var_constraints(c, t, out);
                 }
             }
-            Entailment::Satisfied | Entailment::Failed => {}
+            Entailment::Satisfied | Entailment::Failed | Entailment::Stuck => {}
+        }
+    }
+
+    /// The stuck leaves of `class ty` (`Entailment::Stuck`): the
+    /// constraints it reduces to through the instances that no instance
+    /// decides — `Show (F a)` for `Show [F a]`. Each needs a given.
+    pub(super) fn stuck_leaves(&self, class: &str, ty: &Ty, out: &mut Vec<(String, Ty)>) {
+        match self.entail_step(class, ty) {
+            Entailment::Stuck => {
+                let leaf = (class.to_string(), ty.clone());
+                if !out.contains(&leaf) {
+                    out.push(leaf);
+                }
+            }
+            Entailment::Demands { subs, .. } => {
+                for (c, t) in &subs {
+                    self.stuck_leaves(c, t, out);
+                }
+            }
+            Entailment::Satisfied | Entailment::Failed | Entailment::Deferred => {}
+        }
+    }
+
+    /// Does one of `givens` — declared constraints at compound types —
+    /// provide the stuck leaf `class ty`? A given provides the leaf when
+    /// it is at the same type (compared in family-normal form: `Show (F
+    /// (G Int))` is the given `Show (F Bool)` when `G Int` is `Bool`) and
+    /// its class is the leaf's or has it as a superclass (`Ord (F a)`
+    /// gives `Eq (F a)`).
+    pub(super) fn stuck_leaf_given(&self, givens: &[(String, Ty)], class: &str, ty: &Ty) -> bool {
+        let norm = |t: &Ty| self.reduce_family_ty(t).unwrap_or_else(|| t.clone());
+        let ty = norm(ty);
+        givens.iter().any(|(g, gt)| self.class_satisfies(g, class) && norm(gt) == ty)
+    }
+
+    /// Why nothing decides the stuck leaf `class ty`, for a diagnostic's
+    /// note: the reason its family application does not reduce
+    /// (`types::family_stuck_note`), or — for a type variable applied to
+    /// arguments — that an instance is found by a type's constructor.
+    pub(super) fn stuck_leaf_note(&self, ty: &Ty) -> String {
+        let normal = self.reduce_family_ty(ty).unwrap_or_else(|| ty.clone());
+        if let Some(note) = crate::types::family_stuck_note(&normal, &self.ty_families) {
+            return format!(
+                "{}; an instance is found by the type constructor an application reduces to, \
+                 so no instance can be chosen for it",
+                note
+            );
+        }
+        match Self::applied_var_head(ty) {
+            Some(v) => format!(
+                "an instance is found by a type's constructor, and in '{}' the constructor is \
+                 the type variable '{}', which stands for whichever one the caller picks",
+                ty, v.name
+            ),
+            None => format!(
+                "an instance is found by a type's constructor, and '{}' has none that is known here",
+                ty
+            ),
         }
     }
 
@@ -509,7 +586,7 @@ impl Checker {
 
     pub(super) fn collect_constraint_bound_vars(&self, class: &str, ty: &Ty, out: &mut HashSet<TyVar>) {
         match self.entail_step(class, ty) {
-            Entailment::Deferred => out.extend(ty.free_vars()),
+            Entailment::Deferred | Entailment::Stuck => out.extend(ty.free_vars()),
             Entailment::Demands { subs, .. } => {
                 for (c, t) in &subs {
                     self.collect_constraint_bound_vars(c, t, out);
@@ -549,7 +626,7 @@ impl Checker {
     /// an instance reduces it, nothing where it is satisfied outright.
     fn residual_wanted(&mut self, class: &str, ty: &Ty, use_span: Option<Span>) {
         let step = match self.entail_step(class, ty) {
-            Entailment::Deferred | Entailment::Failed => None,
+            Entailment::Deferred | Entailment::Stuck | Entailment::Failed => None,
             Entailment::Satisfied => Some(Vec::new()),
             Entailment::Demands { subs, .. } => Some(subs),
         };
@@ -589,26 +666,54 @@ impl Checker {
     pub(super) fn emit_use_constraints(&mut self, name: &str, inst_map: &HashMap<TyVar, Ty>) {
         // (class, constrained variable name) pairs to match against the
         // instantiation map: the method's class constraints, then the
-        // function's own declared context in its at-use spelling. A compound
-        // constraint argument (`GEncode (Rep a)`) constrains no single
-        // variable and emits no call-site wanted — dictionary passing routes
-        // it by its structured argument instead.
+        // function's own declared context in its at-use spelling.
         let mut constraints: Vec<(String, String)> = Vec::new();
         if let Some(cs) = self.method_constraints.get(name) {
             constraints.extend(cs.iter().map(|c| (c.class_name.clone(), c.type_var.clone())));
         }
-        if let Some(cx) = self.fn_contexts.get(name) {
-            constraints.extend(cx.at_use.iter().filter_map(|(cls, arg)| match arg {
-                Ty::Var(v) => Some((cls.clone(), v.name.clone())),
-                _ => None,
-            }));
-        }
+        // The context over the variables of the scheme the use
+        // instantiated (`FnContext::at_use`: the scheme and this spelling
+        // are always made together — `preregister_signatures`, then
+        // `check_function`). The variable names are freshened ones, unique
+        // to that scheme, so a local binder that shadows `name` matches
+        // none of them.
+        let context: Vec<(String, Ty)> = self.fn_contexts.get(name)
+            .map(|cx| cx.at_use.clone())
+            .unwrap_or_default();
+        constraints.extend(context.iter().filter_map(|(cls, arg)| match arg {
+            Ty::Var(v) => Some((cls.clone(), v.name.clone())),
+            _ => None,
+        }));
         for (class_name, var_name) in &constraints {
             if let Some(fresh) = inst_map.iter()
                 .find(|(v, _)| v.name == *var_name)
                 .map(|(_, t)| t.clone())
             {
                 self.wanted.push((class_name.clone(), fresh, self.arising_at));
+            }
+        }
+        // A constraint at a compound type (`Show (F a)`, `GEncode (Rep a)`,
+        // `Show (f a)`) is owed by the caller like any other: the wanted is
+        // the constraint at the instantiation of its variables. It is then
+        // solved where the use is — by an instance once the family
+        // application reduces or the applied variable is bound (`f (1 ::
+        // Int)` owes `Show (F Int)`), by the caller's own declared context
+        // while it does not (`Entailment::Stuck`). Emitting nothing, as
+        // this did, let a use through at a type whose constraint has no
+        // instance at all.
+        let compound: Vec<&(String, Ty)> = context.iter()
+            .filter(|(_, arg)| !matches!(arg, Ty::Var(_)))
+            .collect();
+        if !compound.is_empty() {
+            let inst: HashMap<String, Ty> = inst_map.iter()
+                .map(|(v, t)| (v.name.clone(), t.clone()))
+                .collect();
+            for (class_name, arg) in compound {
+                // Every variable of the constraint is one the use
+                // instantiated — or this is not a use of that scheme.
+                if arg.free_vars().iter().all(|v| inst.contains_key(&v.name)) {
+                    self.wanted.push((class_name.clone(), arg.subst_names(&inst), self.arising_at));
+                }
             }
         }
     }
@@ -1292,6 +1397,22 @@ impl Checker {
                              instance for ({}) arising from the first field of '{}'\")",
                             ob.class, needed, con_name
                         ),
+                        // The class at a type-family application that does
+                        // not reduce while the type's parameters are unknown.
+                        _ if crate::types::family_stuck_note(&need_ty, &self.ty_families).is_some() => format!(
+                            "{}. A derived instance's context is inferred, and an inferred \
+                             context holds constraints on type variables only, so '{n}' cannot \
+                             be part of it. GHC rejects this too (\"No instance for ({n}) \
+                             arising from the first field of '{k}'\") and suggests a \
+                             standalone deriving declaration with the context written out, \
+                             which mata-ll does not have; nor can a written instance's \
+                             context hold a constraint at a type family application here. \
+                             Give the field a type whose instance does not depend on the \
+                             family, or write the function over '{t}' with '{n}' in its own \
+                             signature's context instead of an instance.",
+                            self.stuck_leaf_note(&need_ty),
+                            n = needed, k = con_name, t = paren(&ob.target)
+                        ),
                         _ => format!(
                             "a derived {} instance works through every field type's own \
                              instance. Give '{}' one — `deriving ({})` on its declaration, \
@@ -1346,19 +1467,19 @@ impl Checker {
         stuck: &mut Vec<(String, Ty)>,
     ) {
         match self.entail_step(class, ty) {
-            Entailment::Deferred => match ty {
-                Ty::Var(v) => vars.push((class.to_string(), v.name.clone())),
-                Ty::App(..) => {
-                    let mut head = ty;
-                    while let Ty::App(f, _) = head {
-                        head = f.as_ref();
-                    }
-                    if matches!(head, Ty::Var(_)) {
-                        stuck.push((class.to_string(), ty.clone()));
-                    }
+            Entailment::Deferred => {
+                if let Ty::Var(v) = ty {
+                    vars.push((class.to_string(), v.name.clone()));
                 }
-                _ => {}
-            },
+            }
+            // An applied type variable is context material; an unreduced
+            // family application is not (GHC infers no `Show (F a)`), and
+            // the obligation check reports it.
+            Entailment::Stuck => {
+                if Self::applied_var_head(ty).is_some() {
+                    stuck.push((class.to_string(), ty.clone()));
+                }
+            }
             Entailment::Demands { subs, .. } => {
                 for (c, t) in &subs {
                     self.derived_residual(c, t, vars, stuck);
@@ -1481,6 +1602,27 @@ impl Checker {
         context: &[Constraint],
         methods: &[InstanceMethod],
     ) -> Vec<TFunction> {
+        // A type-family application is no instance head: it is not a type
+        // of its own but whatever it reduces to, and an instance attaches
+        // to a type constructor. Lowering the head would reduce it and
+        // declare the instance for the reduct without a word.
+        if let Some(app) = self.family_application_in(target_type) {
+            let head = super::kind::show_ast_type(target_type);
+            self.push_error_ctx_note(
+                DiagnosticKind::Other(format!(
+                    "Illegal type family application '{}' in the instance head 'instance {} {}'",
+                    app, class_name,
+                    if head.contains(' ') { format!("({})", head) } else { head.clone() }
+                )),
+                format!("instance {} {}", class_name, head),
+                "an instance is declared for a type constructor, which is what instance \
+                 resolution looks up; a type family application names no constructor — it \
+                 stands for the type it reduces to. Declare the instance for that type. GHC \
+                 rejects this too (\"Illegal type synonym family application in \
+                 instance\")".to_string(),
+            );
+            return vec![];
+        }
         let target_ty = self.ast_type_to_ty(target_type);
         let ty_str = format!("{}", target_ty);
 
@@ -1670,6 +1812,12 @@ impl Checker {
             renames.insert(v, fresh);
         }
         let fresh_target_ty = target_ty.apply_subst(&Subst::from_map(renames.clone()));
+        self.instance_var_spelling = renames.iter()
+            .filter_map(|(v, fresh)| match fresh {
+                Ty::Var(f) => Some((f.name.clone(), v.name.clone())),
+                _ => None,
+            })
+            .collect();
 
         // The declared context, re-expressed over the freshened instance
         // variables the specialized method types use. Registered as each
@@ -1727,9 +1875,15 @@ impl Checker {
             let method_ty = match class_method_ty {
                 Some(ty) => {
                     // Substitute the class type variable with the target type
+                    // A family application over the class variable reduces
+                    // at the instance (`m :: a -> Fn a` at `Int` is `Int ->
+                    // Int -> Int` when `Fn Int = Int -> Int`): the method's
+                    // type here is the reduced one, the type its equations
+                    // are checked against and its uses see.
                     let tv = TyVar { name: class_info.type_var.clone(), id: u32::MAX };
                     let subst = Subst::singleton(tv, fresh_target_ty.clone());
-                    ty.apply_subst(&subst)
+                    let at_instance = ty.apply_subst(&subst);
+                    self.reduce_family_ty(&at_instance).unwrap_or(at_instance)
                 }
                 None => {
                     self.push_error_ctx(
@@ -1768,6 +1922,7 @@ impl Checker {
                 let tv = TyVar { name: class_info.type_var.clone(), id: u32::MAX };
                 let subst = Subst::singleton(tv, fresh_target_ty.clone());
                 let specialized_ty = method_ty.apply_subst(&subst);
+                let specialized_ty = self.reduce_family_ty(&specialized_ty).unwrap_or(specialized_ty);
 
                 let mangled_name = minted(method_name, &ty_str);
                 instance_info.method_fns.insert(method_name.clone(), mangled_name.clone());
@@ -1785,6 +1940,7 @@ impl Checker {
             }
         }
 
+        self.instance_var_spelling.clear();
         self.warn_missing_methods(class_name, &target_ty, &class_info, &provided_methods);
 
         self.register_instance(instance_info);

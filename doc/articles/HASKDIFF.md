@@ -1104,7 +1104,48 @@ errors). Differences from GHC:
   unconstrained kinds defaulting to `Type` (the same defaulting GHC
   applies without `PolyKinds`).
 - **No kind polymorphism** (`PolyKinds`): a definition cannot be
-  generic over kinds.
+  generic over kinds, and this is where mata-ll and today's GHC give
+  different verdicts — GHC2021 turns `PolyKinds` on. A parameter that
+  nothing in its own declaration uses at a particular kind is `forall k.
+  k` in GHC and may be used at any kind, each use on its own. In mata-ll
+  it has ONE kind for the whole program: kinds are solved for all type
+  declarations together (and for all classes together), a parameter
+  takes the kind some declaration uses it at, and `Type` if none does.
+  So these compile in both:
+
+      data P a = P
+      data Q = Q (P Maybe)          -- P's parameter is Type -> Type
+
+      data Tagged a = Tagged Int
+      type Warm = Tagged 'Red       -- Tagged's parameter is a Color
+
+      class Mark t
+      class Mark t => Shaped t where shape :: t Int -> Int
+      instance Mark Maybe           -- Mark's variable is Type -> Type
+
+  and these, which GHC2021 accepts, are kind errors here — the smallest
+  forms of the one rule:
+
+      data P a = P
+      f :: P Maybe -> Int           -- no declaration fixes it: Type
+
+      data P a = P
+      data Q = Q (P Maybe)
+      f :: P Int -> Int             -- P's parameter is Type -> Type
+
+      class Mark t
+      instance Mark Maybe           -- no class fixes it: Type
+
+      class Mark t
+      class Mark t => Shaped t where shape :: t Int -> Int
+      instance Mark Int             -- Mark's variable is Type -> Type
+
+  The error at a parameter no declaration fixes says that GHC accepts
+  the program. Where two declarations disagree, the type that is used
+  keeps the kind its own body gives it and the declaration that uses it
+  is reported, in whatever order they are written — as GHC reports the
+  programs it rejects too (`data P a = P a` with `data Q = Q (P Maybe)`:
+  the error is at `Q`).
 - **Promoted data types have real kinds** (DataKinds). A parameterless
   data type promotes to a kind named after it: `data Nat = Z | S Nat`
   gives the kind `Nat` with `'Z :: Nat` and `'S :: Nat -> Nat`, and the
@@ -1114,12 +1155,13 @@ errors). Differences from GHC:
   Limitations: only *parameterless, non-GADT* data types promote (a
   parameterised type would need kind polymorphism, which mata-ll lacks —
   such a type keeps the `Type` approximation for its promoted
-  constructors); and, because there is no kind-signature syntax, a NON-
-  GADT phantom parameter's kind defaults to `Type`, so a promoted tag of
-  another kind cannot index it (`data Tagged a = Tagged Int` cannot be
-  used as `Tagged 'Red` — GHC rejects that too without a `(a :: Color)`
-  kind signature; pin the index via a GADT constructor return type
-  instead, as `Vec`/`Light`/`Input` do).
+  constructors); and a NON-GADT phantom parameter that no declaration
+  indexes defaults to `Type`, so a promoted tag in a signature cannot
+  index it (`data Tagged a = Tagged Int` with `f :: Tagged 'Red -> Int`
+  — GHC without `PolyKinds` rejects that too; GHC2021 accepts it by
+  making the parameter kind-polymorphic). Pin the index in a declaration:
+  a GADT constructor return type, as `Vec`/`Light`/`Input` do, or a type
+  synonym (`type Warm = Tagged 'Red`).
 - Kind errors are worded in plain language; GHC's equivalent is usually
   "Expecting one more argument to ..." or
   "Expected kind ..., but ... has kind ...".
@@ -1133,19 +1175,62 @@ type-checks and stays sound. Differences from GHC:
 
 - **Only closed families.** There are no open type families and no
   associated types; equations are matched top-to-bottom in one `type
-  family … where` block.
-- **No injectivity.** GHC's injective type families
-  (`type family F a = r | r -> a`) do not exist; `F a ~ F b` never
-  concludes `a ~ b`, and two distinct *stuck* family applications do not
-  unify.
-- **Family argument kinds are checked** now that promoted data types
-  have real kinds: a family over naturals is inferred at
-  `Nat -> … -> Nat` and applying it to a `Bool` tag (`Plus 'True 'Z`) is
-  a kind error. Reduction itself is unchanged — it still matches promoted
-  constructors structurally.
-- **A non-terminating family is rejected**, not run forever: reduction
-  is fuel-bounded and reports "type family did not terminate". GHC has a
-  reduction-depth limit too (`-freduction-depth`).
+  family … where` block, with GHC's rule for which equation fires: the
+  first that matches, provided the argument is apart from every earlier
+  equation that would give a different result.
+- **Equation patterns are GHC's.** Any monotype is a pattern — a
+  function type (`F (a -> b)`, `F (a %1 -> b)` for the linear arrow, `F
+  (a %m -> b)` for either), a tuple, a list, an applied constructor, a
+  promoted constructor, a wildcard, a variable written twice — and `f a`
+  matches every type that is an application, a tuple and a function type
+  included (`(Int, Bool)` is `(,) Int` applied to `Bool`, `Int -> Bool`
+  is `(->) Int` applied to `Bool`). What GHC rejects in an equation is
+  rejected at the declaration (a family application or a `forall` in a
+  pattern, a wrong number of patterns, a result variable no pattern
+  binds). The application view exists for family equations only:
+  ordinary type inference does not unify `f a` with a tuple or a function
+  type, and there are no instances at `(,) a` or `(->) r` (see the
+  instance tables below).
+- **A class at a family application needs the constraint in the
+  signature**, as in GHC: `f :: a -> F a -> String; f _ y = show y` is
+  "No instance for 'Show (F a)'", and `f :: Show (F a) => …` hands the
+  constraint to the caller, at whose type the application reduces. Two
+  places GHC lets the constraint be written and mata-ll does not: an
+  *instance context* (`instance Show (F a) => Show (T a)`; GHC with
+  FlexibleContexts) and an *existential constructor's context* (`E ::
+  Show (F a) => a -> F a -> E`) hold constraints on type variables only,
+  and `deriving` over a field of such a type is rejected as in GHC,
+  whose remedy — standalone deriving with the context written out — does
+  not exist here.
+- **A type equality is decided where it is met.** GHC defers `F t ~ Bool`
+  until `t` is known; mata-ll unifies left to right and reports "Cannot
+  unify 'F a' with 'Bool'" when the application's argument is not yet
+  determined at that point — `T True :: T Int` with `data T a = T (F a)`,
+  or an argument of type `F a` written before the argument that fixes
+  `a`. The error's note says so; put the determining argument first or
+  annotate.
+- **A function type behind a family application can outrun the
+  compiler's copies.** A function value is one Lua function with a
+  parameter per arrow of its type, so code compiled with a type variable
+  unknown cannot call, or build, a function whose type ends in `Fn a`
+  when that is a function type at `a := Int` (`type family Fn a where Fn
+  Int = Int -> Int`): such a use takes a copy of the enclosing function
+  compiled at that type. A class method with such a result (`class C a
+  where m :: a -> Fn a`) is covered — at the instance it is called at its
+  full arity, and a dictionary holds it at the arity its signature shows
+  — and so is a function that only moves such values around. Two programs
+  GHC runs are compile errors because no copy can serve them: a function
+  that calls through such a type and is used at more than 16 types where
+  it is a function type (in practice a polymorphic recursion: "used at
+  more than 16 distinct function-type shapes"); and such a function with
+  a class context once it is past its specialization limit or
+  polymorphically recursive (one dictionary-passing body serves every
+  type). A third stays an error for a rarer shape: a class method that
+  is *handed* a function with such a result (`m :: (Int -> Fn a) -> a ->
+  Int`), when a dictionary for an instance where it is a function type
+  is needed. Each error names the function or method and the type. A
+  newtype around the function type in place of the family application
+  avoids all of them.
 
 ## Ord covers containers structurally, like Eq and Show
 

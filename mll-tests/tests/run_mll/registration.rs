@@ -272,6 +272,13 @@ mll_test!(derived_context_phantom, "derived_context_phantom.mll");
 mll_test!(derived_context_written, "derived_context_written.mll");
 mll_test!(derived_context_recursive, "derived_context_recursive.mll");
 mll_test!(showsprec_precedence, "showsprec_precedence.mll");
+// W85: type families and kinds (U4, U14, U21) — each case's header says
+// what it pins.
+mll_test!(type_family_equation_patterns, "type_family_equation_patterns.mll");
+mll_test!(type_family_class_constraints, "type_family_class_constraints.mll");
+mll_test!(type_family_function_types, "type_family_function_types.mll");
+mll_test!(kind_dependency_groups, "kind_dependency_groups.mll");
+mll_test!(kind_fixed_by_later_use, "kind_fixed_by_later_use.mll");
 mll_test!(derived_strictness_audit, "derived_strictness_audit.mll");
 mll_test!(empty_type_derived_methods, "empty_type_derived_methods.mll");
 mll_test!(derive_shapes_gadt_recursive, "derive_shapes_gadt_recursive.mll");

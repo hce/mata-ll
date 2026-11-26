@@ -683,6 +683,21 @@ SPEC.md). Two consequences to be aware of:
   terminate" instead of hanging or overflowing the stack. A
   huge (but terminating) type-level computation could in principle hit
   the same bound — keep type-level arithmetic small.
+- **A class at a family application goes into the signature.** `show y`
+  with `y :: F a` needs `Show (F a) =>` in the enclosing function's
+  context (GHC's rule too: "No instance for 'Show (F a)'"); the caller
+  then provides it at its own type. An instance context and an
+  existential constructor's context cannot hold such a constraint
+  (HASKDIFF, "Closed type families").
+- **Give the argument that fixes the type first.** An equality with a
+  family application whose argument is not known yet is decided on the
+  spot, as a mismatch — `T True :: T Int` with `data T a = T (F a)` is
+  "Cannot unify 'F a' with 'Bool'". Order the arguments so the
+  determining one comes first, or annotate.
+- **A family application that is a function type at some types** cannot
+  be called through in a polymorphic recursion, or in a function with a
+  class context that is used at more than 16 types; that is a compile
+  error that says so (HASKDIFF, same section).
 
 ## A promoted index must be pinned by a GADT, not a bare phantom
 
@@ -698,8 +713,12 @@ constructor's return type:
         VNil  :: Vec 'Z a
         VCons :: a -> Vec n a -> Vec ('S n) a
 
-A NON-GADT type parameter used only as a phantom defaults to kind
-`Type`, so it cannot carry a promoted tag:
+A NON-GADT type parameter that no declaration indexes defaults to kind
+`Type`, and a signature does not change that, so it cannot carry a
+promoted tag there (GHC2021 accepts this: with `PolyKinds` the parameter
+is kind-polymorphic; mata-ll has no kind polymorphism — a declaration
+that indexes it, such as `type Warm = Tagged 'Red`, gives it the kind
+for the whole program):
 
     data Tagged a = Tagged Int
     f :: Tagged 'Red -> Int   -- KIND ERROR: 'Red :: Color, param : Type

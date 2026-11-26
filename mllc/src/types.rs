@@ -184,7 +184,70 @@ impl Ty {
                 _ => {}
             }
         }
+        // A tuple or function type constructor (`Ty::tuple_con`,
+        // `Ty::arrow_con`) that this argument saturates is the tuple or the
+        // function type. Such a constructor only comes out of a type-family
+        // equation whose pattern `f a` matched one (`as_type_app`).
+        if let Ty::App(..) = f {
+            let mut head = &f;
+            let mut given = 0usize;
+            while let Ty::App(g, _) = head {
+                head = g;
+                given += 1;
+            }
+            if let Ty::Con(name) = head {
+                if Ty::tuple_con_arity(name) == Some(given + 1) {
+                    let mut elems = Vec::with_capacity(given + 1);
+                    let mut cur = f;
+                    while let Ty::App(g, x) = cur {
+                        elems.push(*x);
+                        cur = *g;
+                    }
+                    elems.reverse();
+                    elems.push(a);
+                    return Ty::Tuple(elems);
+                }
+                if given == 1 && let Some(mult) = Ty::arrow_con_mult(name) {
+                    let Ty::App(_, from) = f else { unreachable!() };
+                    return Ty::Arrow(from, Box::new(a), mult);
+                }
+            }
+        }
         Ty::App(Box::new(f), Box::new(a))
+    }
+
+    /// The type constructor of the `n`-tuple, `(,)` for a pair: what a
+    /// type-family pattern `f a` binds `f` to (applied to all components
+    /// but the last) when it matches a tuple. It is not a type the source
+    /// language can write; `Ty::app` turns its saturated application back
+    /// into the tuple.
+    pub fn tuple_con(n: usize) -> Ty {
+        Ty::Con(format!("({})", ",".repeat(n.saturating_sub(1))))
+    }
+
+    /// The arity of the tuple constructor `name` names, if it is one.
+    fn tuple_con_arity(name: &str) -> Option<usize> {
+        let inner = name.strip_prefix('(')?.strip_suffix(')')?;
+        (!inner.is_empty() && inner.bytes().all(|b| b == b',')).then(|| inner.len() + 1)
+    }
+
+    /// The function type constructor of a multiplicity: `(->)` for the
+    /// unrestricted arrow, `(%1 ->)` for the linear one (GHC's `FUN 'Many`
+    /// and `FUN 'One`). See `tuple_con`.
+    pub fn arrow_con(mult: Mult) -> Option<Ty> {
+        match mult {
+            Mult::Many => Some(Ty::Con("(->)".into())),
+            Mult::One => Some(Ty::Con("(%1 ->)".into())),
+            Mult::Var(_) | Mult::Rigid(_) => None,
+        }
+    }
+
+    fn arrow_con_mult(name: &str) -> Option<Mult> {
+        match name {
+            "(->)" => Some(Mult::Many),
+            "(%1 ->)" => Some(Mult::One),
+            _ => None,
+        }
     }
 
     /// This type with every variable NAMED in `binds` replaced by its
@@ -1088,16 +1151,31 @@ impl AccSubst {
 /// equation's pattern variables as `Ty::Var`. Built once by the typechecker
 /// after type families are registered (see `Checker::build_ty_families`); the
 /// unifier holds a borrow of it.
+///
+/// Beside the equations a family carries its ARITY (the number of
+/// parameters its header declares: an application with more arguments is
+/// the family applied to that many, and the reduct applied to the rest)
+/// and, per equation, which EARLIER equations it is compatible with (see
+/// `tf_compatible`) — the pairs a reduction need not test for apartness.
 #[derive(Debug, Clone, Default)]
 pub struct TyFamilies {
     eqs: HashMap<String, Vec<(Vec<Ty>, Ty)>>,
+    arity: HashMap<String, usize>,
+    /// `compat[name][i][j]` for `j < i`: equation `i` is compatible with
+    /// the earlier equation `j`.
+    compat: HashMap<String, Vec<Vec<bool>>>,
 }
 
 impl TyFamilies {
     pub fn new() -> TyFamilies {
-        TyFamilies { eqs: HashMap::new() }
+        TyFamilies::default()
     }
-    pub fn insert(&mut self, name: String, equations: Vec<(Vec<Ty>, Ty)>) {
+    pub fn insert(&mut self, name: String, arity: usize, equations: Vec<(Vec<Ty>, Ty)>) {
+        let compat = (0..equations.len())
+            .map(|i| (0..i).map(|j| tf_compatible(&equations[j], &equations[i])).collect())
+            .collect();
+        self.compat.insert(name.clone(), compat);
+        self.arity.insert(name.clone(), arity);
         self.eqs.insert(name, equations);
     }
     /// Append one equation to an existing family. Used by `deriving (Generic)`
@@ -1105,7 +1183,12 @@ impl TyFamilies {
     /// new clause per derive. The family's key count is unchanged, so the
     /// lazy `build_ty_families` rebuild (keyed on count) never discards it.
     pub fn add_equation(&mut self, name: &str, args: Vec<Ty>, result: Ty) {
-        self.eqs.entry(name.to_string()).or_default().push((args, result));
+        self.arity.entry(name.to_string()).or_insert(args.len());
+        let eqs = self.eqs.entry(name.to_string()).or_default();
+        let new = (args, result);
+        let row = eqs.iter().map(|earlier| tf_compatible(earlier, &new)).collect();
+        eqs.push(new);
+        self.compat.entry(name.to_string()).or_default().push(row);
     }
     pub fn is_empty(&self) -> bool {
         self.eqs.is_empty()
@@ -1118,6 +1201,18 @@ impl TyFamilies {
     }
     pub fn contains(&self, name: &str) -> bool {
         self.eqs.contains_key(name)
+    }
+    /// The number of arguments the family `name` reduces on.
+    fn arity_of(&self, name: &str) -> usize {
+        self.arity.get(name).copied().unwrap_or(0)
+    }
+    /// Is equation `i` of `name` compatible with its earlier equation `j`?
+    fn compatible(&self, name: &str, i: usize, j: usize) -> bool {
+        self.compat.get(name)
+            .and_then(|rows| rows.get(i))
+            .and_then(|row| row.get(j))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -1151,6 +1246,44 @@ fn is_stuck_family_app(ty: &Ty, fams: &TyFamilies) -> bool {
     matches!(head, Ty::Con(name) if fams.contains(name))
 }
 
+/// `ty` read as the application of a type constructor to its LAST argument,
+/// as GHC reads every type: `T a b` is `(T a) b`, a list `[] a`, an action
+/// `IO a`, a scoped action `(LuaIO s) a`, a tuple `((,) a) b`
+/// (`Ty::tuple_con`) and a function type `((->) a) b` (`Ty::arrow_con`).
+/// A pattern `f a` of a type-family equation matches through this view.
+/// `None` for a type that is no application, and for a function type whose
+/// multiplicity is not decided yet (its constructor is not known).
+fn as_type_app(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        Ty::App(f, a) => Some((f.as_ref().clone(), a.as_ref().clone())),
+        Ty::List(e) => Some((Ty::Con("[]".into()), e.as_ref().clone())),
+        Ty::IO(e) => Some((Ty::Con("IO".into()), e.as_ref().clone())),
+        Ty::LuaIO(s, e) => Some((
+            Ty::App(Box::new(Ty::Con("LuaIO".into())), Box::new(Ty::Var(s.clone()))),
+            e.as_ref().clone(),
+        )),
+        Ty::Tuple(es) if es.len() >= 2 => {
+            let (last, init) = es.split_last()?;
+            let partial = init.iter().fold(Ty::tuple_con(es.len()), |f, e| {
+                Ty::App(Box::new(f), Box::new(e.clone()))
+            });
+            Some((partial, last.clone()))
+        }
+        Ty::Arrow(from, to, m) => {
+            let con = Ty::arrow_con(*m)?;
+            Some((Ty::App(Box::new(con), from.clone()), to.as_ref().clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Is the head of the application spine of `ty` a type variable (`f a`,
+/// `f a b`)?
+fn has_var_head(ty: &Ty) -> bool {
+    let (head, args) = peel_app(ty);
+    !args.is_empty() && matches!(head, Ty::Var(_))
+}
+
 /// Match a family-equation pattern against an actual `Ty` argument, binding
 /// the pattern's variables (by NAME — an equation's variables are its own
 /// fresh names). A pattern constructor/promoted/app position requires the
@@ -1159,6 +1292,15 @@ fn is_stuck_family_app(ty: &Ty, fams: &TyFamilies) -> bool {
 /// closed family gets "stuck" on an unknown type variable rather than
 /// committing to an equation. Non-linear patterns (a variable used twice)
 /// must bind consistently.
+///
+/// Every monotype an equation may be written with has its arm (GHC allows
+/// any type without a family application or a `forall` on an equation's
+/// left-hand side; `Checker::check_family_equations` rejects those two at
+/// the declaration): a function type matches a function type of the same
+/// multiplicity — `a -> b` is the unrestricted arrow and `a %1 -> b` the
+/// linear one, two different type constructors as in GHC, and `a %m -> b`
+/// either (`tf_match_mult`) — and an application `f a` matches whatever
+/// `as_type_app` reads as one.
 fn tf_match(pat: &Ty, actual: &Ty, binds: &mut HashMap<String, Ty>) -> bool {
     match pat {
         Ty::Var(v) => match binds.get(&v.name) {
@@ -1171,28 +1313,95 @@ fn tf_match(pat: &Ty, actual: &Ty, binds: &mut HashMap<String, Ty>) -> bool {
         Ty::Con(n) => matches!(actual, Ty::Con(m) if m == n),
         Ty::Promoted(n) => matches!(actual, Ty::Promoted(m) if m == n),
         Ty::Unit => matches!(actual, Ty::Unit),
-        Ty::App(pf, pa) => matches!(actual, Ty::App(af, aa)
-            if tf_match(pf, af, binds) && tf_match(pa, aa, binds)),
+        Ty::App(pf, pa) => match as_type_app(actual) {
+            Some((af, aa)) => tf_match(pf, &af, binds) && tf_match(pa, &aa, binds),
+            None => false,
+        },
         Ty::List(pe) => matches!(actual, Ty::List(ae) if tf_match(pe, ae, binds)),
         Ty::IO(pe) => matches!(actual, Ty::IO(ae) if tf_match(pe, ae, binds)),
+        Ty::LuaIO(ps, pe) => matches!(actual, Ty::LuaIO(as_, ae)
+            if tf_match(&Ty::Var(ps.clone()), &Ty::Var(as_.clone()), binds)
+                && tf_match(pe, ae, binds)),
         Ty::Tuple(ps) => matches!(actual, Ty::Tuple(as_)
             if ps.len() == as_.len()
                 && ps.iter().zip(as_).all(|(p, a)| tf_match(p, a, binds))),
-        // Arrows, foralls, skolems etc. in a family pattern are not supported
-        // as matchable shapes — treat as non-matching (stuck).
-        _ => false,
+        Ty::Arrow(pa, pb, pm) => matches!(actual, Ty::Arrow(aa, ab, am)
+            if tf_match_mult(*pm, *am, binds)
+                && tf_match(pa, aa, binds) && tf_match(pb, ab, binds)),
+        // A quantified type is no pattern (rejected at the declaration) and a
+        // skolem never occurs in one.
+        Ty::Forall(..) | Ty::Skolem(..) => false,
+    }
+}
+
+/// The key a pattern's multiplicity variable is bound under in a match's
+/// binding map (which is keyed by type-variable name; no type variable is
+/// spelled with a `%`).
+fn tf_mult_key(id: u32) -> String {
+    format!("%{}", id)
+}
+
+/// Match a pattern arrow's multiplicity against an actual arrow's. A
+/// multiplicity VARIABLE of the pattern (`F (a %m -> b)`, lowered to
+/// `Mult::Rigid`) matches any multiplicity and is bound to it — carried
+/// in the binding map as the multiplicity of a placeholder arrow — and a
+/// second occurrence must meet the same one. `One` and `Many` match
+/// themselves.
+fn tf_match_mult(pat: Mult, actual: Mult, binds: &mut HashMap<String, Ty>) -> bool {
+    match pat {
+        Mult::Rigid(id) | Mult::Var(id) => {
+            let key = tf_mult_key(id);
+            match binds.get(&key) {
+                Some(Ty::Arrow(_, _, prev)) => *prev == actual,
+                Some(_) => false,
+                None => {
+                    binds.insert(key, Ty::arrow_m(Ty::Unit, Ty::Unit, actual));
+                    true
+                }
+            }
+        }
+        Mult::One | Mult::Many => tf_mult_decided(pat, actual) == Some(true),
+    }
+}
+
+/// Do a pattern arrow's multiplicity and an actual arrow's agree?
+/// `Some(true)`/`Some(false)` when both are known (`One`, `Many`), `None`
+/// while the actual one is still a multiplicity variable: the arrow could
+/// turn out either way, so the pattern neither matches nor is apart.
+fn tf_mult_decided(pat: Mult, actual: Mult) -> Option<bool> {
+    match (pat, actual) {
+        (Mult::One, Mult::One) | (Mult::Many, Mult::Many) => Some(true),
+        (Mult::One, Mult::Many) | (Mult::Many, Mult::One) => Some(false),
+        _ => None,
     }
 }
 
 /// Substitute an equation's matched pattern variables into its result type.
+/// Applications are rebuilt through `Ty::app`: a result `f b` at `f := []`
+/// is the list type.
 fn tf_subst(ty: &Ty, binds: &HashMap<String, Ty>) -> Ty {
     match ty {
         Ty::Var(v) => binds.get(&v.name).cloned().unwrap_or_else(|| ty.clone()),
         Ty::App(f, a) => Ty::app(tf_subst(f, binds), tf_subst(a, binds)),
-        Ty::Arrow(a, b, m) => Ty::arrow_m(tf_subst(a, binds), tf_subst(b, binds), *m),
+        Ty::Arrow(a, b, m) => {
+            let m = match m {
+                Mult::Rigid(id) | Mult::Var(id) => match binds.get(&tf_mult_key(*id)) {
+                    Some(Ty::Arrow(_, _, bound)) => *bound,
+                    _ => *m,
+                },
+                Mult::One | Mult::Many => *m,
+            };
+            Ty::arrow_m(tf_subst(a, binds), tf_subst(b, binds), m)
+        }
         Ty::List(e) => Ty::list(tf_subst(e, binds)),
         Ty::IO(e) => Ty::io(tf_subst(e, binds)),
-        Ty::LuaIO(s, e) => Ty::lua_io(s.clone(), tf_subst(e, binds)),
+        Ty::LuaIO(s, e) => {
+            let s = match binds.get(&s.name) {
+                Some(Ty::Var(bound)) => bound.clone(),
+                _ => s.clone(),
+            };
+            Ty::lua_io(s, tf_subst(e, binds))
+        }
         Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| tf_subst(e, binds)).collect()),
         Ty::Forall(v, inner) => Ty::Forall(v.clone(), Box::new(tf_subst(inner, binds))),
         Ty::Con(_) | Ty::Promoted(_) | Ty::Unit | Ty::Skolem(..) => ty.clone(),
@@ -1249,76 +1458,344 @@ fn tf_maybe_unifiable(pat: &Ty, actual: &Ty, binds: &mut HashMap<String, Ty>, fa
         (Ty::App(f1, a1), Ty::App(f2, a2)) => {
             tf_maybe_unifiable(f1, f2, binds, fams) && tf_maybe_unifiable(a1, a2, binds, fams)
         }
-        (Ty::List(x), Ty::List(y)) | (Ty::IO(x), Ty::IO(y)) => {
+        (Ty::List(x), Ty::List(y)) | (Ty::IO(x), Ty::IO(y)) | (Ty::LuaIO(_, x), Ty::LuaIO(_, y)) => {
             tf_maybe_unifiable(x, y, binds, fams)
         }
         (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
             xs.iter().zip(ys).all(|(x, y)| tf_maybe_unifiable(x, y, binds, fams))
         }
-        (Ty::Arrow(f1, a1, _), Ty::Arrow(f2, a2, _)) => {
-            tf_maybe_unifiable(f1, f2, binds, fams) && tf_maybe_unifiable(a1, a2, binds, fams)
+        (Ty::Arrow(f1, a1, m1), Ty::Arrow(f2, a2, m2)) => {
+            tf_mult_decided(*m1, *m2) != Some(false)
+                && tf_maybe_unifiable(f1, f2, binds, fams)
+                && tf_maybe_unifiable(a1, a2, binds, fams)
+        }
+        // An application against a type that is one in constructor form
+        // (`as_type_app`). A function type whose multiplicity is not
+        // decided has no constructor to compare yet: it could still be an
+        // application of whatever a variable head stands for.
+        (app @ Ty::App(f1, a1), other @ (Ty::List(_) | Ty::IO(_) | Ty::LuaIO(..) | Ty::Tuple(_) | Ty::Arrow(..)))
+        | (other @ (Ty::List(_) | Ty::IO(_) | Ty::LuaIO(..) | Ty::Tuple(_) | Ty::Arrow(..)), app @ Ty::App(f1, a1)) => {
+            match as_type_app(other) {
+                Some((f2, a2)) => {
+                    tf_maybe_unifiable(f1, &f2, binds, fams) && tf_maybe_unifiable(a1, &a2, binds, fams)
+                }
+                None => matches!(other, Ty::Arrow(..)) && has_var_head(app),
+            }
         }
         // Different shapes (constructor vs list, promoted vs con, …): apart.
         _ => false,
     }
 }
 
-/// Rename an equation pattern's variables so they can never collide with the
-/// argument's variables inside the shared apartness binding map.
-fn tf_rename_pat_vars(ty: &Ty) -> Ty {
+/// Rename a type's variables with `prefix`, so that the variables of an
+/// equation can never collide with those of the argument it is tested
+/// against, or with another equation's, inside one binding map.
+fn tf_rename_vars(ty: &Ty, prefix: &str) -> Ty {
+    let rename = |v: &TyVar| TyVar { name: format!("{}{}", prefix, v.name), id: v.id };
     match ty {
-        Ty::Var(v) => Ty::Var(TyVar { name: format!("__tfpat_{}", v.name), id: v.id }),
-        Ty::App(f, a) => Ty::app(tf_rename_pat_vars(f), tf_rename_pat_vars(a)),
-        Ty::Arrow(a, b, m) => Ty::arrow_m(tf_rename_pat_vars(a), tf_rename_pat_vars(b), *m),
-        Ty::List(e) => Ty::list(tf_rename_pat_vars(e)),
-        Ty::IO(e) => Ty::io(tf_rename_pat_vars(e)),
-        Ty::LuaIO(s, e) => Ty::lua_io(s.clone(), tf_rename_pat_vars(e)),
-        Ty::Tuple(es) => Ty::Tuple(es.iter().map(tf_rename_pat_vars).collect()),
-        Ty::Forall(v, inner) => Ty::Forall(v.clone(), Box::new(tf_rename_pat_vars(inner))),
+        Ty::Var(v) => Ty::Var(rename(v)),
+        Ty::App(f, a) => Ty::app(tf_rename_vars(f, prefix), tf_rename_vars(a, prefix)),
+        Ty::Arrow(a, b, m) => Ty::arrow_m(tf_rename_vars(a, prefix), tf_rename_vars(b, prefix), *m),
+        Ty::List(e) => Ty::list(tf_rename_vars(e, prefix)),
+        Ty::IO(e) => Ty::io(tf_rename_vars(e, prefix)),
+        Ty::LuaIO(s, e) => Ty::lua_io(rename(s), tf_rename_vars(e, prefix)),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| tf_rename_vars(e, prefix)).collect()),
+        Ty::Forall(v, inner) => Ty::Forall(v.clone(), Box::new(tf_rename_vars(inner, prefix))),
         _ => ty.clone(),
     }
 }
 
-/// Try to reduce ONE outermost step of a family application. Returns the
-/// reduced type, or `None` when `ty` is not a (saturated) family application
-/// or is stuck (no equation matched, or the matching equation cannot FIRE).
+/// Rename an equation pattern's variables so they can never collide with the
+/// argument's variables inside the shared apartness binding map.
+fn tf_rename_pat_vars(ty: &Ty) -> Ty {
+    tf_rename_vars(ty, "__tfpat_")
+}
+
+/// Are two equations of one closed family COMPATIBLE (GHC's
+/// `compatibleBranches`)? They are when no type can match both left-hand
+/// sides, or when every type that does is given the same result by both:
+/// the left-hand sides unify and the unifier makes the right-hand sides
+/// syntactically equal. A later equation may fire on an argument that is
+/// not apart from an earlier, compatible one — whichever of the two
+/// eventually applies, the result is the same type:
+///
+/// ```haskell
+/// type family And a b where
+///   And 'True b = b
+///   And a 'True = a
+/// ```
+///
+/// `And x 'True` reduces to `x` by the second equation although the first
+/// could still apply once `x` is known: at `x := 'True` both say `'True`.
+/// Left-hand sides that unify only through an infinite type (`F a a` and
+/// `F b [b]`) are not compatible — GHC's unifier answers "maybe apart"
+/// there, because a family can produce such a type.
+fn tf_compatible(earlier: &(Vec<Ty>, Ty), later: &(Vec<Ty>, Ty)) -> bool {
+    if earlier.0.len() != later.0.len() {
+        return false;
+    }
+    let side = |eq: &(Vec<Ty>, Ty), prefix: &str| {
+        (
+            Ty::Tuple(eq.0.iter().map(|p| tf_rename_vars(p, prefix)).collect()),
+            tf_rename_vars(&eq.1, prefix),
+        )
+    };
+    // A pattern's multiplicity variable is rigid as lowered; here it is
+    // one more thing the unifier may bind.
+    let side = |eq: &(Vec<Ty>, Ty), prefix: &str| {
+        let (lhs, rhs) = side(eq, prefix);
+        (tf_flex_mults(&lhs), tf_flex_mults(&rhs))
+    };
+    let (lhs1, rhs1) = side(earlier, "__tfc1_");
+    let (lhs2, rhs2) = side(later, "__tfc2_");
+    match unify_inner(&lhs1, &lhs2, &TyFamilies::new()) {
+        Ok(s) => rhs1.apply_subst(&s) == rhs2.apply_subst(&s),
+        Err(DiagnosticKind::OccursCheck(..)) => false,
+        Err(_) => true,
+    }
+}
+
+/// `ty` with every rigid multiplicity variable made a flexible one.
+fn tf_flex_mults(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Arrow(a, b, m) => {
+            let m = match m {
+                Mult::Rigid(id) => Mult::Var(*id),
+                other => *other,
+            };
+            Ty::arrow_m(tf_flex_mults(a), tf_flex_mults(b), m)
+        }
+        Ty::App(f, a) => Ty::App(Box::new(tf_flex_mults(f)), Box::new(tf_flex_mults(a))),
+        Ty::List(e) => Ty::list(tf_flex_mults(e)),
+        Ty::IO(e) => Ty::io(tf_flex_mults(e)),
+        Ty::LuaIO(s, e) => Ty::lua_io(s.clone(), tf_flex_mults(e)),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(tf_flex_mults).collect()),
+        Ty::Forall(v, inner) => Ty::Forall(v.clone(), Box::new(tf_flex_mults(inner))),
+        _ => ty.clone(),
+    }
+}
+
+/// The outcome of one reduction attempt on a saturated family application.
+enum TfStep {
+    /// Equation fired; the reduct.
+    Reduced(Ty),
+    /// Every equation is apart from the arguments: no instantiation of
+    /// their variables can ever make one apply.
+    NoEquation,
+    /// The application does not reduce NOW: the equation at index `by`
+    /// neither matches the arguments nor is apart from them. `matched` is
+    /// the later equation the arguments do match, when there is one — it
+    /// may not fire while `by` could still apply.
+    Blocked { matched: Option<usize>, by: usize },
+}
+
+/// One reduction attempt of the family `name` on exactly its arity of
+/// arguments.
 ///
 /// GHC closed-family semantics: equations are tried top-to-bottom, and the
 /// first whose pattern MATCHES fires only if the argument is *apart* from
-/// every earlier equation's pattern — i.e. no substitution of the argument's
-/// variables could make an earlier equation apply. A symbolic argument that
-/// merely fails to match an earlier, more specific clause (`IsZero n` against
-/// `IsZero 'Z`) is NOT apart from it, so the application stays STUCK instead
-/// of wrongly committing to the catch-all. For ground arguments matching and
+/// every earlier equation it is not compatible with (`tf_compatible`) —
+/// i.e. no substitution of the argument's variables could make such an
+/// equation apply. A symbolic argument that merely fails to match an
+/// earlier, more specific clause (`IsZero n` against `IsZero 'Z`) is NOT
+/// apart from it, so the application stays STUCK instead of wrongly
+/// committing to the catch-all. For ground arguments matching and
 /// unifiability coincide, so ground reductions are unchanged.
-fn tf_reduce_head(ty: &Ty, fams: &TyFamilies) -> Option<Ty> {
-    let (head, args) = peel_app(ty);
-    let Ty::Con(name) = head else { return None };
-    let equations = fams.get(name)?;
+fn tf_step(name: &str, args: &[&Ty], fams: &TyFamilies) -> TfStep {
+    let Some(equations) = fams.get(name) else { return TfStep::NoEquation };
+    let not_apart = |pats: &[Ty]| {
+        let mut ubinds: HashMap<String, Ty> = HashMap::new();
+        pats.len() == args.len()
+            && pats.iter().zip(args).all(|(p, a)| {
+                tf_maybe_unifiable(&tf_rename_pat_vars(p), a, &mut ubinds, fams)
+            })
+    };
     for (i, (pats, result)) in equations.iter().enumerate() {
         if pats.len() != args.len() {
             continue;
         }
         let mut binds: HashMap<String, Ty> = HashMap::new();
-        if pats.iter().zip(&args).all(|(p, a)| tf_match(p, a, &mut binds)) {
-            // Apartness against every EARLIER equation: if some earlier
-            // pattern could still come to match the argument under a
-            // substitution, this clause must not fire — stuck.
-            for (ppats, _) in &equations[..i] {
-                if ppats.len() != args.len() {
-                    continue;
-                }
-                let mut ubinds: HashMap<String, Ty> = HashMap::new();
-                if ppats.iter().zip(&args).all(|(p, a)| {
-                    tf_maybe_unifiable(&tf_rename_pat_vars(p), a, &mut ubinds, fams)
-                }) {
-                    return None;
+        if pats.iter().zip(args).all(|(p, a)| tf_match(p, a, &mut binds)) {
+            for (j, (ppats, _)) in equations[..i].iter().enumerate() {
+                if !fams.compatible(name, i, j) && not_apart(ppats) {
+                    return TfStep::Blocked { matched: Some(i), by: j };
                 }
             }
-            return Some(tf_subst(result, &binds));
+            return TfStep::Reduced(tf_subst(result, &binds));
         }
     }
-    None
+    match equations.iter().position(|(pats, _)| not_apart(pats)) {
+        Some(by) => TfStep::Blocked { matched: None, by },
+        None => TfStep::NoEquation,
+    }
+}
+
+/// `ty` as a family applied to its arity of arguments, and the arguments
+/// beyond it: `(family, its arguments, the rest)`. `None` when `ty` is not
+/// headed by a family or has fewer arguments than the family takes (an
+/// unsaturated application is rejected where it is written).
+fn tf_saturated<'a>(ty: &'a Ty, fams: &TyFamilies) -> Option<(&'a str, Vec<&'a Ty>, Vec<&'a Ty>)> {
+    let (head, mut args) = peel_app(ty);
+    let Ty::Con(name) = head else { return None };
+    if !fams.contains(name) {
+        return None;
+    }
+    let arity = fams.arity_of(name);
+    if args.len() < arity {
+        return None;
+    }
+    let extra = args.split_off(arity);
+    Some((name.as_str(), args, extra))
+}
+
+/// Try to reduce ONE outermost step of a family application. Returns the
+/// reduced type, or `None` when `ty` is not a (saturated) family application
+/// or is stuck (`tf_step`). A family that reduces to a type constructor
+/// may be applied to more arguments than it takes (`Head (Maybe Int) Bool`
+/// with `Head (f a) = f`): the reduct is applied to the rest.
+fn tf_reduce_head(ty: &Ty, fams: &TyFamilies) -> Option<Ty> {
+    let (name, args, extra) = tf_saturated(ty, fams)?;
+    match tf_step(name, &args, fams) {
+        TfStep::Reduced(reduct) => {
+            Some(extra.into_iter().fold(reduct, |f, a| Ty::app(f, a.clone())))
+        }
+        TfStep::NoEquation | TfStep::Blocked { .. } => None,
+    }
+}
+
+/// Why the first unreduced family application in `ty` does not reduce, as
+/// a sentence for a diagnostic note; `None` when `ty` holds no family
+/// application. `ty` is taken in normal form (what `reduce_type_families`
+/// returns). The innermost application is explained: an outer one waits on
+/// it.
+pub fn family_stuck_note(ty: &Ty, fams: &TyFamilies) -> Option<String> {
+    let app = tf_innermost_app(ty, fams)?;
+    let (name, args, _extra) = tf_saturated(app, fams)?;
+    // The family applied to its own arguments, without the rest.
+    let core = tf_core_app(name, &args);
+    let equations = fams.get(name)?;
+    let lhs = |i: usize| {
+        let eq = &equations[i];
+        eq.0.iter().fold(Ty::Con(name.to_string()), |f, p| Ty::App(Box::new(f), Box::new(tf_show_pattern(p))))
+    };
+    // What the application waits on: its type variables (a rigid signature
+    // variable is a skolem while its body is checked).
+    let mut unknown: Vec<String> = Vec::new();
+    for v in core.free_vars() {
+        let shown = tf_show_var(&v.name);
+        if !unknown.contains(&shown) {
+            unknown.push(shown);
+        }
+    }
+    let mut skolems: Vec<(String, u32)> = Vec::new();
+    core.collect_skolems(&mut skolems);
+    for (n, _) in skolems {
+        if !unknown.contains(&n) {
+            unknown.push(n);
+        }
+    }
+    let waits_on = match unknown.len() {
+        0 => None,
+        1 => Some(format!("the type variable '{}'", unknown[0])),
+        _ => Some(format!(
+            "the type variables {}",
+            unknown.iter().map(|n| format!("'{}'", n)).collect::<Vec<_>>().join(", ")
+        )),
+    };
+    Some(match tf_step(name, &args, fams) {
+        TfStep::Reduced(_) => return None,
+        TfStep::NoEquation => {
+            if equations.is_empty() {
+                format!(
+                    "the type family application '{}' can never reduce: the type family '{}' has no equations",
+                    core, name
+                )
+            } else {
+                format!(
+                    "the type family application '{}' can never reduce: no equation of the closed type family '{}' matches it (its equations are for {}), and nothing else can ever give it a meaning",
+                    core,
+                    name,
+                    {
+                        // A family can have an equation per type of the
+                        // program (`Rep`, one per derived `Generic`): name
+                        // a few.
+                        const SHOWN: usize = 4;
+                        let mut listed: Vec<String> = (0..equations.len().min(SHOWN))
+                            .map(|i| format!("'{}'", lhs(i)))
+                            .collect();
+                        if equations.len() > SHOWN {
+                            listed.push(format!("{} more", equations.len() - SHOWN));
+                        }
+                        listed.join(", ")
+                    }
+                )
+            }
+        }
+        TfStep::Blocked { matched, by } => match (waits_on, matched) {
+            (Some(w), Some(i)) => format!(
+                "the type family application '{}' does not reduce: it matches the equation for '{}', but a closed type family takes the FIRST equation that applies, and the earlier equation for '{}' would apply instead for some choice of {} — so which type this is stays undecided",
+                core, lhs(i), lhs(by), w
+            ),
+            (Some(w), None) => format!(
+                "the type family application '{}' does not reduce: which equation of '{}' applies (the one for '{}' could) depends on {}, which is not known here",
+                core, name, lhs(by), w
+            ),
+            // No type variable is unknown, and still an equation neither
+            // matches nor is ruled out: an arrow whose multiplicity
+            // inference has not decided.
+            (None, _) => format!(
+                "the type family application '{}' does not reduce: whether the equation for '{}' applies depends on the multiplicity of a function type in it, which is not known here",
+                core, lhs(by)
+            ),
+        },
+    })
+}
+
+/// The first innermost family application in `ty`: one none of whose
+/// arguments holds another.
+fn tf_innermost_app<'a>(ty: &'a Ty, fams: &TyFamilies) -> Option<&'a Ty> {
+    let inner = match ty {
+        Ty::App(f, a) => tf_innermost_app(a, fams).or_else(|| tf_innermost_app(f, fams)),
+        Ty::Arrow(a, b, _) => tf_innermost_app(a, fams).or_else(|| tf_innermost_app(b, fams)),
+        Ty::List(e) | Ty::IO(e) | Ty::LuaIO(_, e) | Ty::Forall(_, e) => tf_innermost_app(e, fams),
+        Ty::Tuple(es) => es.iter().find_map(|e| tf_innermost_app(e, fams)),
+        Ty::Con(_) | Ty::Var(_) | Ty::Unit | Ty::Skolem(..) | Ty::Promoted(_) => None,
+    };
+    inner.or_else(|| tf_saturated(ty, fams).map(|_| ty))
+}
+
+/// The family `name` applied to exactly `args`.
+fn tf_core_app(name: &str, args: &[&Ty]) -> Ty {
+    args.iter().fold(Ty::Con(name.to_string()), |f, a| Ty::App(Box::new(f), Box::new((*a).clone())))
+}
+
+/// The first unreduced family application in `ty` (in normal form), as
+/// the family applied to its own arguments. `None` when there is none.
+pub fn stuck_family_application(ty: &Ty, fams: &TyFamilies) -> Option<Ty> {
+    let app = tf_innermost_app(ty, fams)?;
+    let (name, args, _extra) = tf_saturated(app, fams)?;
+    Some(tf_core_app(name, &args))
+}
+
+/// A wildcard of a family pattern is a variable with a parser-made name
+/// (`ast::MINT` in it); show it as the `_` the source wrote.
+fn tf_show_var(name: &str) -> String {
+    if name.contains(crate::ast::MINT) { "_".to_string() } else { name.to_string() }
+}
+
+/// An equation pattern for display: wildcards as `_`.
+fn tf_show_pattern(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Var(v) => Ty::Var(TyVar { name: tf_show_var(&v.name), id: v.id }),
+        Ty::App(f, a) => Ty::App(Box::new(tf_show_pattern(f)), Box::new(tf_show_pattern(a))),
+        Ty::Arrow(a, b, m) => Ty::arrow_m(tf_show_pattern(a), tf_show_pattern(b), *m),
+        Ty::List(e) => Ty::list(tf_show_pattern(e)),
+        Ty::IO(e) => Ty::io(tf_show_pattern(e)),
+        Ty::LuaIO(s, e) => Ty::lua_io(s.clone(), tf_show_pattern(e)),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(tf_show_pattern).collect()),
+        Ty::Forall(v, inner) => Ty::Forall(v.clone(), Box::new(tf_show_pattern(inner))),
+        _ => ty.clone(),
+    }
 }
 
 /// Normalize the SUB-TERMS of `ty` (recursively) without touching `ty`'s own
@@ -1408,6 +1885,18 @@ pub fn reduce_type_families(ty: &Ty, fams: &TyFamilies) -> Result<Ty, Diagnostic
     }
     let mut fuel = TF_FUEL;
     tf_normalize(ty, fams, &mut fuel)
+}
+
+/// Does `ty` name a type family anywhere? (A type that does not is its own
+/// normal form.)
+pub fn mentions_type_family(ty: &Ty, fams: &TyFamilies) -> bool {
+    match ty {
+        Ty::Con(name) => fams.contains(name),
+        Ty::Var(_) | Ty::Unit | Ty::Skolem(..) | Ty::Promoted(_) => false,
+        Ty::App(a, b) | Ty::Arrow(a, b, _) => mentions_type_family(a, fams) || mentions_type_family(b, fams),
+        Ty::List(e) | Ty::IO(e) | Ty::LuaIO(_, e) | Ty::Forall(_, e) => mentions_type_family(e, fams),
+        Ty::Tuple(es) => es.iter().any(|e| mentions_type_family(e, fams)),
+    }
 }
 
 /// Unification with no type families in scope — the fast path used by

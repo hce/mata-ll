@@ -44,6 +44,115 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A class constraint at a type-family application is solved by a given
+  or by nothing** (accepted programs GHC rejects, one of them an internal
+  compiler error; miscompiled calls of functions hidden behind a family
+  application; review id U4). `type family F a where F Int = Bool`, `x ::
+  F String`, `x = 5`, `show (x, 1 :: Int)` is GHC's "No instance for 'Num
+  (F String)'" and "No instance for 'Show (F String)'"; `f :: a -> F a ->
+  String; f _ y = show y` is "No instance for 'Show (F a)' arising from a
+  use of 'show'". mata-ll accepted the second, and `show` on a field of
+  type `F a` under an existential constructor was "Internal compiler
+  error: type-erased 'show' applied at concrete type 'F a'". Instance
+  resolution answered "deferred" for an application that does not reduce
+  — the answer it gives a type variable, which the enclosing context
+  discharges — and nothing ever came back to it. The step now has an
+  answer of its own for a constraint no instance decides (`Stuck`: an
+  unreduced family application, and a type variable applied to arguments,
+  where `g :: f a -> String; g x = show x` was accepted the same way):
+  only a constraint the enclosing signature declares at exactly that type
+  provides it (`f :: Show (F a) => …`; `Ord (F a)` gives `Eq (F a)`), a
+  caller owes that constraint at the type it calls the function at — a
+  constraint at a compound type used to emit no wanted at a use at all,
+  and a use standing above the function's definition in the module
+  emitted none for any constraint — and every other one is "No instance
+  for 'Show (F a)'" with the reason the application does not reduce: no
+  equation of the closed family matches it and none ever can, which
+  equation applies depends on a named type variable, or it matches an
+  equation an earlier one could still claim. A deriving clause over a
+  field of such a type is rejected at the clause (GHC: "No instance for
+  'Show (F a)' arising from the first field of 'T'"), and a family
+  application in an instance head is rejected instead of being reduced
+  and the instance declared for the reduct (GHC: "Illegal type synonym
+  family application in instance"). What the checker hands on is in
+  family-normal form: every type of the typed tree is reduced after the
+  final substitution, and again in the monomorphizer after each copy's
+  (`a := Int` turns the stuck `Fn a` into `Int -> Int`), and an instance
+  method's type is the class signature's reduced at the instance
+  (`instance C Int where m x y = …` under `m :: a -> Fn a` was "The
+  equation for 'm' has 2 arguments, but its type 'Int -> Fn Int' has only
+  one"). That closes the miscompile behind the question the arrow-shape
+  work left open: `two :: a -> (a -> Fn a) -> [Fn a]` at `a := Int`, with
+  `Fn Int = Int -> Int`, called its two-parameter argument with one
+  ("attempt to perform arithmetic on a nil value"), because the copy for
+  `Int` still read `Fn Int` as a type without an arrow. A shared copy
+  (compiled with the variable unknown) cannot serve such a use at all, so
+  the use takes the copy at its type (`family_widening`); the
+  monomorphizer's declared-type matcher no longer binds a variable through
+  a family application, where it took whatever stood in the same place of
+  the reduct. A class method whose result is such an application
+  (`class C a where m :: a -> Fn a`) is read from a dictionary by code
+  that sees only the arrows the signature shows; a dictionary now holds
+  the method behind an adapter of that arity (`family_arity_adapter`,
+  and the same in an instance's dictionary form), so the method works
+  through a dictionary whichever way the instance spells it. Two programs GHC runs have no copy
+  that could serve them and are compile errors instead of wrong calls
+  (HASKDIFF, "Closed type families"): a polymorphic recursion whose
+  family application is a function type at every level, and the same
+  function under a class context. Both compiled before and failed at run
+  time.
+- **A type-family equation matches exactly the types GHC's matches**
+  (rejected programs GHC accepts, and equations that silently never
+  matched; review id U14). `type family Arg f where Arg (a -> b) = a`,
+  `x :: Arg (Int -> Bool)`, `x = 5`: "Cannot unify 'Int' with 'Arg (Int ->
+  Bool)'"; GHC reduces it. The matcher had no arm for a function type and
+  answered "no match" for every pattern form it did not know. It has one
+  per monotype now: a function type matches a function type of the same
+  multiplicity (`a -> b` and `a %1 -> b` are different patterns, as in
+  GHC), an application `f a` matches a constructor application, a list and
+  an action, a wildcard `_` is a pattern (it was a parse error), and an
+  application with more arguments than the family takes applies the reduct
+  to the rest (`Head (Maybe Int) Bool` with `Head (f a) = f`). A later
+  equation fires on an argument that is not apart from an earlier one when
+  the two are compatible — they give the same result wherever both apply
+  (`And 'True b = b; And a 'True = a`: `And x 'True` is `x`) — which is
+  GHC's rule and was a false "stuck". The application view is GHC's all
+  the way: `f a` also matches a tuple and a function type (`(Int, Bool)`
+  is `(,) Int` applied to `Bool`, `Int -> Bool` is `(->) Int` applied to
+  `Bool`), and a multiplicity variable on a pattern's arrow (`F (a %m ->
+  b)`) matches either arrow and can be used in the result. What GHC
+  rejects in an equation is rejected at the declaration with the reason:
+  a family application or a `forall` in a pattern, a pattern count that
+  is not the family's parameter count (it was a kind error about "the
+  family's result"), a result variable no pattern binds, a wildcard as a
+  result.
+- **A kind conflict is reported at the declaration that uses the type**
+  (a kind error at the wrong declaration; review id U21). `data Q = Q (P
+  Maybe)` written above `data P a = P a`: the error was "'a' has kind Type
+  -> Type … but it is used here where a complete type is required — in
+  the definition of data type 'P'"; GHC reports `Q` ("Expecting one more
+  argument to 'Maybe' … In the definition of data constructor 'Q'").
+  `class Sup t => Sub t where sub :: t Int -> Int` above `class Sup t
+  where sup :: t -> Int` was reported at `sup`; GHC reports `Sub`. Kinds
+  are solved for all declarations together, the first-solved kind wins a
+  disagreement, and the declarations were walked in source order. They
+  are walked in dependency order now (a declaration after the declared
+  types it mentions, a class after its superclasses; Haskell 2010's
+  dependency groups), so a type's own body decides its kind before a
+  declaration that uses it is looked at. Nothing else changes: the
+  substitution is still one for the whole program, so a parameter its own
+  declaration leaves open still takes the kind a later declaration uses
+  it at (`data Tagged a = Tagged Int` with `type Warm = Tagged 'Red`,
+  `data P a = P` with `data Q = Q (P Maybe)`, a method-less `class Mark t`
+  under `class Mark t => Shaped t where shape :: t Int -> Int` — pinned
+  by the GHC-goldened `kind_fixed_by_later_use`), and every program that
+  compiled before compiles. The review's own program — the two
+  declarations above plus `f :: P Int -> Int` — is rejected at `f`'s
+  signature as before: GHC2021 accepts it by making `P` kind-polymorphic
+  (`PolyKinds`), which mata-ll does not have (HASKDIFF, "Kinds are
+  inferred", lists these programs). A kind error at a parameter that no
+  declaration fixes, used at another kind in a signature or an instance
+  head, now says that GHC accepts the program.
 - **Every `Ord` instance has GHC's methods, call for call** (wrong
   results where an order is not total or an instance is written
   inconsistently; review id U2, queue note Q78). `data W = W Number

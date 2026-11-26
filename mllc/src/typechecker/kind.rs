@@ -14,14 +14,18 @@
 //!
 //! * INFERENCE (silent): `infer_declared_kinds` runs before pass 1 of
 //!   `check_module` and computes the kind of every data type, newtype, type
-//!   alias and type family in the merged module, handling mutual recursion by
-//!   solving all their constraints against one shared substitution.
-//!   `infer_class_kinds` (pass 1b) does the same for class declarations: it
-//!   infers every class's type-variable kind together, from how the variable
-//!   is used in the method signatures (in
+//!   alias and type family in the merged module, solving all their
+//!   constraints against one shared substitution (mutual recursion, and a
+//!   parameter whose kind only another declaration's use determines) and
+//!   walking them in dependency order (`dependency_groups`), so that where
+//!   two declarations disagree the one that is used keeps its kind and the
+//!   one that uses it is reported.
+//!   `infer_class_kinds` (pass 1b) does the same for class declarations,
+//!   superclasses first: a class variable's kind comes from how the
+//!   variable is used in the method signatures (in
 //!   `class Foldable t where foldr :: (a -> b -> b) -> b -> t a -> b`, the
 //!   use `t a` at a complete-type position forces `t : Type -> Type` — no
-//!   annotation needed) AND from superclass agreement, order-independently.
+//!   annotation needed) and from superclass agreement.
 //!   Failures are NOT reported here; the checking walk below re-finds them
 //!   with the final kinds and better context.
 //!
@@ -169,6 +173,22 @@ impl KindCtx {
     }
 }
 
+/// The note of a kind error at a parameter whose kind was defaulted
+/// (`Checker::defaulted_kind_params`): why it is `Type`, and that this is
+/// where mata-ll and GHC part.
+fn defaulted_kind_note(what: &str) -> String {
+    format!(
+        "no declaration of the program uses {} at a particular kind, so its kind is Type, \
+         and a use outside the declarations (a signature, an instance head, an ascription) \
+         does not change it. GHC accepts this program: with PolyKinds, which GHC2021 turns \
+         on, it makes such a parameter kind-polymorphic, and mata-ll has no kind \
+         polymorphism. Use the parameter at the kind you mean in a declaration — a field, a \
+         method signature, a GADT constructor's result type, a type synonym — and every use \
+         has that one kind.",
+        what
+    )
+}
+
 /// Peel parentheses off a type, for shape tests on what the user wrote.
 fn strip_paren(ty: &Type) -> &Type {
     match ty {
@@ -278,6 +298,20 @@ impl Checker {
                                 },
                                 ctx.to_string(),
                             );
+                            // The argument's position in the spine of the
+                            // type it is applied to.
+                            let mut head = strip_paren(f);
+                            let mut index = 0;
+                            while let Type::App(inner, _) = head {
+                                head = strip_paren(inner);
+                                index += 1;
+                            }
+                            if let Type::Con(name) = head
+                                && self.defaulted_kind_params.contains(&(name.clone(), index))
+                                && let Some(diag) = self.errors.last_mut()
+                            {
+                                diag.notes.push(defaulted_kind_note(&format!("this parameter of '{}'", name)));
+                            }
                         }
                         *res
                     }
@@ -508,8 +542,8 @@ impl Checker {
         }
         match head {
             Type::Con(name) => {
-                if let Some(eqs) = self.type_families.get(name) {
-                    let arity = eqs.first().map(|e| e.args.len()).unwrap_or(0);
+                if self.type_families.contains_key(name) {
+                    let arity = self.type_family_arity.get(name).copied().unwrap_or(0);
                     if nargs < arity {
                         let name = name.clone();
                         self.push_error_ctx(
@@ -632,6 +666,12 @@ impl Checker {
                     },
                     ctx.clone(),
                 );
+                if self.defaulted_class_kinds.contains(class_name)
+                    && let Some(diag) = self.errors.last_mut()
+                {
+                    diag.notes.push(defaulted_kind_note(&format!(
+                        "the type variable of class '{}'", class_name)));
+                }
             }
         }
         // The context shares the head's variable scope: in
@@ -668,7 +708,13 @@ impl Checker {
     /// the library's ill-formed definition.
     pub(super) fn check_family_kinds(&mut self, name: &str, equations: &[TypeFamilyEq], ctx: &str) {
         let family_kind = self.kinds.get(name).cloned().unwrap_or(Kind::Type);
+        let arity = self.type_family_arity.get(name).copied().unwrap_or(0);
         for eq in equations {
+            // An equation with the wrong number of patterns has no kind to
+            // check against; `check_family_equations` reports it.
+            if eq.args.len() != arity {
+                continue;
+            }
             let mut kctx = KindCtx::new(true);
             let mut kind = family_kind.clone();
             for arg in &eq.args {
@@ -708,6 +754,239 @@ impl Checker {
         }
     }
 
+    /// The first type-family application written in `ty` (as source text),
+    /// if there is one. A family application is not a type of its own — it
+    /// stands for whatever it reduces to — so the places that need a type
+    /// with a fixed structure (an equation's pattern, an instance head)
+    /// refuse one.
+    pub(super) fn family_application_in(&self, ty: &Type) -> Option<String> {
+        let mut head = strip_paren(ty);
+        let mut args: Vec<&Type> = Vec::new();
+        while let Type::App(f, a) = head {
+            args.push(a);
+            head = strip_paren(f);
+        }
+        if let Type::Con(name) = head
+            && self.type_families.contains_key(name)
+        {
+            return Some(show_ast_type(ty));
+        }
+        if let Some(found) = args.iter().rev().find_map(|a| self.family_application_in(a)) {
+            return Some(found);
+        }
+        match head {
+            Type::Arrow(a, b, _) => self.family_application_in(a).or_else(|| self.family_application_in(b)),
+            Type::List(a) | Type::IO(a) => self.family_application_in(a),
+            Type::ScopedLuaIO { inner, .. } | Type::Forall { inner, .. } => self.family_application_in(inner),
+            Type::Constrained { ty, .. } => self.family_application_in(ty),
+            Type::Tuple(elems) => elems.iter().find_map(|e| self.family_application_in(e)),
+            _ => None,
+        }
+    }
+
+    /// Check the SHAPE of a type family's equations, at the declaration:
+    /// what GHC checks there, so that an equation the matcher could never
+    /// honour is an error where it is written and not a family application
+    /// that silently stays unreduced at some use.
+    ///
+    ///   * every equation has exactly as many patterns as the family has
+    ///     parameters (GHC: "Number of parameters must match family
+    ///     declaration");
+    ///   * a pattern is a monotype without a type-family application
+    ///     (GHC: "Illegal type synonym family application") and without a
+    ///     `forall` (GHC: "Illegal polymorphic type"): matching is
+    ///     structural, and neither has a structure to match;
+    ///   * every type variable of the result is bound by a pattern (GHC:
+    ///     "Not in scope: type variable").
+    pub(super) fn check_family_equations(&mut self, name: &str, equations: &[TypeFamilyEq], ctx: &str) {
+        fn show_pattern(t: &Type) -> String {
+            // A wildcard is a variable under a parser-made name.
+            fn unmint(s: String) -> String {
+                let mut out = String::with_capacity(s.len());
+                let mut chars = s.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '_' && chars.peek() == Some(&crate::ast::MINT) {
+                        out.push('_');
+                        chars.next();
+                        while chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+                            chars.next();
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+            let shown = show_ast_type(t);
+            unmint(match strip_paren(t) {
+                Type::App(..) | Type::Arrow(..) | Type::Forall { .. } | Type::IO(_)
+                | Type::ScopedLuaIO { .. } | Type::Constrained { .. } => format!("({})", shown),
+                _ => shown,
+            })
+        }
+        fn pattern_vars(t: &Type, out: &mut HashSet<String>) {
+            match t {
+                Type::Var(v) => { out.insert(v.clone()); }
+                // A multiplicity variable is recorded with its `%`.
+                Type::Arrow(a, b, m) => {
+                    if let MultAnn::Var(mult) = m {
+                        out.insert(format!("%{}", mult));
+                    }
+                    pattern_vars(a, out);
+                    pattern_vars(b, out);
+                }
+                Type::App(a, b) => { pattern_vars(a, out); pattern_vars(b, out); }
+                Type::List(a) | Type::IO(a) | Type::Paren(a) => pattern_vars(a, out),
+                Type::ScopedLuaIO { scope_var, inner } => { out.insert(scope_var.clone()); pattern_vars(inner, out); }
+                Type::Forall { inner, .. } | Type::Constrained { ty: inner, .. } => pattern_vars(inner, out),
+                Type::Tuple(es) => es.iter().for_each(|e| pattern_vars(e, out)),
+                _ => {}
+            }
+        }
+        // The free type variables of a result, in order of appearance.
+        fn result_vars(t: &Type, bound: &mut Vec<String>, out: &mut Vec<String>) {
+            match t {
+                Type::Var(v) => {
+                    if !bound.contains(v) && !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                }
+                Type::Arrow(a, b, m) => {
+                    if let MultAnn::Var(mult) = m {
+                        let key = format!("%{}", mult);
+                        if !out.contains(&key) {
+                            out.push(key);
+                        }
+                    }
+                    result_vars(a, bound, out);
+                    result_vars(b, bound, out);
+                }
+                Type::App(a, b) => { result_vars(a, bound, out); result_vars(b, bound, out); }
+                Type::List(a) | Type::IO(a) | Type::Paren(a) => result_vars(a, bound, out),
+                Type::ScopedLuaIO { scope_var, inner } => {
+                    result_vars(&Type::Var(scope_var.clone()), bound, out);
+                    result_vars(inner, bound, out);
+                }
+                Type::Forall { var, inner } => {
+                    bound.push(var.clone());
+                    result_vars(inner, bound, out);
+                    bound.pop();
+                }
+                Type::Constrained { ty, .. } => result_vars(ty, bound, out),
+                Type::Tuple(es) => es.iter().for_each(|e| result_vars(e, bound, out)),
+                Type::LuaPure { result, .. } | Type::LuaIO { result, .. } | Type::LuaIterator { result, .. }
+                | Type::LuaTry { result, .. } | Type::LuaCatch { result, .. } | Type::LuaIOCatch { result, .. } =>
+                    result_vars(result, bound, out),
+                _ => {}
+            }
+        }
+        // The first part of a pattern that is no pattern: (what, why).
+        fn not_a_pattern(t: &Type) -> Option<(String, &'static str)> {
+            match t {
+                Type::Forall { .. } => Some((
+                    show_ast_type(t),
+                    "a quantified type has no structure for an argument to be matched against; \
+                     GHC rejects this too (\"Illegal polymorphic type\")",
+                )),
+                Type::Constrained { .. } => Some((
+                    show_ast_type(t),
+                    "a class context is not part of a type's structure, so there is nothing \
+                     for an argument to be matched against",
+                )),
+                Type::LuaPure { .. } | Type::LuaIO { .. } | Type::LuaIterator { .. }
+                | Type::LuaTry { .. } | Type::LuaCatch { .. } | Type::LuaIOCatch { .. } => Some((
+                    show_ast_type(t),
+                    "an FFI form describes how a foreign value is called, not a type an \
+                     argument can be matched against",
+                )),
+                Type::Arrow(a, b, _) => not_a_pattern(a).or_else(|| not_a_pattern(b)),
+                Type::App(a, b) => not_a_pattern(a).or_else(|| not_a_pattern(b)),
+                Type::List(a) | Type::IO(a) | Type::Paren(a) => not_a_pattern(a),
+                Type::ScopedLuaIO { inner, .. } => not_a_pattern(inner),
+                Type::Tuple(es) => es.iter().find_map(not_a_pattern),
+                _ => None,
+            }
+        }
+        let arity = self.type_family_arity.get(name).copied().unwrap_or(0);
+        let plural = |n: usize, word: &str| format!("{} {}{}", n, word, if n == 1 { "" } else { "s" });
+        for eq in equations {
+            let lhs = std::iter::once(name.to_string())
+                .chain(eq.args.iter().map(show_pattern))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if eq.args.len() != arity {
+                self.push_error_ctx_note(
+                    DiagnosticKind::Other(format!(
+                        "The equation '{} = …' has {}, but the type family '{}' takes {}",
+                        lhs,
+                        plural(eq.args.len(), "argument pattern"),
+                        name,
+                        plural(arity, "argument"),
+                    )),
+                    ctx.to_string(),
+                    "a type family is a function of exactly the parameters its declaration \
+                     names, and an application is reduced by matching ALL of its arguments \
+                     against one equation — an equation with a different number of patterns \
+                     could never be matched. GHC rejects this too (\"Number of parameters \
+                     must match family declaration\")".to_string(),
+                );
+                continue;
+            }
+            for arg in &eq.args {
+                if let Some(app) = self.family_application_in(arg) {
+                    self.push_error_ctx_note(
+                        DiagnosticKind::Other(format!(
+                            "Illegal type family application '{}' in a pattern of the equation '{} = …'",
+                            app, lhs
+                        )),
+                        ctx.to_string(),
+                        "an equation's patterns are matched structurally against the argument \
+                         types — constructor against constructor — and a type family \
+                         application has no constructor of its own: it is whatever it reduces \
+                         to. Write the pattern as a type variable, or as the type the \
+                         application stands for. GHC rejects this too (\"Illegal type synonym \
+                         family application\")".to_string(),
+                    );
+                }
+                if let Some((what, why)) = not_a_pattern(arg) {
+                    self.push_error_ctx_note(
+                        DiagnosticKind::Other(format!(
+                            "'{}' cannot be a pattern of the equation '{} = …'",
+                            what, lhs
+                        )),
+                        ctx.to_string(),
+                        why.to_string(),
+                    );
+                }
+            }
+            let mut bound: HashSet<String> = HashSet::new();
+            for arg in &eq.args {
+                pattern_vars(arg, &mut bound);
+            }
+            let mut free: Vec<String> = Vec::new();
+            result_vars(&eq.result, &mut Vec::new(), &mut free);
+            for v in free.into_iter().filter(|v| !bound.contains(v)) {
+                self.push_error_ctx_note(
+                    DiagnosticKind::Other(match v.strip_prefix('%') {
+                        Some(mult) => format!(
+                            "Not in scope: multiplicity variable '{}' in the result of the equation '{} = …'",
+                            mult, lhs
+                        ),
+                        None => format!(
+                            "Not in scope: type variable '{}' in the result of the equation '{} = …'",
+                            v, lhs
+                        ),
+                    }),
+                    ctx.to_string(),
+                    "the result of an equation is built from what its patterns matched, so \
+                     every variable in it must appear in a pattern on the left of '='; \
+                     a variable that appears only on the right has nothing to stand for. GHC \
+                     rejects this too (\"Not in scope: type variable\")".to_string(),
+                );
+            }
+        }
+    }
+
     /// The seed map for a data/newtype/alias declaration's parameters: each
     /// parameter name mapped to the kind the registered constructor kind
     /// gives it (the i-th arrow argument of `kinds[name]`). Falls back to
@@ -728,74 +1007,105 @@ impl Checker {
     }
 
     /// Infer the type-variable kind of EVERY class the module declares —
-    /// BEFORE pass 2 registers them — solving all their constraints against
-    /// one shared substitution so the result does not depend on declaration
-    /// order.
+    /// BEFORE pass 2 registers them — against one substitution, walking
+    /// the classes in dependency order (`dependency_groups`; a class
+    /// depends on its superclasses).
     ///
     /// A class variable's kind is pinned by two things: how the variable is
     /// used in the method signatures (`foldr :: … -> t a -> b` forces
     /// `t : Type -> Type`), and its superclasses (`class Super t => Sub t`
     /// makes Sub's `t` share Super's kind — the constraint applies the same
-    /// variable). The subtle case is a subclass whose OWN methods never pin
-    /// the variable's kind (they may not even mention it), so the kind is
-    /// knowable only through a superclass: if that superclass is declared
-    /// LATER in the module, a naive per-class pass would not yet know its
-    /// kind and would wrongly default the subclass to `Type`. Giving every
-    /// class a provisional kind variable up front and unifying against the
-    /// shared substitution fixes both the forward and backward reference,
-    /// exactly as `infer_declared_kinds` does for data types.
+    /// variable). Every class has a provisional kind variable and all are
+    /// solved together, so a kind is found whichever way it flows: a
+    /// subclass whose own methods never pin its variable takes the kind
+    /// of a superclass declared later, and a method-less `class Mark t`
+    /// takes the kind a subclass uses the variable at (GHC2021 accepts
+    /// that program too, by making `Mark` kind-polymorphic; mata-ll gives
+    /// it the one kind the module uses).
+    ///
+    /// The ORDER of the walk decides only who keeps its kind when two
+    /// declarations disagree, i.e. where the error is. Superclasses first:
+    /// a class is solved from its own methods and its superclasses before
+    /// any class that builds on it, so `class Sup t where sup :: t -> Int`
+    /// keeps `Type` and `class Sup t => Sub t where sub :: t Int -> Int`
+    /// is the ill-kinded declaration — where GHC reports it — also when
+    /// `Sub` stands first in the module. In source order `Sub` was walked
+    /// first and the error surfaced at `sup`.
     ///
     /// Silent by design: a genuinely conflicting class declaration keeps its
     /// first-solved kind here, and the checking walk in pass 2b (seeded with
     /// this result) reports the deviating method where the user can see it.
     pub(super) fn infer_class_kinds(&mut self, decls: &[Decl]) {
-        let mut kctx = KindCtx::new(false);
-
-        // Step 1: a provisional kind variable for every class this module
-        // declares, registered so cross-references (a superclass declared
-        // either before OR after) resolve to the same shared variable.
-        let mut class_kv: HashMap<String, Kind> = HashMap::new();
-        let mut declared: Vec<String> = Vec::new();
-        for decl in decls {
+        let nodes: Vec<&Decl> = decls.iter()
+            .filter(|d| matches!(d, Decl::ClassDecl { .. }))
+            .collect();
+        let mut index_of: HashMap<&str, usize> = HashMap::new();
+        for (i, decl) in nodes.iter().enumerate() {
             if let Decl::ClassDecl { name, .. } = decl {
-                let kv = kctx.fresh();
-                class_kv.insert(name.clone(), kv.clone());
-                self.class_kinds.insert(name.clone(), kv);
-                declared.push(name.clone());
+                index_of.entry(name.as_str()).or_insert(i);
             }
         }
+        let deps: Vec<Vec<usize>> = nodes.iter()
+            .map(|decl| match decl {
+                Decl::ClassDecl { superclasses, .. } => superclasses.iter()
+                    .filter_map(|sup| index_of.get(sup.as_str()).copied())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
 
-        // Step 2: walk every class against the shared substitution.
-        for decl in decls {
-            if let Decl::ClassDecl { name, type_var, superclasses, methods } = decl {
-                let kv = class_kv[name].clone();
-                // A superclass constrains the SAME variable, so their kinds
-                // must agree. Its kind is the provisional variable when the
-                // superclass is declared in this module (order-independent),
-                // otherwise the finalized/builtin kind.
-                for sup in superclasses {
-                    let sk = class_kv.get(sup)
-                        .cloned()
-                        .unwrap_or_else(|| self.class_kind_of(sup));
-                    let _ = kctx.unify(&kv, &sk);
-                }
-                for method in methods {
-                    // Each method signature is its own scope for ITS
-                    // variables, but the class variable's kind is shared
-                    // across all of them and across the superclasses.
-                    let mut seed = HashMap::new();
-                    seed.insert(type_var.to_string(), kv.clone());
-                    kctx.begin_scope(seed);
-                    let mk = self.infer_type_kind(&method.ty, &mut kctx, "");
-                    let _ = kctx.unify(&mk, &Kind::Type);
+        let mut kctx = KindCtx::new(false);
+        let mut class_kv: HashMap<String, Kind> = HashMap::new();
+        for group in dependency_groups(&deps) {
+            // Step 1: a provisional kind variable for every class of the
+            // group, so the members (mutually recursive through their
+            // superclass lists — an error reported elsewhere, but the
+            // walk must not depend on it) resolve to one shared variable.
+            for &i in &group {
+                if let Decl::ClassDecl { name, .. } = nodes[i] {
+                    let kv = kctx.fresh();
+                    class_kv.insert(name.clone(), kv.clone());
+                    self.class_kinds.insert(name.clone(), kv);
                 }
             }
+
+            // Step 2: walk the group's classes against one substitution.
+            for &i in &group {
+                if let Decl::ClassDecl { name, type_var, superclasses, methods } = nodes[i] {
+                    let kv = class_kv[name].clone();
+                    // A superclass constrains the SAME variable, so their
+                    // kinds must agree. Its kind is the provisional variable
+                    // of a class of this module (this group's or an earlier
+                    // one's), otherwise a builtin class's kind.
+                    for sup in superclasses {
+                        let sk = class_kv.get(sup)
+                            .cloned()
+                            .unwrap_or_else(|| self.class_kind_of(sup));
+                        let _ = kctx.unify(&kv, &sk);
+                    }
+                    for method in methods {
+                        // Each method signature is its own scope for ITS
+                        // variables, but the class variable's kind is shared
+                        // across all of them and across the superclasses.
+                        let mut seed = HashMap::new();
+                        seed.insert(type_var.to_string(), kv.clone());
+                        kctx.begin_scope(seed);
+                        let mk = self.infer_type_kind(&method.ty, &mut kctx, "");
+                        let _ = kctx.unify(&mk, &Kind::Type);
+                    }
+                }
+            }
+
         }
 
-        // Step 3: default what nothing constrained and finalize the table.
-        for name in declared {
-            if let Some(kind) = self.class_kinds.get(&name).cloned() {
-                self.class_kinds.insert(name, kctx.default(&kind));
+        // Step 3: default what no class of the module constrained and
+        // finalize the table.
+        for name in class_kv.keys() {
+            if let Some(kind) = self.class_kinds.get(name).cloned() {
+                if matches!(kctx.zonk(&kind), Kind::Var(_)) {
+                    self.defaulted_class_kinds.insert(name.clone());
+                }
+                self.class_kinds.insert(name.clone(), kctx.default(&kind));
             }
         }
     }
@@ -803,168 +1113,366 @@ impl Checker {
     /// Infer the kinds of every data type, newtype, type alias and type
     /// family declared in the module — BEFORE pass 1 registers anything.
     ///
-    /// Every declaration first gets a provisional kind built from fresh kind
+    /// Every declaration gets a provisional kind built from fresh kind
     /// variables (`data T f a` gets `k1 -> k2 -> Type`), registered in
-    /// `self.kinds` so that the constraint walk can look up mutually
-    /// recursive references. Then every field/body/equation is walked against
-    /// one shared substitution, so a use in one declaration can determine a
-    /// parameter kind in another. Finally the still-unconstrained kind
-    /// variables default to Type and the solved kinds replace the
-    /// provisional entries.
+    /// `self.kinds` so the walk can look up references; every
+    /// field/body/equation is walked against ONE substitution, so a use
+    /// in one declaration determines a parameter kind in another; and
+    /// the kind variables no declaration constrained default to `Type`
+    /// at the end. A parameter its own declaration leaves open is thus
+    /// given the kind another declaration uses it at: `data P a = P` with
+    /// `data Q = Q (P Maybe)` makes `P`'s parameter `Type -> Type`, and
+    /// `data Tagged a = Tagged Int` with `type Warm = Tagged 'Red` makes
+    /// it `Color`. GHC2021 accepts those programs through kind
+    /// polymorphism; mata-ll has none, and accepts them as long as the
+    /// declarations agree on one kind.
+    ///
+    /// The declarations are walked in DEPENDENCY order (`dependency_groups`:
+    /// a declaration depends on every declared type it mentions; mutually
+    /// dependent ones form a group and are walked together), not in source
+    /// order. The order changes nothing where all uses agree. Where two
+    /// disagree, the walk keeps the first-solved kind and the checking
+    /// pass reports the other use — and a declaration's own body is a
+    /// better witness of its kind than a declaration that uses it:
+    /// `data Q = Q (P Maybe)` above `data P a = P a` used to make `P`'s
+    /// parameter `Type -> Type` and report the error inside `P`; walked
+    /// after `P`, `Q` is the ill-kinded declaration, which is where GHC
+    /// reports it.
     ///
     /// Silent by design: an ill-kinded declaration keeps its first-solved
     /// kind here, and the checking walks in pass 2b (seeded with these final
     /// kinds) report the conflict where the user can see it.
     pub(super) fn infer_declared_kinds(&mut self, decls: &[Decl]) {
+        let nodes: Vec<&Decl> = decls.iter()
+            .filter(|d| matches!(
+                d,
+                Decl::DataDef { .. } | Decl::NewtypeDef { .. } | Decl::TypeAlias { .. } | Decl::TypeFamily { .. }
+            ))
+            .collect();
+        let mut index_of: HashMap<&str, usize> = HashMap::new();
+        for (i, decl) in nodes.iter().enumerate() {
+            let (Decl::DataDef { name, .. }
+            | Decl::NewtypeDef { name, .. }
+            | Decl::TypeAlias { name, .. }
+            | Decl::TypeFamily { name, .. }) = decl
+            else { continue };
+            index_of.entry(name.as_str()).or_insert(i);
+        }
+        let deps: Vec<Vec<usize>> = nodes.iter()
+            .map(|decl| {
+                let mut refs: Vec<&str> = Vec::new();
+                declared_type_refs(decl, &mut refs);
+                let mut out: Vec<usize> = refs.iter()
+                    .filter_map(|name| index_of.get(name).copied())
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            })
+            .collect();
+
         let mut kctx = KindCtx::new(false);
-
-        // Step 1: provisional kinds for everything this module declares.
         let mut declared: Vec<String> = Vec::new();
-        for decl in decls {
-            match decl {
-                Decl::DataDef { name, type_vars, .. }
-                | Decl::NewtypeDef { name, type_vars, .. } => {
-                    let mut kind = Kind::Type;
-                    for _ in 0..type_vars.len() {
-                        kind = Kind::arrow(kctx.fresh(), kind);
-                    }
-                    self.kinds.insert(name.clone(), kind);
-                    declared.push(name.clone());
-                }
-                Decl::TypeAlias { name, params, .. } => {
-                    // params -> (body kind); the body kind is solved by the
-                    // constraint walk (an alias may abbreviate a constructor).
-                    let mut kind = kctx.fresh();
-                    for _ in 0..params.len() {
-                        kind = Kind::arrow(kctx.fresh(), kind);
-                    }
-                    self.kinds.insert(name.clone(), kind);
-                    declared.push(name.clone());
-                }
-                Decl::TypeFamily { name, params, equations } => {
-                    // Arity comes from the header parameters when present (so an
-                    // equation-less family still gets `k -> … -> Type`), else
-                    // from the first equation's pattern count.
-                    let arity = if !params.is_empty() {
-                        params.len()
-                    } else {
-                        equations.first().map(|eq| eq.args.len()).unwrap_or(0)
-                    };
-                    let mut kind = kctx.fresh();
-                    for _ in 0..arity {
-                        kind = Kind::arrow(kctx.fresh(), kind);
-                    }
-                    self.kinds.insert(name.clone(), kind);
-                    declared.push(name.clone());
-                }
-                _ => {}
+        for group in dependency_groups(&deps) {
+            for &i in &group {
+                self.provisional_declared_kind(nodes[i], &mut kctx, &mut declared);
+            }
+            for &i in &group {
+                self.constrain_declared_kind(nodes[i], &mut kctx);
             }
         }
-
-        // Step 2: walk every declared type against the shared substitution.
-        for decl in decls {
-            match decl {
-                Decl::DataDef { name, type_vars, constructors, .. } => {
-                    for con in constructors {
-                        if let Some(gadt_ty) = &con.gadt_type {
-                            // A GADT signature scopes its own variables (the
-                            // header's parameter names are arity markers);
-                            // the result type's application spine constrains
-                            // the data type's parameter kinds through the
-                            // provisional kind.
-                            kctx.begin_scope(HashMap::new());
-                            let kg = self.infer_type_kind(gadt_ty, &mut kctx, "");
-                            let _ = kctx.unify(&kg, &Kind::Type);
-                            continue;
-                        }
-                        // Ordinary constructor: fields share one scope with
-                        // the data parameters seeded to the provisional
-                        // parameter kinds; existential variables get fresh
-                        // kinds on first use.
-                        kctx.begin_scope(self.param_kind_seed(name, type_vars));
-                        let field_types: Vec<&Type> = match &con.fields {
-                            ConstructorFields::Positional(tys) => tys.iter().collect(),
-                            ConstructorFields::Named(fields) => fields.iter().map(|f| &f.ty).collect(),
-                        };
-                        for ft in field_types {
-                            let kf = self.infer_type_kind(ft, &mut kctx, "");
-                            let _ = kctx.unify(&kf, &Kind::Type);
-                        }
-                    }
-                }
-                Decl::NewtypeDef { name, type_vars, con_name, inner, .. } => {
-                    kctx.begin_scope(self.param_kind_seed(name, type_vars));
-                    // The freely named constructor form (`newtype Rad =
-                    // MkRad Double`, con_name unsettled) kind-checks its
-                    // WRAPPED type only: the unknown one-argument head is
-                    // the constructor, not a type. Mirrors
-                    // resolve_newtype_shorthand, which runs after this pass
-                    // over the kind table this loop's seeding pass filled.
-                    let mut target = inner;
-                    if con_name.is_none() {
-                        let mut head = inner;
-                        let mut args: Vec<&Type> = Vec::new();
-                        while let Type::App(f, a) = head {
-                            args.push(a);
-                            head = f;
-                        }
-                        if let Type::Con(h) = head
-                            && args.len() == 1
-                            && !self.kinds.contains_key(h)
-                            && !self.type_aliases.contains_key(h)
-                            && !self.type_families.contains_key(h)
-                        {
-                            target = args[0];
-                        }
-                    }
-                    let ki = self.infer_type_kind(target, &mut kctx, "");
-                    let _ = kctx.unify(&ki, &Kind::Type);
-                }
-                Decl::TypeAlias { name, params, ty } => {
-                    kctx.begin_scope(self.param_kind_seed(name, params));
-                    let kb = self.infer_type_kind(ty, &mut kctx, "");
-                    // The alias's registered result kind IS its body's kind.
-                    let mut result = self.kinds.get(name).cloned().unwrap_or(Kind::Type);
-                    for _ in 0..params.len() {
-                        result = match result {
-                            Kind::Arrow(_, rest) => *rest,
-                            other => other,
-                        };
-                    }
-                    let _ = kctx.unify(&kb, &result);
-                }
-                Decl::TypeFamily { name, equations, .. } => {
-                    // Each equation constrains the family's argument and
-                    // result kinds; pattern variables are scoped per equation.
-                    let family_kind = self.kinds.get(name).cloned().unwrap_or(Kind::Type);
-                    for eq in equations {
-                        kctx.begin_scope(HashMap::new());
-                        let mut kind = family_kind.clone();
-                        for arg in &eq.args {
-                            let ka = self.infer_type_kind(arg, &mut kctx, "");
-                            if let Kind::Arrow(dom, rest) = kind {
-                                let _ = kctx.unify(&ka, &dom);
-                                kind = *rest;
-                            }
-                        }
-                        let kr = self.infer_type_kind(&eq.result, &mut kctx, "");
-                        let _ = kctx.unify(&kr, &kind);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Step 3: default what nothing constrained and finalize the tables.
-        // An unconstrained parameter (a phantom, never used in a field)
-        // defaults to `Type`, matching GHC without a kind signature — so a
-        // promoted tag of a non-`Type` kind cannot be an index of a phantom
-        // parameter (pin the index via a GADT constructor return type instead;
-        // see the note in CAVEATS/HASKDIFF and the `datakinds.mll` pattern).
+        // A parameter no declaration of the module uses at a particular
+        // kind (a phantom nothing indexes) defaults to `Type`, matching GHC
+        // without a kind signature and without kind polymorphism — so a
+        // promoted tag of a non-`Type` kind in a SIGNATURE cannot be an
+        // index of such a parameter (pin the index in a declaration: a GADT
+        // constructor return type, an alias, a field; see the note in
+        // CAVEATS/HASKDIFF and the `datakinds.mll` pattern).
         for name in declared {
             if let Some(kind) = self.kinds.get(&name).cloned() {
+                let mut rest = kctx.zonk(&kind);
+                let mut index = 0;
+                while let Kind::Arrow(dom, res) = rest {
+                    if matches!(*dom, Kind::Var(_)) {
+                        self.defaulted_kind_params.insert((name.clone(), index));
+                    }
+                    rest = *res;
+                    index += 1;
+                }
                 self.kinds.insert(name, kctx.default(&kind));
             }
         }
     }
+
+    /// Step 1 of `infer_declared_kinds` for one declaration: register its
+    /// provisional kind.
+    fn provisional_declared_kind(&mut self, decl: &Decl, kctx: &mut KindCtx, declared: &mut Vec<String>) {
+        match decl {
+            Decl::DataDef { name, type_vars, .. }
+            | Decl::NewtypeDef { name, type_vars, .. } => {
+                let mut kind = Kind::Type;
+                for _ in 0..type_vars.len() {
+                    kind = Kind::arrow(kctx.fresh(), kind);
+                }
+                self.kinds.insert(name.clone(), kind);
+                declared.push(name.clone());
+            }
+            Decl::TypeAlias { name, params, .. } => {
+                // params -> (body kind); the body kind is solved by the
+                // constraint walk (an alias may abbreviate a constructor).
+                let mut kind = kctx.fresh();
+                for _ in 0..params.len() {
+                    kind = Kind::arrow(kctx.fresh(), kind);
+                }
+                self.kinds.insert(name.clone(), kind);
+                declared.push(name.clone());
+            }
+            Decl::TypeFamily { name, params, equations } => {
+                // Arity comes from the header parameters when present (so an
+                // equation-less family still gets `k -> … -> Type`), else
+                // from the first equation's pattern count.
+                let arity = if !params.is_empty() {
+                    params.len()
+                } else {
+                    equations.first().map(|eq| eq.args.len()).unwrap_or(0)
+                };
+                let mut kind = kctx.fresh();
+                for _ in 0..arity {
+                    kind = Kind::arrow(kctx.fresh(), kind);
+                }
+                self.kinds.insert(name.clone(), kind);
+                declared.push(name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Step 2 of `infer_declared_kinds` for one declaration: walk what it
+    /// declares against the group's substitution.
+    fn constrain_declared_kind(&mut self, decl: &Decl, kctx: &mut KindCtx) {
+        match decl {
+            Decl::DataDef { name, type_vars, constructors, .. } => {
+                for con in constructors {
+                    if let Some(gadt_ty) = &con.gadt_type {
+                        // A GADT signature scopes its own variables (the
+                        // header's parameter names are arity markers);
+                        // the result type's application spine constrains
+                        // the data type's parameter kinds through the
+                        // provisional kind.
+                        kctx.begin_scope(HashMap::new());
+                        let kg = self.infer_type_kind(gadt_ty, kctx, "");
+                        let _ = kctx.unify(&kg, &Kind::Type);
+                        continue;
+                    }
+                    // Ordinary constructor: fields share one scope with
+                    // the data parameters seeded to the provisional
+                    // parameter kinds; existential variables get fresh
+                    // kinds on first use.
+                    kctx.begin_scope(self.param_kind_seed(name, type_vars));
+                    let field_types: Vec<&Type> = match &con.fields {
+                        ConstructorFields::Positional(tys) => tys.iter().collect(),
+                        ConstructorFields::Named(fields) => fields.iter().map(|f| &f.ty).collect(),
+                    };
+                    for ft in field_types {
+                        let kf = self.infer_type_kind(ft, kctx, "");
+                        let _ = kctx.unify(&kf, &Kind::Type);
+                    }
+                }
+            }
+            Decl::NewtypeDef { name, type_vars, con_name, inner, .. } => {
+                kctx.begin_scope(self.param_kind_seed(name, type_vars));
+                let target = self.newtype_wrapped_type(con_name, inner);
+                let ki = self.infer_type_kind(target, kctx, "");
+                let _ = kctx.unify(&ki, &Kind::Type);
+            }
+            Decl::TypeAlias { name, params, ty } => {
+                kctx.begin_scope(self.param_kind_seed(name, params));
+                let kb = self.infer_type_kind(ty, kctx, "");
+                // The alias's registered result kind IS its body's kind.
+                let mut result = self.kinds.get(name).cloned().unwrap_or(Kind::Type);
+                for _ in 0..params.len() {
+                    result = match result {
+                        Kind::Arrow(_, rest) => *rest,
+                        other => other,
+                    };
+                }
+                let _ = kctx.unify(&kb, &result);
+            }
+            Decl::TypeFamily { name, equations, .. } => {
+                // Each equation constrains the family's argument and
+                // result kinds; pattern variables are scoped per equation.
+                let family_kind = self.kinds.get(name).cloned().unwrap_or(Kind::Type);
+                for eq in equations {
+                    kctx.begin_scope(HashMap::new());
+                    let mut kind = family_kind.clone();
+                    for arg in &eq.args {
+                        let ka = self.infer_type_kind(arg, kctx, "");
+                        if let Kind::Arrow(dom, rest) = kind {
+                            let _ = kctx.unify(&ka, &dom);
+                            kind = *rest;
+                        }
+                    }
+                    let kr = self.infer_type_kind(&eq.result, kctx, "");
+                    let _ = kctx.unify(&kr, &kind);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The type a newtype declaration WRAPS. The freely named constructor
+    /// form (`newtype Rad = MkRad Double`, con_name unsettled) parses as
+    /// the application `MkRad Double`: the unknown one-argument head is
+    /// the constructor, not a type, and the wrapped type is its argument.
+    /// Mirrors resolve_newtype_shorthand, which runs after kind inference
+    /// over the kind table it fills. (A head that IS a declared type is a
+    /// dependency of the newtype — `declared_type_refs` — so its group has
+    /// registered it before this is asked.)
+    fn newtype_wrapped_type<'t>(&self, con_name: &Option<String>, inner: &'t Type) -> &'t Type {
+        if con_name.is_none() {
+            let mut head = inner;
+            let mut args: Vec<&Type> = Vec::new();
+            while let Type::App(f, a) = head {
+                args.push(a);
+                head = f;
+            }
+            if let Type::Con(h) = head
+                && args.len() == 1
+                && !self.kinds.contains_key(h)
+                && !self.type_aliases.contains_key(h)
+                && !self.type_families.contains_key(h)
+            {
+                return args[0];
+            }
+        }
+        inner
+    }
+}
+
+/// Every type-constructor name a type mentions, appended to `out` — the
+/// same positions `Checker::infer_type_kind` looks a constructor up at.
+fn type_refs<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
+    match ty {
+        Type::Con(name) => {
+            if !name.starts_with('"') {
+                out.push(name.as_str());
+            }
+        }
+        Type::Var(_) | Type::Unit | Type::Promoted(_) => {}
+        Type::App(a, b) | Type::Arrow(a, b, _) => {
+            type_refs(a, out);
+            type_refs(b, out);
+        }
+        Type::List(a) | Type::IO(a) | Type::Paren(a) => type_refs(a, out),
+        Type::Tuple(elems) => elems.iter().for_each(|e| type_refs(e, out)),
+        Type::ScopedLuaIO { inner, .. } | Type::Forall { inner, .. } => type_refs(inner, out),
+        Type::Constrained { constraints, ty } => {
+            for c in constraints {
+                type_refs(&c.type_arg, out);
+            }
+            type_refs(ty, out);
+        }
+        Type::LuaPure { result, .. }
+        | Type::LuaIO { result, .. }
+        | Type::LuaIterator { result, .. }
+        | Type::LuaTry { result, .. }
+        | Type::LuaCatch { result, .. }
+        | Type::LuaIOCatch { result, .. } => type_refs(result, out),
+        Type::OpChain { .. } => unreachable!("{}", crate::fixity::UNGROUPED),
+    }
+}
+
+/// The type-constructor names a type-level declaration mentions in what
+/// kind inference walks of it: a data type's field types and GADT
+/// signatures, a newtype's body, an alias's body, a family's equations.
+/// These are the declaration's dependencies for `dependency_groups`.
+fn declared_type_refs<'a>(decl: &'a Decl, out: &mut Vec<&'a str>) {
+    match decl {
+        Decl::DataDef { constructors, .. } => {
+            for con in constructors {
+                if let Some(gadt_ty) = &con.gadt_type {
+                    type_refs(gadt_ty, out);
+                    continue;
+                }
+                match &con.fields {
+                    ConstructorFields::Positional(tys) => tys.iter().for_each(|t| type_refs(t, out)),
+                    ConstructorFields::Named(fields) => fields.iter().for_each(|f| type_refs(&f.ty, out)),
+                }
+            }
+        }
+        Decl::NewtypeDef { inner, .. } => type_refs(inner, out),
+        Decl::TypeAlias { ty, .. } => type_refs(ty, out),
+        Decl::TypeFamily { equations, .. } => {
+            for eq in equations {
+                eq.args.iter().for_each(|a| type_refs(a, out));
+                type_refs(&eq.result, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The strongly connected components of a dependency graph — `deps[i]`
+/// lists the nodes node `i` depends on — in DEPENDENCY ORDER: a component
+/// comes after every component one of its nodes depends on, and the nodes
+/// of a component are in ascending (source) order. These are Haskell 2010's
+/// dependency groups (§4.6): the units kind inference solves and defaults
+/// one at a time.
+///
+/// Tarjan's algorithm, with its own stack instead of recursion: a module's
+/// declarations can form a dependency chain as long as the module.
+fn dependency_groups(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNVISITED: usize = usize::MAX;
+    let n = deps.len();
+    let mut index = vec![UNVISITED; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut next = 0usize;
+    for root in 0..n {
+        if index[root] != UNVISITED {
+            continue;
+        }
+        // (node, position of the next dependency to look at)
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (v, ref mut at)) = work.last_mut() {
+            if let Some(&w) = deps[v].get(*at) {
+                *at += 1;
+                if index[w] == UNVISITED {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut group = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    group.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                group.sort_unstable();
+                groups.push(group);
+            }
+        }
+    }
+    groups
 }

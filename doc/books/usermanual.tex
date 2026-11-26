@@ -1062,7 +1062,15 @@ such as \texttt{Int} or \texttt{Maybe String} has kind
 an arrow kind (\texttt{Maybe} is \texttt{Type -> Type}, \texttt{Either}
 is \texttt{Type -> Type -> Type}). There is no syntax for kinds ---
 the compiler infers every kind from how a type or class variable is
-used, and anything unconstrained defaults to \texttt{Type}.
+used, and anything unconstrained defaults to \texttt{Type}. A
+parameter has one kind in the whole program: in \texttt{data P a = P}
+the declaration itself says nothing about \texttt{a}, so it takes the
+kind another declaration uses it at (\texttt{data Q = Q (P Maybe)}
+makes it \texttt{Type -> Type}) and \texttt{Type} if there is none ---
+and a signature that then uses \texttt{P} at a different kind is a kind
+error. (GHC accepts such a signature: it makes the parameter
+kind-polymorphic, which MATA-LL does not do. The error message says
+so.)
 
 A class variable's kind comes from the method signatures. In
 
@@ -2538,6 +2546,32 @@ type family Element container where
     Element [a]           = a
     Element (HashMap k v) = v
 \end{lstlisting}
+
+Equations are tried from the top; a pattern can be any type --- a
+function type (\texttt{Arg (a -> b) = a}), a tuple, a list, an applied
+constructor, a variable applied to an argument (\texttt{f a}, matching
+every type that is an application), a promoted constructor, a wildcard
+\texttt{\_}, the same variable twice (matching equal types). An application reduces as soon as
+its arguments decide which equation applies; until then it is an
+ordinary type that simply is not known yet. To use a class method on a
+value of such a type, say so in the signature, and the caller provides
+the instance at the type it picks:
+
+\begin{lstlisting}
+type family Key a where
+    Key Int    = String
+    Key String = Int
+
+describe :: Show (Key a) => a -> Key a -> String
+describe _ k = "key " <> show k      -- needs Show (Key a)
+
+main :: IO ()
+main = putStrLn (describe (1 :: Int) "one")   -- Show String
+\end{lstlisting}
+
+Without \texttt{Show (Key a)} in the signature the compiler reports
+\texttt{No instance for 'Show (Key a)'} and explains why the
+application does not reduce there.
 
 \subsection{Rank-2 Types and Scoped Mutation}
 

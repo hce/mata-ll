@@ -418,6 +418,10 @@ pub struct Monomorphizer {
     /// — the memo of `arity_widening`, which every use of a polymorphic
     /// function asks. A declared type never changes once registered.
     exposed_vars: std::cell::RefCell<HashMap<String, std::rc::Rc<HashSet<String>>>>,
+    /// Memo of `family_templates`: per polymorphic function, the
+    /// type-family applications its declared type and its body's types
+    /// hold.
+    family_templates: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Ty>>>>,
 }
 
 impl Monomorphizer {
@@ -638,6 +642,7 @@ impl Monomorphizer {
             method_shapes: Vec::new(),
             tycon_arrow_params: Self::tycon_arrow_params(checker),
             exposed_vars: Default::default(),
+            family_templates: Default::default(),
         }
     }
 
@@ -1160,8 +1165,21 @@ impl Monomorphizer {
         // plain `a` argument of `from`, the plain `a` result of `to`).
         let decl_ty = self.blank_family_apps(decl_ty);
         let mut bindings: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&decl_ty, use_ty, &mut bindings);
+        self.collect_subst_by_name(&decl_ty, use_ty, &mut bindings);
         bindings.get(&info.type_var).cloned()
+    }
+
+    /// Is `ty` an application of a type family (`F a`, `Rep T`), or a
+    /// nullary family's name?
+    fn is_family_app(&self, ty: &Ty) -> bool {
+        if self.ty_families.is_empty() {
+            return false;
+        }
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f.as_ref();
+        }
+        matches!(head, Ty::Con(name) if self.ty_families.contains(name))
     }
 
     /// Replace every type-family application in `ty` with an opaque marker so
@@ -1355,7 +1373,7 @@ impl Monomorphizer {
                 match &inst.context {
                     Some(ctx) => {
                         let mut bind: HashMap<String, Ty> = HashMap::new();
-                        Self::collect_subst_by_name(&inst.target_type, ty, &mut bind);
+                        self.collect_subst_by_name(&inst.target_type, ty, &mut bind);
                         ctx.iter().any(|c| match bind.get(&c.type_var) {
                             Some(sub) => self.needs_evidence(&c.class_name, sub),
                             None => true,
@@ -1402,7 +1420,7 @@ impl Monomorphizer {
                 match &inst.context {
                     Some(ctx) => {
                         let mut bind: HashMap<String, Ty> = HashMap::new();
-                        Self::collect_subst_by_name(&inst.target_type, ty, &mut bind);
+                        self.collect_subst_by_name(&inst.target_type, ty, &mut bind);
                         ctx.iter().all(|c| match bind.get(&c.type_var) {
                             Some(sub) => self.dict_evidence_for(&c.class_name, sub, ev),
                             None => false,
@@ -2242,6 +2260,75 @@ impl Monomorphizer {
         mangled
     }
 
+    /// The function a dictionary holds for a method whose signature at the
+    /// instance, `at_instance`, ends in a type-family application that is
+    /// a function type there (`m :: a -> Fn a` at `Int`, `Fn Int = Int ->
+    /// Int`): `impl_name` itself when the family hides no arrow, otherwise
+    /// an adapter around it. The implementation is a Lua function with a
+    /// parameter per arrow of the reduced type (two); the reader of the
+    /// dictionary, compiled with the class variable unknown, calls the
+    /// method with the arguments the signature shows (one) and hands the
+    /// result on as a value of type `Fn a` — to code that knows it is a
+    /// function and calls it. The adapter is the function of the
+    /// signature's arity that returns the implementation applied to those
+    /// arguments, a closure over them. Its declared type is deliberately
+    /// the UNREDUCED signature: the type is what gives a function its
+    /// parameter count, and this one must have the count the reader
+    /// assumes. (It is the form an instance method written `m x = \y -> …`
+    /// had by accident while instance method types were not reduced.)
+    fn family_arity_adapter(&mut self, impl_name: &str, at_instance: &Ty) -> String {
+        let Some(reduced) = self.reduce_families(at_instance) else {
+            return impl_name.to_string();
+        };
+        let shown = Self::spine_arrow_count(at_instance);
+        if Self::spine_arrow_count(&reduced) == shown {
+            return impl_name.to_string();
+        }
+        let adapter = crate::ast::minted(impl_name, "byarity");
+        if !self.ground_forms.insert(adapter.clone()) {
+            return adapter;
+        }
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut rest = &reduced;
+        for i in 0..shown {
+            let Ty::Arrow(from, to, _) = rest else { break };
+            params.push((format!("_a{}", i), (**from).clone()));
+            rest = to;
+        }
+        // `impl x1 … xk`, each application at the type that is left.
+        let mut body = TExpr::new(TExprKind::Var(impl_name.to_string()), reduced.clone());
+        let mut left = &reduced;
+        for (p, pty) in &params {
+            let Ty::Arrow(_, to, _) = left else { break };
+            left = to;
+            body = TExpr::new(
+                TExprKind::App(
+                    Box::new(body),
+                    Box::new(TExpr::new(TExprKind::Var(p.clone()), pty.clone())),
+                ),
+                left.clone(),
+            );
+        }
+        self.generated.push(TFunction {
+            name: adapter.clone(),
+            ty: at_instance.clone(),
+            clauses: vec![TClause {
+                span: None,
+                patterns: params.iter()
+                    .map(|(p, pty)| TPattern::Var(p.clone(), pty.clone()))
+                    .collect(),
+                guards: vec![],
+                body: Some(body),
+                where_binds: vec![],
+            }],
+            specialized: true,
+            spec_origin: None,
+            dict_params: vec![],
+            derived_strict: false,
+        });
+        adapter
+    }
+
     /// The specialization of `name` at `spec_ty`: the existing one, or a
     /// freshly generated copy — `None` when the request trips the cap
     /// (`trip_spec_cap`), in which case the use stays by name. The one path
@@ -2389,10 +2476,21 @@ impl Monomorphizer {
     /// cannot serve a widening use any more than a generic copy can (see
     /// `arity_only_fns`). `None` when the shape copies are exhausted
     /// (`trip_spec_cap`).
+    ///
+    /// A dictionary-passing function has no copy for a use that widens
+    /// through a type-family application (`family_widening`): the copy
+    /// would be the one at the use's type, and a dictionary-passing copy
+    /// exists only over the original's own type variables — which is
+    /// where its dictionaries come from. That use is a compile error
+    /// (`push_family_arrow_error`).
     fn widening_copy(&mut self, name: &str, use_ty: &Ty) -> Option<String> {
         let shape = self.arity_shape(name, use_ty);
         if !self.dict_passing_fns.contains(name) {
             return self.specialize_at(name, &shape);
+        }
+        if self.family_widening(name, use_ty) {
+            self.push_family_arrow_error(name, use_ty);
+            return None;
         }
         let key = SpecKey { name: name.to_string(), ty: shape.clone() };
         if let Some(existing) = self.specializations.get(&key) {
@@ -2405,12 +2503,16 @@ impl Monomorphizer {
         let mangled = self.mangle_name(name, &shape);
         self.purged_specs.remove(&mangled);
         self.specializations.insert(key, mangled.clone());
-        let subst = Self::compute_body_subst(&poly_fn, &shape);
+        let subst = self.compute_body_subst(&poly_fn, &shape);
         let mut copy = poly_fn;
         copy.name = mangled.clone();
         copy.ty = shape;
         copy.clauses = copy.clauses.into_iter()
-            .map(|c| c.apply_subst(&subst))
+            .map(|c| {
+                let mut c = c.apply_subst(&subst);
+                c.normalize_types(&self.ty_families);
+                c
+            })
             .collect();
         copy.specialized = true;
         copy.spec_origin = Some(name.to_string());
@@ -2430,6 +2532,44 @@ impl Monomorphizer {
         Some(mangled)
     }
 
+    /// Report, once per function, a use of dictionary-passing `name` at a
+    /// type where a type-family application its body handles is a function
+    /// type (see `widening_copy`).
+    fn push_family_arrow_error(&mut self, name: &str, use_ty: &Ty) {
+        let msg = format!(
+            "'{}' is used at the type '{}', where a type family application in its type or body \
+             stands for a function type, and it has too many instantiations to be compiled once \
+             per type",
+            crate::ast::shown(name), use_ty);
+        let seen = format!("'{}' is used at the type", crate::ast::shown(name));
+        if self.errors.iter().any(|e| matches!(&e.kind, DiagnosticKind::Other(m) if m.starts_with(&seen))) {
+            return;
+        }
+        self.errors.push(Diagnostic {
+            kind: DiagnosticKind::Other(msg),
+            context: self.cur_ctx.clone(),
+            span: self.cur_span,
+            file: None,
+            notes: vec![
+                format!(
+                    "mata-ll compiles every function as one Lua function with one parameter \
+                     per arrow of its type. Code compiled for '{0}' with its type variables \
+                     unknown sees no arrow behind a type family application, so it cannot \
+                     serve a use where the application is a function type; such a use takes \
+                     a copy of '{0}' compiled at that type. '{0}' has a class context and \
+                     more than {1} instantiations (or a polymorphic recursion), which is \
+                     where its copies stop and one dictionary-passing body serves every \
+                     type — and that body is the code with the type variables unknown. GHC \
+                     compiles this program: its functions take one argument at a time.",
+                    crate::ast::shown(name), SPEC_LIMIT),
+                "give the family-typed value a type that shows it is a function (a newtype \
+                 around the function, or a data type holding it), or reduce the number of \
+                 types the function is used at.".to_string(),
+            ],
+            baseline: false, excerpt: None, names: None,
+        });
+    }
+
     /// Report, once per function, that `name` wants more than `SPEC_LIMIT`
     /// arrow-shape copies (see `trip_spec_cap`).
     fn push_arity_shape_limit_error(&mut self, name: &str) {
@@ -2447,7 +2587,8 @@ impl Monomorphizer {
             notes: vec![
                 format!(
                     "a use that binds a type variable of '{}' to a function \
-                     type, where its body can tell, needs a copy of it \
+                     type, where its body can tell — or that makes a type \
+                     family application in it a function type — needs a copy of it \
                      compiled for that many arrows (mata-ll compiles every \
                      function as one Lua function with one parameter per \
                      arrow of its type, and GHC's curried calls need no such \
@@ -2474,12 +2615,21 @@ impl Monomorphizer {
     /// `specializations` so recursive uses find it instead of looping.
     fn generate_specialization(&mut self, name: &str, mangled: &str, fn_ty: &Ty) {
         let Some(poly_fn) = self.poly_fns.get(name).cloned() else { return };
-        let subst = Self::compute_body_subst(&poly_fn, fn_ty);
+        let subst = self.compute_body_subst(&poly_fn, fn_ty);
         let mut spec_fn = poly_fn;
         spec_fn.name = mangled.to_string();
         spec_fn.ty = fn_ty.clone();
+        // The substitution turns a family application stuck on a variable
+        // into one that reduces (`Fn a` at `a := Int`): the copy's types
+        // are brought back to normal form (`TClause::normalize_types`), so
+        // that what the copy's body reads off them — the arrows of a
+        // function value above all — is what the types are.
         spec_fn.clauses = spec_fn.clauses.into_iter()
-            .map(|c| c.apply_subst(&subst))
+            .map(|c| {
+                let mut c = c.apply_subst(&subst);
+                c.normalize_types(&self.ty_families);
+                c
+            })
             .collect();
         spec_fn.specialized = true;
         spec_fn.spec_origin = Some(name.to_string());
@@ -3739,10 +3889,10 @@ impl Monomorphizer {
 
     /// Compute a substitution mapping ALL free type vars in a function body
     /// to concrete types, using the function type signature as source of truth.
-    fn compute_body_subst(poly_fn: &TFunction, concrete_ty: &Ty) -> Subst {
+    fn compute_body_subst(&self, poly_fn: &TFunction, concrete_ty: &Ty) -> Subst {
         // Step 1: match function type against concrete type for name-based mappings
         let mut name_map: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&poly_fn.ty, concrete_ty, &mut name_map);
+        self.collect_subst_by_name(&poly_fn.ty, concrete_ty, &mut name_map);
 
         // Step 2: collect ALL free type vars from body
         let mut all_vars: Vec<TyVar> = Vec::new();
@@ -3752,7 +3902,7 @@ impl Monomorphizer {
 
         // Step 3: map each body var to concrete type
         let mut map: HashMap<TyVar, Ty> = HashMap::new();
-        Self::collect_subst_exact(&poly_fn.ty, concrete_ty, &mut map);
+        self.collect_subst_exact(&poly_fn.ty, concrete_ty, &mut map);
         for var in &all_vars {
             if map.contains_key(var) { continue; }
             if let Some(concrete) = name_map.get(&var.name) {
@@ -3777,16 +3927,30 @@ impl Monomorphizer {
     /// (variable NAME for the signature-name epoch, full `TyVar` for exact
     /// identity) — they used to be byte-identical 35-line copies of this
     /// match.
-    fn collect_subst_with(pattern: &Ty, concrete: &Ty, insert: &mut impl FnMut(&TyVar, &Ty)) {
+    ///
+    /// A type-family application in the pattern binds nothing: it is not a
+    /// structure the concrete type repeats. At a use the application has
+    /// reduced (`Fn a` at `a := Int` is `Int -> Int`), or reduced to
+    /// another application of the same family (`Fn [a] = Fn a`: the
+    /// pattern's `Fn a` meets `Fn t` where `a` is `[t]`), and walking the
+    /// two side by side would bind the pattern's variables to whatever
+    /// happens to stand in the same place — overriding the binding the
+    /// variable's own occurrence gave it. A variable is bound by its
+    /// occurrences outside family applications, as in the checker (a
+    /// family is not injective).
+    fn collect_subst_with(&self, pattern: &Ty, concrete: &Ty, insert: &mut impl FnMut(&TyVar, &Ty)) {
+        if self.is_family_app(pattern) {
+            return;
+        }
         match (pattern, concrete) {
             (Ty::Var(v), _) => insert(v, concrete),
             (Ty::Arrow(pa, pb, _), Ty::Arrow(ca, cb, _)) |
             (Ty::App(pa, pb), Ty::App(ca, cb)) => {
-                Self::collect_subst_with(pa, ca, insert);
-                Self::collect_subst_with(pb, cb, insert);
+                self.collect_subst_with(pa, ca, insert);
+                self.collect_subst_with(pb, cb, insert);
             }
             (Ty::List(pa), Ty::List(ca)) |
-            (Ty::IO(pa), Ty::IO(ca)) => Self::collect_subst_with(pa, ca, insert),
+            (Ty::IO(pa), Ty::IO(ca)) => self.collect_subst_with(pa, ca, insert),
             // A constraint variable applied to an argument (`m a`) matched
             // against a sugared concrete type: IO b binds m := IO, [b] binds
             // m := [], LuaIO s b binds m := LuaIO s. Without these cases a
@@ -3794,36 +3958,36 @@ impl Monomorphizer {
             // (`pure`, `>>=`) could not be dispatched at the use site.
             // Mirrors the App-vs-IO/List/LuaIO cases in types::unify.
             (Ty::App(pf, pa), Ty::IO(ca)) => {
-                Self::collect_subst_with(pf, &Ty::Con("IO".into()), insert);
-                Self::collect_subst_with(pa, ca, insert);
+                self.collect_subst_with(pf, &Ty::Con("IO".into()), insert);
+                self.collect_subst_with(pa, ca, insert);
             }
             (Ty::App(pf, pa), Ty::List(ca)) => {
-                Self::collect_subst_with(pf, &Ty::Con("[]".into()), insert);
-                Self::collect_subst_with(pa, ca, insert);
+                self.collect_subst_with(pf, &Ty::Con("[]".into()), insert);
+                self.collect_subst_with(pa, ca, insert);
             }
             (Ty::App(pf, pa), Ty::LuaIO(s, ca)) => {
                 let lua_io_s = Ty::App(Box::new(Ty::Con("LuaIO".into())), Box::new(Ty::Var(s.clone())));
-                Self::collect_subst_with(pf, &lua_io_s, insert);
-                Self::collect_subst_with(pa, ca, insert);
+                self.collect_subst_with(pf, &lua_io_s, insert);
+                self.collect_subst_with(pa, ca, insert);
             }
             (Ty::Tuple(ps), Ty::Tuple(cs)) if ps.len() == cs.len() => {
                 for (p, c) in ps.iter().zip(cs.iter()) {
-                    Self::collect_subst_with(p, c, insert);
+                    self.collect_subst_with(p, c, insert);
                 }
             }
-            (Ty::Forall(_, pi), _) => Self::collect_subst_with(pi, concrete, insert),
+            (Ty::Forall(_, pi), _) => self.collect_subst_with(pi, concrete, insert),
             _ => {}
         }
     }
 
-    fn collect_subst_by_name(pattern: &Ty, concrete: &Ty, map: &mut HashMap<String, Ty>) {
-        Self::collect_subst_with(pattern, concrete, &mut |v, t| {
+    fn collect_subst_by_name(&self, pattern: &Ty, concrete: &Ty, map: &mut HashMap<String, Ty>) {
+        self.collect_subst_with(pattern, concrete, &mut |v, t| {
             map.insert(v.name.clone(), t.clone());
         });
     }
 
-    fn collect_subst_exact(pattern: &Ty, concrete: &Ty, map: &mut HashMap<TyVar, Ty>) {
-        Self::collect_subst_with(pattern, concrete, &mut |v, t| {
+    fn collect_subst_exact(&self, pattern: &Ty, concrete: &Ty, map: &mut HashMap<TyVar, Ty>) {
+        self.collect_subst_with(pattern, concrete, &mut |v, t| {
             map.insert(v.clone(), t.clone());
         });
     }
@@ -4035,7 +4199,7 @@ impl Monomorphizer {
                     let mut bind: HashMap<String, Ty> = HashMap::new();
                     if let Some(dt) = &decl_ty {
                         let blanked = self.blank_family_apps(dt);
-                        Self::collect_subst_by_name(&blanked, &ty, &mut bind);
+                        self.collect_subst_by_name(&blanked, &ty, &mut bind);
                     }
                     let dict_args = self.build_body_dict_args(&name, &constraints, &bind, ev);
                     let n_params = self.dict_fn_arity(&name).unwrap_or(0);
@@ -4137,7 +4301,7 @@ impl Monomorphizer {
                                 }
                                 let remaining = self.blank_family_apps(remaining);
                                 let node_ty = self.reduce_families(&ty).unwrap_or_else(|| ty.clone());
-                                Self::collect_subst_by_name(&remaining, &node_ty, &mut bind);
+                                self.collect_subst_by_name(&remaining, &node_ty, &mut bind);
                             }
                         }
                         let mut dict_args = self.build_body_dict_args(&call_name, &constraints, &bind, ev);
@@ -4442,9 +4606,15 @@ impl Monomorphizer {
     /// to a function type — no class has an instance at one (`InstHead`).
     /// The spine test is kept beside the exposure test for a use the
     /// declared type cannot be matched against.
+    ///
+    /// A type-family application hides arrows the same way a variable
+    /// does, and is answered by `family_widening`.
     fn arity_widening(&self, name: &str, use_ty: &Ty) -> bool {
         let Some(f) = self.poly_fns.get(name) else { return false };
         if Self::spine_arrow_count(use_ty) > Self::spine_arrow_count(&f.ty) {
+            return true;
+        }
+        if self.family_widening(name, use_ty) {
             return true;
         }
         let exposed = self.exposed_vars_of(name, &f.ty);
@@ -4453,8 +4623,215 @@ impl Monomorphizer {
         }
         let live = self.live_vars(name);
         let mut images: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&f.ty, use_ty, &mut images);
+        self.collect_subst_by_name(&f.ty, use_ty, &mut images);
         exposed.iter().any(|v| !live.contains(v) && matches!(images.get(v), Some(Ty::Arrow(..))))
+    }
+
+    /// The type-family applications whose arrows polymorphic `name` would
+    /// have to know: every application over a type variable (`Fn a`) that
+    /// stands in an ARROW-EXPOSED position (`exposes_arrow`: the result of
+    /// an arrow, at any depth) of a type the function's code depends on
+    /// the arrow count of —
+    ///
+    ///   - its declared type: the function has a parameter per arrow of it,
+    ///     and applies a function-typed parameter the declared type says
+    ///     it returns the result of;
+    ///   - in its body, the type of whatever is CALLED or handed to code
+    ///     that may call it — the function part of an application, the
+    ///     operands of an operator, a reference to a function that is not
+    ///     one of the body's own binders (the instantiated type of the
+    ///     callee: `map f xs` shows `map` at `(a -> Fn a) -> …`) — and of
+    ///     every lambda, which is BUILT with a parameter per arrow.
+    ///
+    /// An application anywhere else is a value the body carries as it is:
+    /// a variable a pattern binds, a constructor's argument, a list
+    /// element (`choose :: Bool -> (Fn a, Fn a) -> [Fn a]`, or a function
+    /// that takes a `Box a` apart and rebuilds it, is right for every `a`
+    /// in one copy). Memoized per function.
+    fn family_templates(&self, name: &str) -> std::rc::Rc<Vec<Ty>> {
+        if let Some(known) = self.family_templates.borrow().get(name) {
+            return known.clone();
+        }
+        let found: std::cell::RefCell<Vec<Ty>> = Default::default();
+        if !self.ty_families.is_empty()
+            && let Some(f) = self.poly_fns.get(name)
+        {
+            let mut out = found.borrow_mut();
+            self.collect_exposed_family_apps(&f.ty, false, &mut out);
+            // The body's own binders: a reference to one is a value being
+            // moved, not a callee being instantiated.
+            let mut binders: HashSet<String> = HashSet::new();
+            fn bind_expr(e: &TExpr, binders: &mut HashSet<String>) {
+                match &e.kind {
+                    TExprKind::Lambda { params, .. } => {
+                        binders.extend(params.iter().map(|(n, _)| n.clone()));
+                    }
+                    TExprKind::Case { branches, .. } => {
+                        for b in branches {
+                            b.pattern.for_each_var(&mut |v| { binders.insert(v.to_string()); });
+                        }
+                    }
+                    TExprKind::Let { binds, .. } => {
+                        for b in binds {
+                            binders.insert(b.name.clone());
+                            for p in &b.patterns {
+                                p.for_each_var(&mut |v| { binders.insert(v.to_string()); });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                e.for_each_child(&mut |c| bind_expr(c, binders));
+            }
+            let clause_exprs = |clause: &'_ TClause| -> Vec<TExpr> {
+                let mut es: Vec<TExpr> = Vec::new();
+                for g in &clause.guards {
+                    es.push(g.condition.clone());
+                    es.push(g.body.clone());
+                }
+                es.extend(clause.body.clone());
+                es.extend(clause.where_binds.iter().map(|b| b.body.clone()));
+                es
+            };
+            for clause in &f.clauses {
+                for p in &clause.patterns {
+                    p.for_each_var(&mut |v| { binders.insert(v.to_string()); });
+                }
+                for wb in &clause.where_binds {
+                    binders.insert(wb.name.clone());
+                    for p in &wb.patterns {
+                        p.for_each_var(&mut |v| { binders.insert(v.to_string()); });
+                    }
+                }
+                for e in clause_exprs(clause) {
+                    bind_expr(&e, &mut binders);
+                }
+            }
+            fn scan(m: &Monomorphizer, e: &TExpr, binders: &HashSet<String>, out: &mut Vec<Ty>) {
+                match &e.kind {
+                    TExprKind::Var(n) if !binders.contains(n) => {
+                        m.collect_exposed_family_apps(&e.ty, false, out);
+                    }
+                    TExprKind::OpFunc(_) | TExprKind::Lambda { .. } => {
+                        m.collect_exposed_family_apps(&e.ty, false, out);
+                    }
+                    TExprKind::App(func, _) => {
+                        m.collect_exposed_family_apps(&func.ty, false, out);
+                    }
+                    TExprKind::InfixApp { lhs, rhs, .. } => {
+                        m.collect_exposed_family_apps(&lhs.ty, false, out);
+                        m.collect_exposed_family_apps(&rhs.ty, false, out);
+                    }
+                    _ => {}
+                }
+                e.for_each_child(&mut |c| scan(m, c, binders, out));
+            }
+            for clause in &f.clauses {
+                for e in clause_exprs(clause) {
+                    scan(self, &e, &binders, &mut out);
+                }
+            }
+            drop(out);
+        }
+        let found = std::rc::Rc::new(found.into_inner());
+        self.family_templates.borrow_mut().insert(name.to_string(), found.clone());
+        found
+    }
+
+    /// Append to `out` the type-family applications of `ty` that mention
+    /// a type variable (one without is ground: it has reduced, or never
+    /// will) and stand in an arrow-exposed position; `exposed` says
+    /// whether `ty` itself does. The walk is `exposes_arrow`'s, with a
+    /// family application where that one looks for a variable.
+    fn collect_exposed_family_apps(&self, ty: &Ty, exposed: bool, out: &mut Vec<Ty>) {
+        if self.is_family_app(ty) {
+            if exposed && !ty.free_vars().is_empty() && !out.contains(ty) {
+                out.push(ty.clone());
+            }
+            return;
+        }
+        match ty {
+            Ty::Arrow(from, to, _) => {
+                self.collect_exposed_family_apps(from, false, out);
+                self.collect_exposed_family_apps(to, true, out);
+            }
+            Ty::List(t) | Ty::IO(t) | Ty::LuaIO(_, t) => self.collect_exposed_family_apps(t, false, out),
+            Ty::Tuple(ts) => ts.iter().for_each(|t| self.collect_exposed_family_apps(t, false, out)),
+            Ty::Forall(_, t) => self.collect_exposed_family_apps(t, exposed, out),
+            Ty::App(..) => {
+                let mut args: Vec<&Ty> = Vec::new();
+                let mut head = ty;
+                while let Ty::App(f, a) = head {
+                    args.push(a);
+                    head = f;
+                }
+                args.reverse();
+                let opaque = matches!(head, Ty::Con(n) if matches!(n.as_str(), "[]" | "IO" | "LuaIO" | "ST"));
+                let flags = match head {
+                    Ty::Con(name) => self.tycon_arrow_params.get(name),
+                    _ => None,
+                };
+                for (i, arg) in args.iter().enumerate() {
+                    let here = !opaque
+                        && flags.is_none_or(|fl| fl.get(i).copied().unwrap_or(true));
+                    self.collect_exposed_family_apps(arg, here, out);
+                }
+            }
+            Ty::Var(_) | Ty::Con(_) | Ty::Unit | Ty::Skolem(..) | Ty::Promoted(_) => {}
+        }
+    }
+
+    /// Does `ty` show an arrow outside every type-family application?
+    fn shows_arrow(&self, ty: &Ty) -> bool {
+        if self.is_family_app(ty) {
+            return false;
+        }
+        match ty {
+            Ty::Arrow(..) => true,
+            Ty::App(a, b) => self.shows_arrow(a) || self.shows_arrow(b),
+            Ty::List(t) | Ty::IO(t) | Ty::LuaIO(_, t) | Ty::Forall(_, t) => self.shows_arrow(t),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.shows_arrow(t)),
+            Ty::Var(_) | Ty::Con(_) | Ty::Unit | Ty::Skolem(..) | Ty::Promoted(_) => false,
+        }
+    }
+
+    /// Does this use of `name` turn a type-family application its body
+    /// handles into a function type? `two :: a -> (a -> Fn a) -> [Fn a]`
+    /// with `Fn Int = Int -> Int`, used at `a := Int`: the argument is a
+    /// two-parameter function and the elements of the result are
+    /// functions, while a body compiled with `a` unknown sees `Fn a` — a
+    /// type with no arrow — and calls its argument with one. It is the
+    /// arity-widening of `arity_widening` with the arrows behind a family
+    /// application instead of a variable, and it has the same answer in
+    /// kind: such a use needs a copy compiled knowing them.
+    ///
+    /// The difference is what the copy is keyed by. The arrows a variable
+    /// hides are those of its image, so a copy per arrow shape of the
+    /// images serves every use; the arrows a family application hides are
+    /// whatever the family computes from the WHOLE image (`Fn Int` and `Fn
+    /// Bool` are images of one shape), so the copy is the one at the use's
+    /// type (`arity_shape`), where every application the body holds has
+    /// been reduced (`generate_specialization`). The test reads the
+    /// applications off the body as well as off the declared type
+    /// (`family_templates`): a function can take a function whose result
+    /// is family-typed out of a data structure and call it without its own
+    /// type saying so.
+    fn family_widening(&self, name: &str, use_ty: &Ty) -> bool {
+        let templates = self.family_templates(name);
+        if templates.is_empty() {
+            return false;
+        }
+        let Some(f) = self.poly_fns.get(name) else { return false };
+        let mut images: HashMap<String, Ty> = HashMap::new();
+        self.collect_subst_by_name(&f.ty, use_ty, &mut images);
+        if images.is_empty() {
+            return false;
+        }
+        templates.iter().any(|t| {
+            let at_use = t.subst_names(&images);
+            let at_use = self.reduce_families(&at_use).unwrap_or(at_use);
+            self.shows_arrow(&at_use)
+        })
     }
 
     /// The arrow-exposed variables of `name`'s declared type `decl`
@@ -4504,12 +4881,19 @@ impl Monomorphizer {
     /// numbered over the declared variables in name order. Falls back to
     /// the canonicalized use type when the declared type does not match the
     /// use (defensive: a checked use type is an instance of it).
+    ///
+    /// A use that widens through a type-family application
+    /// (`family_widening`) has no shape short of its type: the copy is the
+    /// one at the canonicalized use type.
     fn arity_shape(&self, name: &str, use_ty: &Ty) -> Ty {
         let fallback = Self::canonicalize_vars(use_ty);
         let Some(poly_fn) = self.poly_fns.get(name) else { return fallback };
+        if self.family_widening(name, use_ty) {
+            return fallback;
+        }
         let live = self.live_vars(name);
         let mut images: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&poly_fn.ty, use_ty, &mut images);
+        self.collect_subst_by_name(&poly_fn.ty, use_ty, &mut images);
         let mut images: Vec<(String, Ty)> = images.into_iter().collect();
         images.sort_by(|a, b| a.0.cmp(&b.0));
         let mut fresh = 0u32;
@@ -4602,7 +4986,7 @@ impl Monomorphizer {
         }
         let live = self.live_vars(name);
         let mut images: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&poly_fn.ty, use_ty, &mut images);
+        self.collect_subst_by_name(&poly_fn.ty, use_ty, &mut images);
         let mut accounted: HashSet<TyVar> = HashSet::new();
         for (declared, image) in &images {
             let vars = image.free_vars();
@@ -4806,7 +5190,7 @@ impl Monomorphizer {
             // (`match_fn_args`): a specialized body's result type can be
             // an unreduced family application too.
             let node_red = self.reduce_families(&node_ty).unwrap_or_else(|| node_ty.clone());
-            Self::collect_subst_by_name(&remaining, &node_red, &mut subst);
+            self.collect_subst_by_name(&remaining, &node_red, &mut subst);
         }
         // For a COMPOUND constraint (`GEncode (Rep a)`) the recorded
         // argument type drives construction: substitute this use's types
@@ -4974,7 +5358,7 @@ impl Monomorphizer {
         for arg in args {
             if let Ty::Arrow(from, to, _) = param_ty {
                 let arg_ty = self.reduce_families(&arg.ty).unwrap_or_else(|| arg.ty.clone());
-                Self::collect_subst_by_name(from, &arg_ty, subst);
+                self.collect_subst_by_name(from, &arg_ty, subst);
                 param_ty = to;
             }
         }
@@ -5083,6 +5467,16 @@ impl Monomorphizer {
                     }
                     method_name.clone()
                 }
+            };
+            // The entry is read by code that counts the arrows the class
+            // signature shows; where the signature's result is a family
+            // application that is a function type here, the entry is the
+            // implementation behind an adapter of the signature's arity.
+            let impl_name = if self.ty_families.is_empty() || !concrete_ty.free_vars().is_empty() {
+                impl_name
+            } else {
+                let at_instance = Self::subst_ty_by_name(method_sig, &class_info.type_var, concrete_ty);
+                self.family_arity_adapter(&impl_name, &at_instance)
             };
             // The method once more per arrow shape it is read at through
             // a dictionary (`method_shapes`).
@@ -5234,7 +5628,7 @@ impl Monomorphizer {
             && let Some((_, decl_ty)) = info.methods.iter().find(|(n, _)| n == method)
         {
             let decl_ty = self.blank_family_apps(decl_ty);
-            Self::collect_subst_by_name(&decl_ty, use_ty, &mut bind);
+            self.collect_subst_by_name(&decl_ty, use_ty, &mut bind);
         }
         let mut applied = TExpr::new(access, Ty::Unit);
         for c in &extra {
@@ -5283,7 +5677,7 @@ impl Monomorphizer {
         }
         let blanked = self.blank_family_apps(&decl_ty);
         let mut images: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&blanked, use_ty, &mut images);
+        self.collect_subst_by_name(&blanked, use_ty, &mut images);
         let mut widened: Vec<(String, Ty)> = exposed.into_iter()
             .filter_map(|v| match images.get(&v) {
                 Some(image @ Ty::Arrow(..)) => Some((v, image.clone())),
@@ -5417,7 +5811,7 @@ impl Monomorphizer {
             return plain.to_string();
         }
         let mut images: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(method_sig, shape, &mut images);
+        self.collect_subst_by_name(method_sig, shape, &mut images);
         let at_instance = Self::subst_ty_by_name(method_sig, class_var, concrete_ty);
         let mut exposed: HashSet<String> = HashSet::new();
         Self::exposes_arrow(&self.tycon_arrow_params, &at_instance, false, &mut exposed);
@@ -5537,6 +5931,11 @@ impl Monomorphizer {
     ///   (the last two decided now, by `decide_dict`, from the evidence in
     ///   scope).
     fn build_dict_expr(&mut self, class_name: &str, ty: &Ty, ev: &DictEnv) -> TExpr {
+        // The dictionary of a type-family application is the dictionary of
+        // what it reduces to.
+        if let Some(reduced) = self.reduce_families(ty) {
+            return self.build_dict_expr(class_name, &reduced, ev);
+        }
         if let Ty::Var(v) = ty {
             if let Some(p) = ev.env
                 .get(&(class_name.to_string(), v.name.clone()))
@@ -5572,8 +5971,16 @@ impl Monomorphizer {
         // An applied type variable no parameter stands for is as
         // undecided as a bare one (the `Ty::Var` arm above): this is the
         // generic copy of a body, which no use reaches once its
-        // dictionary form exists.
-        if Self::var_headed(ty) {
+        // dictionary form exists. So is a type-family application that
+        // does not reduce: the checker lets a class be asked of one only
+        // under a declared constraint at that type, so a body that holds
+        // no parameter for it is the generic copy of a function whose
+        // uses are all served by copies where the application has
+        // reduced. (It went on to `decide_dict`, which looked for an
+        // instance at the family's own name and reported "cannot build
+        // the dictionary" for a function that merely passes its own
+        // `Show (F a)` on to a dictionary-passing one.)
+        if Self::var_headed(ty) || self.is_family_app(ty) {
             return TExpr::new(TExprKind::Lit(TLiteral::Unit), Ty::Unit);
         }
         self.decide_dict(class_name, ty, ev)
@@ -5670,6 +6077,7 @@ impl Monomorphizer {
                 || self.head_method_needs_context(class_name, ty))
             && let Some(dict) = self.compose_instance_dict(class_name, ty, ev)
         {
+            self.check_dict_method_arrows(class_name, ty);
             return dict;
         }
         if (!ty.free_vars().is_empty() || over_hidden)
@@ -5677,7 +6085,88 @@ impl Monomorphizer {
         {
             return dict;
         }
+        self.check_dict_method_arrows(class_name, ty);
         self.build_concrete_dict(class_name, ty)
+    }
+
+    /// A dictionary of `class_name` at `ty` is about to exist. The code
+    /// that reads a method from a dictionary is compiled with the class
+    /// variable unknown: it sees no arrow behind a type-family application
+    /// of the signature (`m :: a -> Fn a`) and calls the method with the
+    /// arguments the signature shows, while the instance's method has a
+    /// parameter for every arrow of its type at the instance (`Fn Int =
+    /// Int -> Int`: two). Where the application is the RESULT of the
+    /// method, the dictionary holds the method behind an adapter of the
+    /// signature's arity (`family_arity_adapter` for a static dictionary,
+    /// `generate_dictform` for a composed one). This refuses what no
+    /// adapter reconciles — an application in another arrow-exposed
+    /// position of the signature: the result of a function the method is
+    /// handed, which the method calls at one arity and the reader builds
+    /// at another — instead of emitting a call with the wrong argument
+    /// count.
+    fn check_dict_method_arrows(&mut self, class_name: &str, ty: &Ty) {
+        if self.ty_families.is_empty() {
+            return;
+        }
+        let Some(info) = self.classes.get(class_name) else { return };
+        let class_var = info.type_var.clone();
+        let methods = info.methods.clone();
+        for (method, decl_ty) in methods {
+            let mut apps: Vec<Ty> = Vec::new();
+            let mut rest = &decl_ty;
+            while let Ty::Forall(_, inner) = rest {
+                rest = inner;
+            }
+            while let Ty::Arrow(from, to, _) = rest {
+                self.collect_exposed_family_apps(from, false, &mut apps);
+                rest = to;
+            }
+            if !self.is_family_app(rest) {
+                self.collect_exposed_family_apps(rest, true, &mut apps);
+            }
+            for app in apps {
+                let at = Self::subst_ty_by_name(&app, &class_var, ty);
+                let at = self.reduce_families(&at).unwrap_or(at);
+                if !self.shows_arrow(&at) {
+                    continue;
+                }
+                let msg = format!(
+                    "The method '{}' of class '{}' is needed in a dictionary for '{} {}', where \
+                     the type family application '{}' in its signature stands for the function \
+                     type '{}'",
+                    crate::ast::shown(&method), class_name, class_name,
+                    crate::types::paren_ty(ty), app, at);
+                if self.errors.iter().any(|e| matches!(&e.kind, DiagnosticKind::Other(m) if *m == msg)) {
+                    return;
+                }
+                self.errors.push(Diagnostic {
+                    kind: DiagnosticKind::Other(msg),
+                    context: self.cur_ctx.clone(),
+                    span: self.cur_span,
+                    file: None,
+                    notes: vec![
+                        format!(
+                            "mata-ll compiles every function as one Lua function with one \
+                             parameter per arrow of its type, and a dictionary is read by code \
+                             that does not know which instance it holds (a value of an \
+                             existential type, a polymorphic recursion, a function used at \
+                             more than {} types): that code sees no arrow behind '{}' and \
+                             calls '{}' accordingly, while the instance's '{}' has a parameter \
+                             for every arrow of '{}'. GHC compiles this program: its functions \
+                             take one argument at a time.",
+                            SPEC_LIMIT, app, crate::ast::shown(&method),
+                            crate::ast::shown(&method), at),
+                        format!(
+                            "make the function type visible in the method's signature (a newtype \
+                             around the function instead of '{}'), or use the class only at \
+                             types the compiler can specialize.",
+                            app),
+                    ],
+                    baseline: false, excerpt: None, names: None,
+                });
+                return;
+            }
+        }
     }
 
     /// The `class_name` dictionary for `ty` composed from the parameterized
@@ -5692,7 +6181,7 @@ impl Monomorphizer {
         let ctx = inst.context.clone()?;
         let methods = self.ensure_dictform(class_name, &head)?;
         let mut bind: HashMap<String, Ty> = HashMap::new();
-        Self::collect_subst_by_name(&inst.target_type, ty, &mut bind);
+        self.collect_subst_by_name(&inst.target_type, ty, &mut bind);
         let mut sub_dicts = Vec::new();
         for c in &ctx {
             let sub_ty = bind.get(&c.type_var).cloned()
@@ -6519,13 +7008,21 @@ impl Monomorphizer {
         // matched the same way, through the class's declared method
         // type (families blanked — see `class_var_binding`).
         let mut spelled: HashMap<String, String> = HashMap::new();
+        // The class signature of the method in the body's spelling of its
+        // variables, family applications as written: the arrows a reader
+        // of the dictionary sees (`family_arity_adapter`).
+        let mut signature_as_read: Option<Ty> = None;
         if let Some((_, decl_ty)) = class_info.methods.iter().find(|(n, _)| *n == method) {
+            let written = decl_ty;
             let decl_ty = self.blank_family_apps(decl_ty);
             let mut by_decl: HashMap<String, Ty> = HashMap::new();
-            Self::collect_subst_by_name(&decl_ty, &f.ty, &mut by_decl);
+            self.collect_subst_by_name(&decl_ty, &f.ty, &mut by_decl);
+            if shape.is_none() && !self.ty_families.is_empty() {
+                signature_as_read = Some(written.subst_names(&by_decl));
+            }
             if let Some(inst_ty) = by_decl.get(&class_info.type_var) {
                 let mut by_head: HashMap<String, Ty> = HashMap::new();
-                Self::collect_subst_by_name(&inst.target_type, inst_ty, &mut by_head);
+                self.collect_subst_by_name(&inst.target_type, inst_ty, &mut by_head);
                 spelled.extend(by_head.into_iter()
                     .filter_map(|(v, t)| match t { Ty::Var(b) => Some((v, b.name)), _ => None }));
             }
@@ -6536,7 +7033,7 @@ impl Monomorphizer {
             // own variables under the names the body spells them by.
             if let Some(shape) = shape {
                 let mut by_shape: HashMap<String, Ty> = HashMap::new();
-                Self::collect_subst_by_name(&decl_ty, shape, &mut by_shape);
+                self.collect_subst_by_name(&decl_ty, shape, &mut by_shape);
                 let mut target = f.ty.clone();
                 let mut widened: Vec<(&String, &Ty)> = by_shape.iter()
                     .filter(|(_, image)| matches!(image, Ty::Arrow(..)))
@@ -6547,9 +7044,15 @@ impl Monomorphizer {
                         target = Self::subst_ty_by_name(&target, body_name, image);
                     }
                 }
-                let subst = Self::compute_body_subst(&f, &target);
+                let subst = self.compute_body_subst(&f, &target);
                 f.ty = target;
-                f.clauses = f.clauses.into_iter().map(|c| c.apply_subst(&subst)).collect();
+                f.clauses = f.clauses.into_iter()
+                    .map(|c| {
+                        let mut c = c.apply_subst(&subst);
+                        c.normalize_types(&self.ty_families);
+                        c
+                    })
+                    .collect();
             }
         }
         for c in constraints.iter_mut() {
@@ -6597,6 +7100,66 @@ impl Monomorphizer {
             });
         }
         self.cur_dict_env = saved_dict_env;
+        // A method whose signature's result is a type-family application
+        // that is a function type at this instance (`m :: a -> Fn a`, `Fn
+        // [a] = Int -> [a]`): the body just rewritten has a parameter per
+        // arrow of the reduced type, the reader of the dictionary calls
+        // the method with the arguments the signature shows. The
+        // dictionary form the dictionary holds is therefore an adapter of
+        // the signature's arity around it — the same dictionaries, the
+        // shown arguments, and a closure over the rest — as
+        // `family_arity_adapter` builds for a static dictionary.
+        if let Some(as_read) = signature_as_read {
+            let shown = Self::spine_arrow_count(&as_read);
+            let full = Self::spine_arrow_count(&f.ty);
+            if full > shown {
+                let inner = crate::ast::minted(dictform, "full");
+                let mut params: Vec<(String, Ty)> = Vec::new();
+                let mut rest = &f.ty;
+                while let Ty::Arrow(from, to, _) = rest {
+                    params.push((format!("_a{}", params.len()), (**from).clone()));
+                    rest = to;
+                }
+                let result = rest.clone();
+                let var = |(p, pty): &(String, Ty)| TExpr::new(TExprKind::Var(p.clone()), pty.clone());
+                let call = TExpr::new(
+                    TExprKind::DictCall {
+                        func_name: inner.clone(),
+                        dict_args: f.dict_params.iter()
+                            .map(|(_, p)| TExpr::new(TExprKind::Var(p.clone()), Ty::Unit))
+                            .collect(),
+                        value_args: params.iter().map(var).collect(),
+                    },
+                    result.clone(),
+                );
+                let later = &params[shown..];
+                let closure_ty = Ty::fun(
+                    &later.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), result);
+                let body = TExpr::new(
+                    TExprKind::Lambda { params: later.to_vec(), body: Box::new(call) },
+                    closure_ty,
+                );
+                let adapter = TFunction {
+                    name: dictform.to_string(),
+                    ty: as_read,
+                    clauses: vec![TClause {
+                        span: None,
+                        patterns: params[..shown].iter()
+                            .map(|(p, pty)| TPattern::Var(p.clone(), pty.clone()))
+                            .collect(),
+                        guards: vec![],
+                        body: Some(body),
+                        where_binds: vec![],
+                    }],
+                    specialized: true,
+                    spec_origin: None,
+                    dict_params: f.dict_params.clone(),
+                    derived_strict: false,
+                };
+                f.name = inner;
+                self.generated.push(adapter);
+            }
+        }
         self.generated.push(f);
         self.cur_dict_params = saved_dict_params;
         self.cur_dict_by_arg = saved_dict_by_arg;
@@ -6854,7 +7417,7 @@ impl Monomorphizer {
         let ex = self.ex_ctors.get(ex_name)?.clone();
         let mut bind: HashMap<String, Ty> = HashMap::new();
         for (fty, aty) in ex.field_types.iter().zip(arg_tys) {
-            Self::collect_subst_by_name(fty, aty, &mut bind);
+            self.collect_subst_by_name(fty, aty, &mut bind);
         }
         let mut dicts = Vec::with_capacity(ex.captures.len());
         for (cls, var) in &ex.captures {
