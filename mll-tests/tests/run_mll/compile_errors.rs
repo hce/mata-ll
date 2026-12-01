@@ -585,9 +585,11 @@ fn generated_names_are_not_source_names() {
     expect_compile_error(operator, &[], &["Unexpected character '\u{b7}'"]);
 }
 
-/// Diagnostics show the names a program wrote: a generated instance
-/// method as `method_Type`, a variable or function the resolver respelled
-/// to keep it off a runtime library's name under its own name.
+/// Diagnostics show the names a program wrote: an instance's method as the
+/// method of that instance (it was the generated definition's name with an
+/// underscore, `show_Color`, a name no source has), a variable or function
+/// the resolver respelled to keep it off a runtime library's name under
+/// its own name.
 #[test]
 fn diagnostics_show_generated_and_respelled_names_as_written() {
     let source = "data Color = Red | Green\n\n\
@@ -596,10 +598,11 @@ fn diagnostics_show_generated_and_respelled_names_as_written() {
                   eq_Int :: Int -> String\neq_Int n = n + 1\n\n\
                   main :: IO ()\nmain = print (g 2)\n";
     let msg = expect_compile_error(source, &[], &[
-        "in definition of 'show_Color'",
+        "in the instance method 'show' of 'Show Color'",
         "'show_Int' must be consumed exactly once",
         "in definition of 'eq_Int'",
     ]);
+    assert!(!msg.contains("show_Color"), "a generated name shows: {msg}");
     for internal in ["\u{b7}", "__local", "Main."] {
         assert!(!msg.contains(internal), "an internal spelling ({internal}) shows: {msg}");
     }
@@ -2695,7 +2698,8 @@ main :: IO ()
 main = putStrLn (show (pick (1 :: Int) 2))
 "#;
     expect_compile_error(method, &[], &[
-        "Equations for 'pick_Int' have different numbers of arguments",
+        "Equations for 'pick' have different numbers of arguments",
+        "in the instance method 'pick' of 'Pick Int'",
     ]);
 }
 
@@ -3872,7 +3876,10 @@ fn duplicate_definition_in_imported_module_is_rejected() {
     let source = "import SplitEquationsHelper\n\nmain :: IO ()\nmain = print (libFn 0)\n";
     expect_compile_error(source, &[Path::new("tests/broken-helpers")], &[
         "in module 'SplitEquationsHelper'",
-        "Multiple declarations of 'libFn': a top-level definition at 4:1 and again at 9:1",
+        // The second definition is where the error stands: in the
+        // imported module's own file.
+        "Multiple declarations of 'libFn': a top-level definition at 4:1 and again at tests/broken-helpers/SplitEquationsHelper.mll:9:1",
+        "9 | libFn n = n",
     ]);
 }
 
@@ -6480,7 +6487,9 @@ fn ungroupable_chain_in_an_imported_module_names_that_module() {
     expect_compile_error(src, &[Path::new("tests/broken-helpers")], &[
         "in module 'FixityBadChain'",
         "Cannot chain '<+>': it is non-associative (infix 4)",
-        "at 8:19",
+        // In the imported module's own file, with its line.
+        "at tests/broken-helpers/FixityBadChain.mll:8:19",
+        "8 | chained = 1 <+> 2 <+> 3",
     ]);
 }
 
@@ -7886,7 +7895,8 @@ main :: IO ()
 main = print (f 3 (7 :: Int))
 "#;
     expect_compile_error(source, &[], &[
-        "'f' is used at more than 16 distinct function-type shapes",
+        "'f' is used at more than 17 distinct function-type shapes",
+        "up to the specialization limit of 17",
         "note:",
         "one parameter per arrow of its type",
         "polymorphic recursion",
@@ -7924,8 +7934,8 @@ main :: IO ()
 main = putStrLn (grow 3 (Box (7 :: Int)) (\b -> show (unbox b)))
 "#;
     expect_compile_error(source, &[], &[
-        "'grow' is used at more than 16 distinct function-type shapes",
-        "'fmap' is used at more than 16 distinct function-type shapes",
+        "'grow' is used at more than 17 distinct function-type shapes",
+        "'fmap' is used at more than 17 distinct function-type shapes",
         "note:",
         "one dictionary field per shape",
         "polymorphic recursion",
@@ -8345,7 +8355,8 @@ fn instance_missing_required_method_warns_at_declaration() {
         "data Tree a = Leaf | Node (Tree a) a (Tree a)\n\ninstance Foldable Tree where\n    foldl _ z Leaf = z\n    foldl f z (Node l x r) = foldl f (f (foldl f z l) x) r\n\nmain :: IO ()\nmain = print (foldl (+) 0 (Node Leaf 1 Leaf))\n",
         &[],
         &["No instance for 'foldr' on type 'Tree'",
-          "the Foldable instance for 'Tree'",
+          "at 3:10, in the default method 'foldl'' of class 'Foldable', at the instance 'Foldable Tree'",
+          "3 | instance Foldable Tree where",
           "there is an instance 'Foldable Tree', but it does not define 'foldr'"],
     );
 }
@@ -10232,7 +10243,9 @@ fn error_in_a_pattern_binding_or_a_lambda_pattern_is_located_at_the_pattern() {
                   main :: IO ()\nmain = print (f (1, True), h 1)\n";
     expect_error_at(source, &[(4, 9), (7, 7)], &[
         "Cannot unify 'Bool' with 'String'",
-        "in the where-binding 'n' (definition of 'f')",
+        // The pattern binding is what the literal is in (it was named
+        // after the first variable the pattern happens to bind).
+        "in a pattern binding of a where group (definition of 'f')",
         "Cannot unify 'Int' with 'Maybe a'",
         "in definition of 'h'",
     ]);
@@ -10330,7 +10343,8 @@ fn error_in_a_record_field_is_located_at_the_field_value_or_pattern() {
 }
 
 // A where binding (GHC 5:13) and a let binding (GHC 10:11) are located in
-// their own bodies, the where binding with its context.
+// their own bodies, each with the binding as its context (the let binding
+// was "in definition of 'g'", Q112).
 #[test]
 fn error_in_a_local_binding_is_located_in_the_binding() {
     let source = format!(
@@ -10338,7 +10352,7 @@ fn error_in_a_local_binding_is_located_in_the_binding() {
          g :: Int -> Int\ng x =\n  let a = x + 1\n      b = a && True\n  in a\n{POSITION_MAIN}");
     expect_error_at(&source, &[(5, 13), (10, 11)], &[
         "in the where-binding 'z' (definition of 'f')",
-        "in definition of 'g'",
+        "in the let-binding 'b' (definition of 'g')",
     ]);
     // A binding that is fine on its own and wrong where it is used: the
     // use. GHC 2:7.
@@ -10353,14 +10367,16 @@ fn error_in_a_local_binding_is_located_in_the_binding() {
     expect_error_at(&source, &[(5, 7)], &["Type signature for the local binding 'g' doesn't match"]);
 }
 
-// A signature inside a where group is located at its line. GHC names the
-// type itself, 4:17; a type carries no positions in mata-ll, so the
-// signature line is the position: 4:5.
+// A type inside a where group's signature is located where it stands, as
+// GHC locates it: 4:17 (it was the signature line, 4:5, while types
+// carried no positions). The binding has no readable signature then, and
+// nothing is reported about its body against one.
 #[test]
 fn error_in_a_local_signature_is_located_at_the_signature() {
     let source = format!(
         "f :: Int -> Int\nf x = h x\n  where\n    h :: Int -> Strin\n    h y = \"a\"\n{POSITION_MAIN}");
-    expect_error_at(&source, &[(4, 5)], &["Unknown type 'Strin'", "in the type signature for 'h'"]);
+    let e = expect_error_at(&source, &[(4, 17)], &["Unknown type 'Strin'", "in the type signature for 'h'"]);
+    assert_eq!(e.matches("Type error").count(), 1, "one mistake, one report: {e}");
 }
 
 // A class's default method (GHC 4:23) and an instance's method (GHC 9:17).
@@ -12251,4 +12267,362 @@ fn gadt_index_reaches_nested_patterns() {
         ),
         &[("f", "Just (GP _)"), ("h", "((GP _):_)")],
     );
+}
+
+// ---------------------------------------------------------------------------
+// W89 — a diagnostic speaks the program's language: it names what the program
+// wrote, reports one mistake once, and says where. GHC's count and positions
+// for the same program are in each test's comment.
+// ---------------------------------------------------------------------------
+
+/// The number of diagnostics in a rendered compile error.
+fn reports(msg: &str) -> usize {
+    msg.matches("Type error: ").count()
+}
+
+/// Q108: one unsolved constraint is reported once per definition, at its
+/// first use in the source, however many uses raise it. `3 + 4` as a
+/// statement of an IO block wants `Num (IO ())` of both literals and of
+/// the `+`, and was reported three times (4:5, 4:3, 4:7). GHC: one error,
+/// at 4:3 ("arising from the literal '3'").
+#[test]
+fn an_unsolved_constraint_is_reported_once_at_its_first_use() {
+    let source = "main :: IO ()\nmain = do\n  print 1\n  3 + 4\n";
+    let msg = expect_error_at(source, &[(4, 3)], &["No instance for 'Num (IO ())'"]);
+    assert_eq!(reports(&msg), 1, "one constraint, one report: {msg}");
+
+    // GHC: 2:9 (`Show a`, once for both uses); 7:3 and 8:3 (`Num (IO a)`
+    // and `Num (IO ())` are two constraints); 11:7, 11:29 and 11:42 (the
+    // two `show id` are at two different types `a -> a`).
+    let source = "f :: a -> a -> String\nf x y = show x <> show y\n\n\
+                  g :: IO ()\ng = do\n  print 1\n  3 + 4\n  5 + 6\n\n\
+                  h :: Bool -> String\nh b = show id <> (if b then show id else show not)\n\n\
+                  main :: IO ()\nmain = g\n";
+    let msg = expect_error_at(
+        source,
+        &[(2, 9), (7, 3), (8, 3), (11, 7), (11, 29), (11, 42)],
+        &["No instance for 'Show a'", "No instance for 'Num (IO a)'", "No instance for 'Num (IO ())'",
+          "No instance for 'Show (a -> a)'", "No instance for 'Show (Bool -> Bool)'"],
+    );
+    assert_eq!(reports(&msg), 6, "GHC's six: {msg}");
+}
+
+/// Constraints that are different constraints are each reported, once:
+/// `x <- 5` in IO wants `Num (IO a)`, and `print (6 + x)` wants `Show a`
+/// and `Num a` of that `a`, which nothing determines. (`Num a` arose at
+/// the `6` and at the `+` and was reported for both.) GHC: the same
+/// three, at 4:8, 5:3 and 5:10.
+#[test]
+fn different_unsolved_constraints_are_each_reported_once() {
+    let source = "main :: IO ()\nmain = do\n  print 1\n  x <- 5\n  print (6 + x)\n";
+    let msg = expect_error_at(source, &[(4, 8), (5, 3), (5, 10)], &[
+        "No instance for 'Num (IO a)'",
+        "so no 'Show' instance can be chosen",
+        "so no 'Num' instance can be chosen",
+    ]);
+    assert_eq!(reports(&msg), 3, "{msg}");
+}
+
+/// Q109: a failed binding is the MARKER at its uses — it unifies with
+/// whatever a use wants — so nothing that uses it is reported. The where
+/// binding `y` fails; `y + z` and `z = y + 1` used to meet the unit type
+/// the failed binding was given ("Cannot unify '()' with 'Int'" at 2:7).
+/// GHC: one error, 4:14.
+#[test]
+fn a_failed_binding_makes_nothing_that_uses_it_fail() {
+    let source = "f :: Int -> Int\nf x = y + z\n  where\n    y = x <> \"a\"\n    z = y + 1\n\nmain :: IO ()\nmain = print (f 1)\n";
+    let msg = expect_error_at(source, &[(4, 14)], &[
+        "Cannot unify 'Int' with 'String'",
+        "in the where-binding 'y' (definition of 'f')",
+    ]);
+    assert_eq!(reports(&msg), 1, "{msg}");
+    assert!(!msg.contains("'()'"), "the stand-in of the failed binding shows: {msg}");
+
+    // Two uses at two different types do not contradict each other either
+    // (the marker is every type), and the same holds for a let binding.
+    // GHC: 3:13 and 6:19 too, and — going on with `Bool` for each `y` —
+    // the uses that do not fit that, 2:23 and 6:24. The marker reports no
+    // use of a failed binding, which is where mata-ll reports fewer.
+    let source = "f :: Int -> String\nf x = show (y + 1) <> y\n  where y = x && True\n\n\
+                  k :: Int -> String\nk x = let y = not x in y <> \"s\"\n\nmain :: IO ()\nmain = putStrLn (f 1)\n";
+    let msg = expect_error_at(source, &[(3, 13), (6, 19)], &[
+        "in the where-binding 'y' (definition of 'f')",
+        "in the let-binding 'y' (definition of 'k')",
+    ]);
+    assert_eq!(reports(&msg), 2, "{msg}");
+}
+
+/// The other direction: mistakes that do not depend on each other are all
+/// reported — two in one expression, one in each binding of a let, one in
+/// each statement of a do block. Inference used to stop at the first of
+/// each equation (three of these six). GHC: the same six, at the same
+/// positions.
+#[test]
+fn independent_mistakes_of_one_definition_are_all_reported() {
+    let source = "f :: Int -> Int\nf x = (x + True) + (x + \"s\")\n\n\
+                  h :: Int -> Int\nh x = let a = x + True\n          b = x + \"s\"\n      in a + b\n\n\
+                  main :: IO ()\nmain = do\n  print (f 1 + True)\n  putStrLn (h 2)\n";
+    let msg = expect_error_at(
+        source,
+        &[(2, 12), (2, 25), (5, 19), (6, 19), (11, 16), (12, 13)],
+        &["in the let-binding 'a' (definition of 'h')", "in the let-binding 'b' (definition of 'h')"],
+    );
+    assert_eq!(reports(&msg), 6, "{msg}");
+}
+
+/// A class constraint of an equation with a mistake in it is not judged on
+/// top of the mistake — what the failed expression would have determined
+/// is unknown (GHC reports no unsolved class constraint next to an
+/// insoluble equality: for this program 2:19 alone). Another definition's
+/// constraints are its own and are reported (GHC, which suppresses them
+/// for the whole module, reports them once the mismatch is gone).
+#[test]
+fn a_mistake_suppresses_the_class_reports_of_its_own_equation_only() {
+    let source = "f :: Int -> String\nf x = show id <> (x <> \"a\")\n\ng :: String\ng = show id\n\nmain :: IO ()\nmain = putStrLn (f 1)\n";
+    let msg = expect_error_at(source, &[(5, 5)], &[
+        "Cannot unify 'Int' with 'String'",
+        "No instance for 'Show (a -> a)'",
+        "in definition of 'g'",
+    ]);
+    assert_eq!(reports(&msg), 2, "one mismatch in f, one missing instance in g: {msg}");
+}
+
+/// Q112, Q113: the context line names the innermost binding the program
+/// wrote, by the kind of group it was written in. A binding of a do
+/// block's `let` said "in definition of 'main'" where the same binding in
+/// a `where` named itself; a lazy pattern's variables said "the
+/// where-binding 'a'" in a program without a `where` (and the one
+/// mismatch was reported once per variable).
+#[test]
+fn the_context_names_the_binding_as_the_program_wrote_it() {
+    let source = "main :: IO ()\nmain = do\n  let n = 1 :: Int\n      s = n <> \"x\"\n  putStrLn s\n";
+    let msg = expect_error_at(source, &[(4, 16)], &[
+        "in the do-block let-binding 's' (definition of 'main')",
+    ]);
+    // GHC goes on with `Int` for `s` and reports `putStrLn s` too (5:12).
+    assert_eq!(reports(&msg), 1, "{msg}");
+
+    let source = "f :: Int -> Int\nf ~(a, b) = 5\n\nmain :: IO ()\nmain = print (f 1)\n";
+    let msg = expect_error_at(source, &[(2, 4)], &[
+        "Cannot unify 'Int' with '(a, b)'",
+        "in the match of a lazy pattern (definition of 'f')",
+    ]);
+    assert_eq!(reports(&msg), 1, "one lazy pattern, one report: {msg}");
+    assert!(!msg.contains("where-binding"), "the program has no where: {msg}");
+
+    // A pattern binding of a let: the match is the pattern binding's,
+    // whichever of its variables' selections meets it — once.
+    let source = "f :: Int -> Int\nf x = let (a, b) = x in a\n\nmain :: IO ()\nmain = print (f 1)\n";
+    let msg = expect_error_at(source, &[(2, 11)], &["in a pattern binding of a let (definition of 'f')"]);
+    assert_eq!(reports(&msg), 1, "{msg}");
+}
+
+/// Q7 and the generated instance-method names: a diagnostic inside an
+/// instance's method names the method and the instance. The definition
+/// the checker checks is `k·Maybe a`, and messages showed it with an
+/// underscore — "Non-exhaustive patterns in 'k_Maybe a'", "in definition
+/// of 'k_Int'", "Equations for 'foo_Int' …" — names no source has. GHC:
+/// "In an equation for 'k' / In the instance declaration for 'K Int'".
+#[test]
+fn an_instance_method_is_named_as_the_method_of_its_instance() {
+    let source = "class K a where\n  k :: a -> Int\n\ninstance K (Maybe a) where\n  k (Just x) = 1\n\n\
+                  instance K Int where\n  k n = n <> 1\n\nmain :: IO ()\nmain = print (k (Just 1))\n";
+    let msg = expect_error_at(source, &[(5, 5), (8, 11)], &[
+        "Non-exhaustive patterns in 'k': missing patterns for Nothing",
+        "in the instance method 'k' of 'K (Maybe a)'",
+        "No instance for 'Semigroup Int'",
+        "in the instance method 'k' of 'K Int'",
+    ]);
+    assert!(!msg.contains("k_"), "a generated name shows: {msg}");
+
+    // A class's default method, checked at an instance that does not
+    // define the method. GHC reports it once, at the class (3:9).
+    let source = "class K a where\n  k :: a -> Int\n  k x = x + 1\n  j :: a -> Int\n\n\
+                  instance K Bool where\n  j _ = 1\n\nmain :: IO ()\nmain = print (j True)\n";
+    expect_error_at(source, &[(3, 9)], &[
+        "in the default method 'k' of class 'K', at the instance 'K Bool'",
+    ]);
+}
+
+/// Q91: a top-level pattern binding is bound under a name of the
+/// parser's, and a diagnostic inside it said "in definition of
+/// '__pat_1'". It is the pattern binding at its position.
+#[test]
+fn a_top_level_pattern_binding_is_described_not_named() {
+    let source = "a :: Int\nb :: [Int]\n(:) a b = 1\n\nmain :: IO ()\nmain = print a\n";
+    let msg = expect_error_at(source, &[(3, 11)], &[
+        "No instance for 'Num [Int]'",
+        "in the pattern binding at 3:1",
+    ]);
+    assert!(!msg.contains("__"), "{msg}");
+}
+
+/// Q106: the binders the guard lowering writes — the parameters that
+/// stand for the argument patterns of equations whose guards fall through,
+/// the lazily bound rest of the equations — are tracked by the linearity
+/// check like any binder, and were named in its messages ("'__pga_4' must
+/// be consumed exactly once", "'__pgj_7' …"). They are described.
+#[test]
+fn linearity_messages_describe_the_binders_of_the_guard_lowering() {
+    let source = "g :: Int -> Maybe Int\ng n = Just n\n\n\
+                  h :: Int %1 -> Int -> Int\nh x n | Just y <- g n, y > 3 = x + x\nh x n = x\n\n\
+                  main :: IO ()\nmain = print (h 1 2)\n";
+    let msg = expect_compile_error(source, &[], &[
+        "the argument must be consumed exactly once — the type of 'h' declares this argument '%1'",
+        "it is used through the local binding 'x', and 'x' is used more than once",
+        "the equations (or alternatives) a failed guard falls through to must be consumed exactly once",
+    ]);
+    assert!(!msg.contains("__pg"), "{msg}");
+}
+
+/// Q129: a type variable the checker numbered is shown under the name the
+/// signature gave it — or, for one inference made up, a letter — never
+/// with its number. The checker's own copy of the signature's `a` printed
+/// as "No instance for 'C (R a3751)'". GHC: "No instance for 'C (R a)'".
+#[test]
+fn a_type_variable_is_never_shown_with_its_number() {
+    let source = "data R a = R a\n\nclass C x where\n  c :: x -> Int\n\nf :: R a -> Int\nf r = c r\n\nmain :: IO ()\nmain = print (f (R 1))\n";
+    let msg = expect_error_at(source, &[(7, 7)], &["No instance for 'C (R a)'"]);
+    assert!(!msg.chars().any(|ch| ch == '\u{b0}'), "{msg}");
+    assert!(!msg.contains("(R a1") && !msg.contains("(R a2") && !msg.contains("(R a3"), "{msg}");
+    // A user variable that ends in digits keeps them.
+    let source = "data R a = R a\n\nclass C x where\n  c :: x -> Int\n\nf :: R t1 -> Int\nf r = c r\n\nmain :: IO ()\nmain = print (f (R 1))\n";
+    expect_compile_error(source, &[], &["No instance for 'C (R t1)'"]);
+}
+
+/// Q132: a type is printed with the parentheses the parser requires (the
+/// printer's own round trip is `kind::printer_tests`). `IO (IO Int)`
+/// printed as 'IO IO Int'.
+#[test]
+fn a_type_is_printed_as_it_parses() {
+    let source = "export nested :: IO (IO Int)\nnested = pure (pure 7)\n\nmain :: IO ()\nmain = pure ()\n";
+    expect_error_at(source, &[(1, 8)], &[
+        "the result has type 'IO (IO Int)'",
+        "the type 'IO Int' (inside 'IO (IO Int)')",
+        "in export declaration of 'nested'",
+    ]);
+    let source = "f :: IO (Maybe Int) -> Int\nf x = x\n\ng :: [Maybe (IO Int)] -> (Int -> Int) -> Int\ng x = x\n\n\
+                  k :: Either (Int -> Int) (IO ()) %1 -> Int\nk x = x\n\nmain :: IO ()\nmain = pure ()\n";
+    expect_compile_error(source, &[], &[
+        "Cannot unify 'IO (Maybe Int)' with 'Int'",
+        "Cannot unify '[Maybe (IO Int)]' with '(Int -> Int) -> Int'",
+        "Cannot unify 'Either (Int -> Int) (IO ())' with 'Int'",
+    ]);
+}
+
+/// Q110: a diagnostic about a declaration says where — at the type inside
+/// the declaration that is wrong. Kind errors carried no position at all
+/// ("in the definition of data type 'T'"). GHC: 1:13 (`Maybe Int Int`),
+/// 9:13 (`Maybe` in the instance head); GHC stops there and reports the
+/// signature (3:6) once those are fixed.
+#[test]
+fn a_kind_error_points_at_the_type_inside_the_declaration() {
+    let source = "data T = T (Maybe Int Int)\n\ng :: Either Int -> Int\ng _ = 1\n\nclass C a where\n  c :: a -> Int\n\n\
+                  instance C (Maybe) where\n  c _ = 1\n\nmain :: IO ()\nmain = print (g undefined)\n";
+    expect_error_at(source, &[(1, 13), (3, 6), (9, 13)], &[
+        "'Maybe Int' is applied to the type argument 'Int'",
+        "in the definition of data type 'T'",
+        "'Either Int' has kind Type -> Type",
+        "in the type signature for 'g'",
+        "'instance C Maybe' is ill-kinded",
+    ]);
+    // An unknown type at its own position, in every kind of declaration.
+    let source = "data D = D Int Nope\n\nnewtype W = W (Maybe Nope2)\n\ntype A = [Nope3]\n\n\
+                  class K a where\n  k :: a -> Nope4\n\nf :: Int -> Nope5\nf x = f x\n\nmain :: IO ()\nmain = pure ()\n";
+    expect_error_at(source, &[(1, 16), (3, 22), (5, 11), (8, 13), (10, 13)], &[
+        "Unknown type 'Nope'", "Unknown type 'Nope2'", "Unknown type 'Nope3'",
+        "Unknown type 'Nope4'", "Unknown type 'Nope5'",
+    ]);
+}
+
+/// A diagnostic about a declaration as a whole stands at the declaration:
+/// a definition without a signature at its first equation, a deriving
+/// clause that cannot be honoured at the type, a duplicate instance at the
+/// second instance. (All three had no position.)
+#[test]
+fn a_declaration_error_stands_at_the_declaration() {
+    let source = "f x = x\n\nmain :: IO ()\nmain = pure ()\n";
+    expect_error_at(source, &[(1, 3)], &["Missing type signature for 'f'", "in definition of 'f'"]);
+    let source = "data F = F (Int -> Int) deriving (Show)\n\nmain :: IO ()\nmain = pure ()\n";
+    expect_error_at(source, &[(1, 6)], &["Show"]);
+    let source = "data T = T\n\ninstance Show T where\n  show _ = \"a\"\n\ninstance Show T where\n  show _ = \"b\"\n\nmain :: IO ()\nmain = pure ()\n";
+    expect_error_at(source, &[(6, 10)], &["Duplicate instance"]);
+}
+
+/// Q118: the missing-method warning stands at the instance head, where
+/// GHC puts it (7:10); it had no position.
+#[test]
+fn the_missing_method_warning_stands_at_the_instance_head() {
+    let source = "class Shape a where\n  area :: a -> Int\n  name :: a -> String\n\ndata Sq = Sq Int\n\n\
+                  instance Shape Sq where\n  area (Sq n) = n * n\n\nmain :: IO ()\nmain = print (area (Sq 2))\n";
+    let result = compile(source, Path::new("."), &[]).expect("GHC accepts this with a warning");
+    let rendered: Vec<String> = result.warnings.iter().map(|w| w.to_string()).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(rendered[0].contains("instance 'Shape Sq' gives no 'name'"), "{}", rendered[0]);
+    assert!(rendered[0].contains("\n  at 7:10, in instance Shape Sq"), "{}", rendered[0]);
+}
+
+/// What is reported after inference points at the expression too: a
+/// method use the monomorphizer finds no implementation for (it was the
+/// head of the equation, 7:6), the use of a linear variable that is one
+/// too many (2:6), a call of an FFI import at a type that cannot cross
+/// (no position at all).
+#[test]
+fn late_diagnostics_point_at_the_expression() {
+    let source = "data C = A | B\n\ninstance Bounded C where\n  minBound = A\n\nmain :: IO ()\nmain = do\n  print 1\n  \
+                  print (case (maxBound :: C) of { A -> 1; B -> 2 })\n";
+    expect_error_at(source, &[(9, 16)], &["No instance for 'maxBound' on type 'C'", "in definition of 'main'"]);
+
+    let source = "use2 :: Int %1 -> Int\nuse2 x =\n  let y = x + 1\n  in y + x\n\nmain :: IO ()\nmain = print (use2 1)\n";
+    expect_error_at(source, &[(4, 10)], &["'x' must be consumed exactly once", "uses it more than once"]);
+
+    let source = "each :: Int -> (b -> acc -> acc) -> acc -> LuaPure \"host.each\" acc\n\nmain :: IO ()\n\
+                  main = putStrLn (show (each 3 (\\f acc -> acc + f 1) (0 :: Int)))\n";
+    expect_error_at(source, &[(4, 24)], &["FFI import 'each': argument 2", "in a use of the FFI import 'each'"]);
+}
+
+/// Syntax and import errors say where like every other diagnostic: the
+/// line with a caret under the position (a parse error showed neither),
+/// and an import error at the import (it had no position).
+#[test]
+fn syntax_and_import_errors_show_the_line() {
+    let msg = expect_compile_error("f :: Int -> Int\nf x = x +* 1\n\nmain :: IO ()\nmain = print (f 1)\n", &[], &[]);
+    assert!(msg.contains(" at 2:"), "{msg}");
+    assert!(msg.contains("\n  2 | f x = x +* 1\n    | "), "the line and a caret: {msg}");
+
+    let msg = expect_compile_error("import Nope\n\nmain :: IO ()\nmain = print 1\n", &[], &[
+        "Import error: Cannot find module 'Nope'",
+        "\n  at 1:8",
+        "\n  1 | import Nope\n    |        ^",
+    ]);
+    assert_eq!(msg.matches("Cannot find module").count(), 1, "{msg}");
+
+    // With a file name the position names the file.
+    let options = mllc::CompileOptions { source_name: Some("prog.mll".to_string()), ..Default::default() };
+    let err = with_compiler_stack(|| {
+        mllc::compile_with_options("main :: IO ()\nmain = print (1 +)) 2\n", Path::new("."), &[], &options)
+    }).err().expect("a syntax error").to_string();
+    assert!(err.contains(" at prog.mll:2:"), "{err}");
+    assert!(err.contains("\n  2 | main = print (1 +)) 2\n"), "{err}");
+}
+
+/// The audit every diagnostic of every compile of a debug build goes
+/// through (`mllc::audit`): no name the compiler made, no numbered type
+/// variable. It runs inside the compiler, so every test of this suite —
+/// expected errors, warnings of the corpus, both fuzzers — is its input;
+/// this test pins what it looks for.
+#[test]
+fn the_audit_finds_the_marks_of_generated_names() {
+    for clean in [
+        "Cannot unify 'Int' with 'a'\n  at 3:7, in definition of 'show_Int'",
+        "No instance for 'C (R t1)'",
+        "'x__y' and 'a_b' are source names",
+    ] {
+        assert!(mllc::audit::generated_names(clean).is_empty(), "{clean}");
+    }
+    assert_eq!(mllc::audit::generated_names("in definition of '__pat_1'"), vec!["__pat_1"]);
+    assert_eq!(mllc::audit::generated_names("'__pga_4' must be consumed exactly once"), vec!["__pga_4"]);
+    assert_eq!(mllc::audit::generated_names("in definition of 'k\u{b7}Maybe a'"), vec!["k\u{b7}Maybe"]);
+    assert_eq!(mllc::audit::generated_names("No instance for 'C (R a\u{b0}3751)'"), vec!["a\u{b0}3751"]);
+    assert_eq!(mllc::audit::generated_names("Unbound variable: <wired-in error>"), vec!["<wired-in error>"]);
 }

@@ -389,14 +389,18 @@ struct CodeGen {
     /// `Head` around the nested generation.
     cur_result_demand: crate::demand::Demand,
     /// The LOCAL function group (a where- or let-bound function) whose
-    /// clause matrix is being emitted, if any: its match fall-off raises
-    /// Haskell's `error` with the function's name ("Non-exhaustive
-    /// patterns in go"), the catchable, position-free message GHC's
-    /// partial-function semantics give — a local function is not
-    /// exhaustiveness-checked at compile time, so its fall-off is live.
-    /// A top-level clause matrix (`None`) keeps the plain Lua `error`
-    /// fall-off its compile-time exhaustiveness check makes unreachable.
+    /// clause matrix is being emitted, if any, and the top-level function
+    /// it is emitted in (`fn_fall_off`, set by `function_stmts`), each as
+    /// the program names it. A match fall-off raises GHC's text for a
+    /// function none of whose equations accepts its arguments
+    /// (`ast::function_failure`: "Non-exhaustive patterns in function
+    /// go"), catchable and without a position: of the innermost local
+    /// group, else of the top-level function. A top-level function's
+    /// patterns are checked for coverage at compile time, but its guards
+    /// are not and its literal patterns only warn, so its fall-off is as
+    /// live as a local function's.
     local_fn_fall_off: Option<String>,
+    fn_fall_off: Option<String>,
     /// The module's DIRECT-PERFORM functions — source name → saturating
     /// argument count — computed by `module_stmts` from
     /// `direct_perform_arity` BEFORE any function body is emitted, so a
@@ -534,6 +538,7 @@ impl CodeGen {
             local_inline_fns: std::collections::HashMap::new(),
             cur_result_demand: crate::demand::Demand::Head,
             local_fn_fall_off: None,
+            fn_fall_off: None,
             direct_perform_fns: std::collections::HashMap::new(),
             performer_slots: std::collections::HashMap::new(),
             fixed_arity: std::collections::HashMap::new(),

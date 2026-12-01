@@ -414,7 +414,7 @@ Every other name is a name of its own as well, as in GHC: a function,
 record field, class method or variable spelled like a Lua reserved word
 or global (`end`, `select`),
 like a function of the runtime library (`show_Int`, `hashmap_insert`),
-or like a definition the compiler generates (`show_Color` next to a
+or like a definition the compiler generates (a `show_Color` next to a
 derived `Show Color`, a specialization's name) is the program's own and
 never replaces, or is replaced by, the compiler's; names that differ
 only in a prime and the text `_prime` (`y'`, `y_prime`), or operators
@@ -666,15 +666,14 @@ patterns in Just k`; a `case` no alternative matches raises
 Non-exhaustive patterns in case`), and a lambda whose pattern does not
 match `Non-exhaustive patterns in lambda`. Why no location: the text is
 a string of the generated program, and a path in it would make the
-generated Lua depend on where the source file lies. The texts of a
-function's failure differ beyond that. GHC writes `Non-exhaustive
-patterns in function f` for all of them; here a local function without
-a matching equation raises `Non-exhaustive patterns in f`, a top-level
-function's fall-off is the bare `Non-exhaustive patterns` with the
-position in the generated Lua in front (CAVEATS.md), a local function
-of one equation whose guards all fail raises `non-exhaustive guards`,
-and a guarded value binding (`limit | n > 100 = 1`) `Non-exhaustive
-guards in 'limit'`. (The
+generated Lua depend on where the source file lies. A function's
+failure follows the same convention: GHC writes `Non-exhaustive
+patterns in function f` whether no pattern matched or every guard
+failed, and so does mata-ll — for a top-level function, a local one, an
+instance's method (`in function k`), an operator (`in function +++`)
+and a guarded value binding (`limit | n > 100 = 1`: `in function
+limit`); a pattern binding whose guards all fail raises GHC's
+`Non-exhaustive guards in pattern binding`. (The
 do-bind failure below does carry
 its location: its text is the argument of `fail`, which a program can
 observe without an exception.)
@@ -944,7 +943,7 @@ function type one arrow longer at every level gets there:
     grow n x sh = grow (n - 1) (fmap (\a _ -> a) x)
                        (\y -> sh (fmap (\g -> g ()) y))
 
-Both are rejected with "is used at more than 16 distinct function-type
+Both are rejected with "is used at more than 17 distinct function-type
 shapes" and a note naming the mechanism, because no finite set of
 copies serves them; GHC's curried calls need no copies and it runs
 both. Restructure the recursion so the arity does not grow.
@@ -1306,9 +1305,9 @@ type-checks and stays sound. Differences from GHC:
   full arity, and a dictionary holds it at the arity its signature shows
   — and so is a function that only moves such values around. Two programs
   GHC runs are compile errors because no copy can serve them: a function
-  that calls through such a type and is used at more than 16 types where
+  that calls through such a type and is used at more than 17 types where
   it is a function type (in practice a polymorphic recursion: "used at
-  more than 16 distinct function-type shapes"); and such a function with
+  more than 17 distinct function-type shapes"); and such a function with
   a class context once it is past its specialization limit or
   polymorphically recursive (one dictionary-passing body serves every
   type). A third stays an error for a rarer shape: a class method that
@@ -1942,15 +1941,26 @@ missing instance arises from ("No instance for 'Num Bool'" at the `+`), the
   lambda against a known function type (its patterns), the branches of an
   `if` or `case`, the body of a `let`, a tuple's components, a clause
   body.
-- **A type has no positions.** An unknown type name or a kind error in a
-  local signature is reported at the signature's line (GHC: at the type
-  name); in a top-level signature or a data declaration it is reported
-  with its context ("in the type signature for 'f'") and no position.
+- **The number of reports can differ.** A mistake is reported once, and
+  so is each mistake that does not depend on it — GHC's rule, and for
+  mismatches GHC's positions. Two lines are drawn differently. A failed
+  expression or binding is a marker that fits every use, so a later
+  misuse of a binding whose own definition failed is not reported; GHC
+  goes on with the type it has (`y = x <> "a"` with `x :: Int` leaves `y
+  :: Int`) and reports `y <> "s"` as well. And an unsolved class
+  constraint ("No instance", "Ambiguous type") is held back only for the
+  equation that has a mismatch in it; GHC holds every one of the module
+  back until no mismatch is left.
 - **A tab is one column.** The lexer counts a tab as one character and the
   excerpt prints it as one space, so the position and the caret under it
   agree; GHC advances to the next multiple of eight and reports a larger
   column for whatever follows a tab.
 
-One mistake is still reported once per constraint it leaves unsolved: `3 +
-4` as a statement of an `IO` block gives "No instance for 'Num (IO a)'"
-at the `+`, the `3` and the `4`, where GHC reports it once, at the `3`.
+An unsolved constraint is reported once per definition, at its first use
+in the source: `3 + 4` as a statement of an `IO` block gives one "No
+instance for 'Num (IO ())'", at the `3`, as in GHC. A type inside a
+declaration is reported where it stands (`data T = T (Maybe Int Int)` at
+the `Maybe`, GHC's position), and the context line names the innermost
+binding the program wrote ("in the where-binding 'y' (definition of
+'f')", "in the instance method 'k' of 'K Int'") where GHC lists every
+enclosing construct.

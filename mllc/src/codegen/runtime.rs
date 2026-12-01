@@ -44,7 +44,11 @@ pub(super) fn ondemand_prelude(body: &str) -> Result<String, String> {
     // Roots: prelude names referenced by the generated body.
     let mut needed: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut work: Vec<&str> = Vec::new();
-    for tok in idents(body) {
+    // (The function a match-failure text names is no reference: without
+    // this, a program's own `drop` or an instance's `show` with a partial
+    // match would pull in the runtime's function of that name.)
+    let scanned = without_failure_names(body);
+    for tok in idents(&scanned) {
         if let Some(name) = all_names.get(tok) && needed.insert(*name) {
             work.push(name);
         }
@@ -83,7 +87,7 @@ pub(super) fn ondemand_prelude(body: &str) -> Result<String, String> {
     // value` at runtime with nothing naming the cause. A compile-time
     // internal error is strictly better, and the extra scan is one linear
     // pass over text this function just built (the F11 promotion pattern).
-    let missing: Vec<&str> = idents(body).chain(code_idents(&out))
+    let missing: Vec<&str> = idents(&scanned).chain(code_idents(&out))
         .filter(|t| all_names.contains(t) && !provided.contains(t))
         .collect();
     if !missing.is_empty() {
@@ -260,6 +264,26 @@ fn code_idents(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Every maximal `[A-Za-z0-9_]` run in `s` (a superset of the Lua identifiers).
+/// `body` with the function names of its match-failure texts blanked
+/// (`ast::function_failure`: the text up to the closing quote of the
+/// string literal it stands in).
+fn without_failure_names(body: &str) -> std::borrow::Cow<'_, str> {
+    let marker = crate::ast::function_failure("");
+    if !body.contains(marker.as_str()) {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(marker.as_str()) {
+        let after = at + marker.len();
+        out.push_str(&rest[..after]);
+        let name_len = rest[after..].find(['"', '\n']).unwrap_or(rest.len() - after);
+        rest = &rest[after + name_len..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 fn idents(s: &str) -> impl Iterator<Item = &str> {
     let b = s.as_bytes();
     let mut i = 0;

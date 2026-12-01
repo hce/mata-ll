@@ -196,11 +196,30 @@ pub struct TLocalDef {
 pub struct TExpr {
     pub kind: TExprKind,
     pub ty: Ty,
+    /// Where the expression this was checked from begins in the source
+    /// (`ast::Expr::start`, set by the checker's `infer_expr` /
+    /// `check_expr_typed`); `None` for an expression the compiler wrote.
+    /// Read by what reports about typed expressions after inference — the
+    /// linear-usage check, the monomorphizer, the check of FFI uses — to
+    /// point at the expression instead of the head of its equation. The
+    /// passes that rewrite the tree keep it where they keep the node
+    /// (`apply_subst`); a node a later pass builds has none, and its
+    /// diagnostics fall back to the enclosing equation.
+    pub span: Option<crate::ast::Span>,
 }
 
 impl TExpr {
     pub fn new(kind: TExprKind, ty: Ty) -> Self {
-        TExpr { kind, ty }
+        TExpr { kind, ty, span: None }
+    }
+
+    /// This expression as beginning at `span`, unless it already says
+    /// where it begins.
+    pub fn at(mut self, span: Option<crate::ast::Span>) -> Self {
+        if self.span.is_none() {
+            self.span = span;
+        }
+        self
     }
 
     /// Apply a substitution to all types in this expression tree.
@@ -210,9 +229,9 @@ impl TExpr {
         // Walk the right spine of bind chains iteratively, collecting
         // frames on the heap. Only recurse for non-spine children.
         enum SpineFrame {
-            Bind { ty: Ty, op: String, lhs: TExpr, lambda_ty: Ty, params: Vec<(String, Ty)> },
-            Seq { ty: Ty, op: String, lhs: TExpr },
-            Let { ty: Ty, binds: Vec<TLocalDef> },
+            Bind { ty: Ty, op: String, lhs: TExpr, lambda_ty: Ty, params: Vec<(String, Ty)>, at: [Option<crate::ast::Span>; 2] },
+            Seq { ty: Ty, op: String, lhs: TExpr, at: Option<crate::ast::Span> },
+            Let { ty: Ty, binds: Vec<TLocalDef>, at: Option<crate::ast::Span> },
         }
 
         let mut spine: Vec<SpineFrame> = Vec::new();
@@ -222,21 +241,23 @@ impl TExpr {
             match current.kind {
                 TExprKind::InfixApp { ref op, .. } if op == ">>=" || op == ">>" => {
                     let ty = current.ty.apply_subst(subst);
+                    let at = current.span;
                     if let TExprKind::InfixApp { op, lhs, rhs } = current.kind {
                         if op == ">>=" {
                             let rhs_ty = rhs.ty.clone();
+                            let rhs_at = rhs.span;
                             if let TExprKind::Lambda { params, body } = rhs.kind {
                                 let lhs = lhs.apply_subst(subst);
                                 let lambda_ty = rhs_ty.apply_subst(subst);
                                 let params = params.into_iter().map(|(n, t)| (n, t.apply_subst(subst))).collect();
-                                spine.push(SpineFrame::Bind { ty, op, lhs, lambda_ty, params });
+                                spine.push(SpineFrame::Bind { ty, op, lhs, lambda_ty, params, at: [at, rhs_at] });
                                 current = *body;
                                 continue;
                             }
                         }
                         // >> or >>= without Lambda rhs
                         let lhs = lhs.apply_subst(subst);
-                        spine.push(SpineFrame::Seq { ty, op, lhs });
+                        spine.push(SpineFrame::Seq { ty, op, lhs, at });
                         current = *rhs;
                         continue;
                     }
@@ -244,12 +265,13 @@ impl TExpr {
                 }
                 TExprKind::Let { binds, body } if !spine.is_empty() => {
                     let ty = current.ty.apply_subst(subst);
+                    let at = current.span;
                     let binds = binds.into_iter().map(|b| TLocalDef {
                         name: b.name,
                         patterns: b.patterns.into_iter().map(|p| p.apply_subst(subst)).collect(),
                         body: b.body.apply_subst(subst),
                     }).collect();
-                    spine.push(SpineFrame::Let { ty, binds });
+                    spine.push(SpineFrame::Let { ty, binds, at });
                     current = *body;
                     continue;
                 }
@@ -263,22 +285,22 @@ impl TExpr {
         // Reconstruct spine bottom-up
         for frame in spine.into_iter().rev() {
             result = match frame {
-                SpineFrame::Bind { ty, op, lhs, lambda_ty, params } => TExpr {
+                SpineFrame::Bind { ty, op, lhs, lambda_ty, params, at } => TExpr { span: at[0],
                     kind: TExprKind::InfixApp {
                         op,
                         lhs: Box::new(lhs),
-                        rhs: Box::new(TExpr {
+                        rhs: Box::new(TExpr { span: at[1],
                             kind: TExprKind::Lambda { params, body: Box::new(result) },
                             ty: lambda_ty,
                         }),
                     },
                     ty,
                 },
-                SpineFrame::Seq { ty, op, lhs } => TExpr {
+                SpineFrame::Seq { ty, op, lhs, at } => TExpr { span: at,
                     kind: TExprKind::InfixApp { op, lhs: Box::new(lhs), rhs: Box::new(result) },
                     ty,
                 },
-                SpineFrame::Let { ty, binds } => TExpr {
+                SpineFrame::Let { ty, binds, at } => TExpr { span: at,
                     kind: TExprKind::Let { binds, body: Box::new(result) },
                     ty,
                 },
@@ -301,7 +323,7 @@ impl TExpr {
     /// escaping some of the passes, which is how `DictMethod`'s child
     /// expression historically got skipped by hand-rolled walkers.
     pub fn map_children(self, f: &mut impl FnMut(TExpr) -> TExpr) -> TExpr {
-        let TExpr { kind, ty } = self;
+        let TExpr { kind, ty, span } = self;
         let kind = match kind {
             k @ (TExprKind::Var(_)
             | TExprKind::Con(_)
@@ -374,7 +396,7 @@ impl TExpr {
                 TExprKind::FfiMaybeArg { value: Box::new(f(*value)) }
             }
         };
-        TExpr { kind, ty }
+        TExpr { span, kind, ty }
     }
 
     /// Read-only twin of [`map_children`](Self::map_children): `f` on every
@@ -525,6 +547,7 @@ impl TExpr {
     /// spine-aware `apply_subst`); only the non-expression payloads that
     /// carry types — lambda parameters and patterns — need their own arms.
     fn apply_subst_node(self, subst: &Subst) -> Self {
+        let span = self.span;
         let ty = self.ty.apply_subst(subst);
         let kind = match self.kind {
             TExprKind::Lambda { params, body } => TExprKind::Lambda {
@@ -549,7 +572,7 @@ impl TExpr {
             },
             other => other,
         };
-        TExpr { kind, ty }.map_children(&mut |c| c.apply_subst(subst))
+        TExpr { span, kind, ty }.map_children(&mut |c| c.apply_subst(subst))
     }
 
     /// In-place counterpart of `Ty::demote_skolems` for a whole expression

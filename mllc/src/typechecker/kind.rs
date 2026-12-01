@@ -189,12 +189,10 @@ fn defaulted_kind_note(what: &str) -> String {
     )
 }
 
-/// Peel parentheses off a type, for shape tests on what the user wrote.
+/// Peel parentheses (and position markers) off a type, for shape tests on
+/// what the user wrote.
 fn strip_paren(ty: &Type) -> &Type {
-    match ty {
-        Type::Paren(inner) => strip_paren(inner),
-        other => other,
-    }
+    ty.bare()
 }
 
 /// Render an AST type for a kind diagnostic, as the user wrote it (no alias
@@ -203,7 +201,9 @@ fn strip_paren(ty: &Type) -> &Type {
 pub(super) fn show_ast_type(ty: &Type) -> String {
     // An application or arrow nested in argument position needs parentheses.
     fn atom(t: &Type) -> String {
-        match t {
+        // (Under the parentheses the source wrote: they are written again
+        // exactly when the type inside needs them.)
+        match t.bare() {
             Type::App(..) | Type::Arrow(..) | Type::Constrained { .. }
             | Type::Forall { .. } | Type::ScopedLuaIO { .. } | Type::IO(_) =>
                 format!("({})", show_ast_type(t)),
@@ -214,17 +214,26 @@ pub(super) fn show_ast_type(ty: &Type) -> String {
         Type::Con(name) => name.clone(),
         Type::Var(name) => name.clone(),
         Type::App(f, a) => format!("{} {}", show_ast_type(f), atom(a)),
-        Type::Arrow(a, b, _) => match a.as_ref() {
-            Type::Arrow(..) => format!("({}) -> {}", show_ast_type(a), show_ast_type(b)),
-            _ => format!("{} -> {}", show_ast_type(a), show_ast_type(b)),
-        },
+        Type::Arrow(a, b, m) => {
+            let arrow = match m {
+                MultAnn::Many => "->".to_string(),
+                MultAnn::One => "%1 ->".to_string(),
+                MultAnn::Var(v) => format!("%{v} ->"),
+            };
+            let side = |t: &Type, left: bool| match t.bare() {
+                Type::Arrow(..) if left => format!("({})", show_ast_type(t)),
+                Type::Forall { .. } | Type::Constrained { .. } => format!("({})", show_ast_type(t)),
+                _ => show_ast_type(t),
+            };
+            format!("{} {} {}", side(a, true), arrow, side(b, false))
+        }
         Type::List(a) => format!("[{}]", show_ast_type(a)),
         Type::IO(a) => format!("IO {}", atom(a)),
         Type::ScopedLuaIO { scope_var, inner } =>
             format!("LuaIO {} {}", scope_var, atom(inner)),
         Type::Forall { var, inner } => format!("forall {}. {}", var, show_ast_type(inner)),
         Type::Unit => "()".to_string(),
-        Type::Paren(inner) => show_ast_type(inner),
+        Type::Paren(inner) | Type::Spanned(_, inner) => show_ast_type(inner),
         Type::Tuple(elems) => format!(
             "({})",
             elems.iter().map(show_ast_type).collect::<Vec<_>>().join(", ")
@@ -256,6 +265,14 @@ impl Checker {
     /// variables — callers default them before storing or displaying.
     fn infer_type_kind(&mut self, ty: &Type, kctx: &mut KindCtx, ctx: &str) -> Kind {
         match ty {
+            // What is reported about a marked type is reported where the
+            // type stands (`type_at`): an undefined name at the name.
+            Type::Spanned(span, inner) => {
+                let outer = self.type_at.replace(*span);
+                let kind = self.infer_type_kind(inner, kctx, ctx);
+                self.type_at = outer;
+                kind
+            }
             Type::Con(name) => {
                 // Type-level string literals parse as `Con "\"…\""`; they are
                 // the (opaque) Symbol kind, consumed only by FFI forms.
@@ -289,7 +306,8 @@ impl Checker {
                 match kf {
                     Kind::Arrow(dom, res) => {
                         if kctx.unify(&ka, &dom).is_err() && kctx.report {
-                            self.push_error_ctx(
+                            // At the argument that has the wrong kind.
+                            self.push_error_part(
                                 DiagnosticKind::KindArgMismatch {
                                     func: show_ast_type(f),
                                     arg: show_ast_type(a),
@@ -297,6 +315,7 @@ impl Checker {
                                     found: kctx.default(&ka),
                                 },
                                 ctx.to_string(),
+                                a.start(),
                             );
                             // The argument's position in the spine of the
                             // type it is applied to.
@@ -326,12 +345,13 @@ impl Checker {
                             // Occurs check: only a type applied to itself
                             // (`t t`) can get here — the infinite kind
                             // `k = k -> …` has no finite solution.
-                            self.push_error_ctx(
+                            self.push_error_part(
                                 DiagnosticKind::Other(format!(
                                     "Kind error: '{}' would need the infinite kind 'k = k -> …': the type is applied to itself, so its kind would have to contain itself",
                                     show_ast_type(ty)
                                 )),
                                 ctx.to_string(),
+                                ty.start(),
                             );
                         }
                         res
@@ -342,7 +362,10 @@ impl Checker {
                             // another use in the same declaration — say so,
                             // rather than calling it a "complete type".
                             let is_var = matches!(strip_paren(f), Type::Var(_));
-                            self.push_error_ctx(
+                            // At the application: where the complete type
+                            // that takes no argument begins (GHC points at
+                            // the application too).
+                            self.push_error_part(
                                 DiagnosticKind::KindSaturatedApp {
                                     ty: show_ast_type(f),
                                     arg: show_ast_type(a),
@@ -350,6 +373,7 @@ impl Checker {
                                     kind: kctx.default(&kf),
                                 },
                                 ctx.to_string(),
+                                f.start(),
                             );
                         }
                         // Recover with a fresh kind so one bad application
@@ -413,7 +437,7 @@ impl Checker {
                     } else if kctx.report
                         && let Some(kind) = self.scope_error(&c.class_name)
                     {
-                        self.push_error_ctx(kind, ctx.to_string());
+                        self.push_error_part(kind, ctx.to_string(), c.span);
                     }
                 }
                 self.infer_type_kind(ty, kctx, ctx)
@@ -444,13 +468,15 @@ impl Checker {
     fn expect_type_kind(&mut self, ty: &Type, expected: &Kind, kctx: &mut KindCtx, ctx: &str) {
         let found = self.infer_type_kind(ty, kctx, ctx);
         if kctx.unify(&found, expected).is_err() && kctx.report {
-            self.push_error_ctx(
+            // At the type whose kind does not fit its position.
+            self.push_error_part(
                 DiagnosticKind::KindMismatch {
                     ty: show_ast_type(ty),
                     expected: kctx.default(expected),
                     found: kctx.default(&found),
                 },
                 ctx.to_string(),
+                ty.start(),
             );
         }
     }
@@ -656,7 +682,8 @@ impl Checker {
             let class_var = class_info.type_var.clone();
             let expected = self.class_kind_of(class_name);
             if kctx.unify(&found, &expected).is_err() {
-                self.push_error_ctx(
+                // At the head's type (GHC: "In the first argument of 'C'").
+                self.push_error_part(
                     DiagnosticKind::InstanceKindMismatch {
                         class: class_name.to_string(),
                         class_var,
@@ -665,6 +692,7 @@ impl Checker {
                         found: kctx.default(&found),
                     },
                     ctx.clone(),
+                    target_type.bare_start(),
                 );
                 if self.defaulted_class_kinds.contains(class_name)
                     && let Some(diag) = self.errors.last_mut()
@@ -836,7 +864,7 @@ impl Checker {
                     pattern_vars(b, out);
                 }
                 Type::App(a, b) => { pattern_vars(a, out); pattern_vars(b, out); }
-                Type::List(a) | Type::IO(a) | Type::Paren(a) => pattern_vars(a, out),
+                Type::List(a) | Type::IO(a) | Type::Paren(a) | Type::Spanned(_, a) => pattern_vars(a, out),
                 Type::ScopedLuaIO { scope_var, inner } => { out.insert(scope_var.clone()); pattern_vars(inner, out); }
                 Type::Forall { inner, .. } | Type::Constrained { ty: inner, .. } => pattern_vars(inner, out),
                 Type::Tuple(es) => es.iter().for_each(|e| pattern_vars(e, out)),
@@ -862,7 +890,7 @@ impl Checker {
                     result_vars(b, bound, out);
                 }
                 Type::App(a, b) => { result_vars(a, bound, out); result_vars(b, bound, out); }
-                Type::List(a) | Type::IO(a) | Type::Paren(a) => result_vars(a, bound, out),
+                Type::List(a) | Type::IO(a) | Type::Paren(a) | Type::Spanned(_, a) => result_vars(a, bound, out),
                 Type::ScopedLuaIO { scope_var, inner } => {
                     result_vars(&Type::Var(scope_var.clone()), bound, out);
                     result_vars(inner, bound, out);
@@ -901,7 +929,7 @@ impl Checker {
                 )),
                 Type::Arrow(a, b, _) => not_a_pattern(a).or_else(|| not_a_pattern(b)),
                 Type::App(a, b) => not_a_pattern(a).or_else(|| not_a_pattern(b)),
-                Type::List(a) | Type::IO(a) | Type::Paren(a) => not_a_pattern(a),
+                Type::List(a) | Type::IO(a) | Type::Paren(a) | Type::Spanned(_, a) => not_a_pattern(a),
                 Type::ScopedLuaIO { inner, .. } => not_a_pattern(inner),
                 Type::Tuple(es) => es.iter().find_map(not_a_pattern),
                 _ => None,
@@ -1071,7 +1099,7 @@ impl Checker {
 
             // Step 2: walk the group's classes against one substitution.
             for &i in &group {
-                if let Decl::ClassDecl { name, type_var, superclasses, methods } = nodes[i] {
+                if let Decl::ClassDecl { name, type_var, superclasses, methods, .. } = nodes[i] {
                     let kv = class_kv[name].clone();
                     // A superclass constrains the SAME variable, so their
                     // kinds must agree. Its kind is the provisional variable
@@ -1227,7 +1255,7 @@ impl Checker {
                 self.kinds.insert(name.clone(), kind);
                 declared.push(name.clone());
             }
-            Decl::TypeFamily { name, params, equations } => {
+            Decl::TypeFamily { name, params, equations, .. } => {
                 // Arity comes from the header parameters when present (so an
                 // equation-less family still gets `k -> … -> Type`), else
                 // from the first equation's pattern count.
@@ -1285,7 +1313,7 @@ impl Checker {
                 let ki = self.infer_type_kind(target, kctx, "");
                 let _ = kctx.unify(&ki, &Kind::Type);
             }
-            Decl::TypeAlias { name, params, ty } => {
+            Decl::TypeAlias { name, params, ty, .. } => {
                 kctx.begin_scope(self.param_kind_seed(name, params));
                 let kb = self.infer_type_kind(ty, kctx, "");
                 // The alias's registered result kind IS its body's kind.
@@ -1330,11 +1358,11 @@ impl Checker {
     /// registered it before this is asked.)
     fn newtype_wrapped_type<'t>(&self, con_name: &Option<String>, inner: &'t Type) -> &'t Type {
         if con_name.is_none() {
-            let mut head = inner;
+            let mut head = inner.unspanned();
             let mut args: Vec<&Type> = Vec::new();
             while let Type::App(f, a) = head {
                 args.push(a);
-                head = f;
+                head = f.unspanned();
             }
             if let Type::Con(h) = head
                 && args.len() == 1
@@ -1363,7 +1391,7 @@ fn type_refs<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
             type_refs(a, out);
             type_refs(b, out);
         }
-        Type::List(a) | Type::IO(a) | Type::Paren(a) => type_refs(a, out),
+        Type::List(a) | Type::IO(a) | Type::Paren(a) | Type::Spanned(_, a) => type_refs(a, out),
         Type::Tuple(elems) => elems.iter().for_each(|e| type_refs(e, out)),
         Type::ScopedLuaIO { inner, .. } | Type::Forall { inner, .. } => type_refs(inner, out),
         Type::Constrained { constraints, ty } => {
@@ -1475,4 +1503,137 @@ fn dependency_groups(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
         }
     }
     groups
+}
+
+#[cfg(test)]
+mod printer_tests {
+    use super::*;
+    use crate::types::{Mult, Ty, TyVar};
+
+    /// A type's structure, written the same way from the checker's `Ty`
+    /// and from the parser's `Type` — what the two printers must agree on.
+    fn ty_shape(t: &Ty) -> String {
+        match t {
+            Ty::Con(n) => n.clone(),
+            Ty::Promoted(n) => format!("'{n}"),
+            Ty::Var(v) => v.name.clone(),
+            Ty::Skolem(n, _) => n.clone(),
+            Ty::Unit => "()".to_string(),
+            Ty::Arrow(a, b, m) => format!(
+                "(fn{} {} {})",
+                if matches!(m, Mult::One) { "1" } else { "" },
+                ty_shape(a), ty_shape(b)),
+            Ty::App(f, a) => format!("(app {} {})", ty_shape(f), ty_shape(a)),
+            Ty::List(a) => format!("(list {})", ty_shape(a)),
+            Ty::IO(a) => format!("(io {})", ty_shape(a)),
+            Ty::LuaIO(s, a) => format!("(luaio {} {})", s.name, ty_shape(a)),
+            Ty::Forall(v, a) => format!("(forall {} {})", v.name, ty_shape(a)),
+            Ty::Tuple(es) => format!("(tuple {})", es.iter().map(ty_shape).collect::<Vec<_>>().join(" ")),
+        }
+    }
+
+    fn ast_shape(t: &Type) -> String {
+        match t.bare() {
+            Type::Con(n) | Type::Var(n) => n.clone(),
+            Type::Promoted(n) => format!("'{n}"),
+            Type::Unit => "()".to_string(),
+            Type::Arrow(a, b, m) => format!(
+                "(fn{} {} {})",
+                if matches!(m, MultAnn::One) { "1" } else { "" },
+                ast_shape(a), ast_shape(b)),
+            Type::App(f, a) => format!("(app {} {})", ast_shape(f), ast_shape(a)),
+            Type::List(a) => format!("(list {})", ast_shape(a)),
+            Type::IO(a) => format!("(io {})", ast_shape(a)),
+            Type::ScopedLuaIO { scope_var, inner } => format!("(luaio {} {})", scope_var, ast_shape(inner)),
+            Type::Forall { var, inner } => format!("(forall {} {})", var, ast_shape(inner)),
+            Type::Tuple(es) => format!("(tuple {})", es.iter().map(ast_shape).collect::<Vec<_>>().join(" ")),
+            other => panic!("not a form of this test: {other:?}"),
+        }
+    }
+
+    /// The type the parser reads from `text`.
+    fn parsed(text: &str) -> Type {
+        let tokens = crate::lexer::lex(&format!("x :: {text}\n"))
+            .unwrap_or_else(|e| panic!("`{text}` does not lex: {e}"));
+        let module = crate::parser::parse(tokens)
+            .unwrap_or_else(|e| panic!("`{text}` does not parse: {}", e[0]));
+        match module.decls.into_iter().next() {
+            Some(Decl::TypeSig { ty, .. }) => ty,
+            other => panic!("`{text}` is no signature: {other:?}"),
+        }
+    }
+
+    /// Q132: a type is printed with the parentheses the parser requires —
+    /// what a diagnostic shows parses back to the type it was printed
+    /// from, for every form a type has, in every position one can stand
+    /// in: an application, `IO` or a quantified type as an argument, as an
+    /// arrow's left side and as a list's or tuple's component; a function
+    /// as an argument and as an arrow's left side; linear arrows; promoted
+    /// constructors; type-family applications (applications like any
+    /// other). `IO (IO Int)` printed as `IO IO Int`, `Maybe (IO Int)` as
+    /// `Maybe IO Int`, `(forall a. a -> a) -> Int` without its
+    /// parentheses. The parser's own printer (`show_ast_type`, for types
+    /// as written) is held to the same rule.
+    #[test]
+    fn a_printed_type_parses_back_to_itself() {
+        let con = |n: &str| Ty::Con(n.to_string());
+        let var = |n: &str| Ty::Var(TyVar { name: n.to_string(), id: u32::MAX });
+        let int = || con("Int");
+        // The parts every form is tried over, simple and compound.
+        let parts: Vec<Ty> = vec![
+            int(),
+            var("a"),
+            Ty::Unit,
+            Ty::Promoted("True".into()),
+            Ty::list(int()),
+            Ty::Tuple(vec![int(), var("a")]),
+            Ty::app(con("Maybe"), int()),
+            Ty::app(Ty::app(con("Either"), int()), var("a")),
+            Ty::app(con("Fam"), Ty::app(con("Maybe"), var("a"))),
+            Ty::io(int()),
+            Ty::io(Ty::io(int())),
+            Ty::lua_io(TyVar { name: "s".into(), id: u32::MAX }, int()),
+            Ty::arrow(int(), int()),
+            Ty::arrow_m(int(), var("a"), Mult::One),
+            Ty::Forall(TyVar { name: "b".into(), id: u32::MAX }, Box::new(Ty::arrow(var("b"), var("b")))),
+        ];
+        let mut cases: Vec<Ty> = parts.clone();
+        for p in &parts {
+            cases.push(Ty::app(con("Maybe"), p.clone()));
+            cases.push(Ty::app(Ty::app(con("Either"), p.clone()), p.clone()));
+            cases.push(Ty::app(var("f"), p.clone()));
+            cases.push(Ty::io(p.clone()));
+            cases.push(Ty::lua_io(TyVar { name: "s".into(), id: u32::MAX }, p.clone()));
+            cases.push(Ty::list(p.clone()));
+            cases.push(Ty::Tuple(vec![p.clone(), int()]));
+            cases.push(Ty::arrow(p.clone(), int()));
+            cases.push(Ty::arrow(int(), p.clone()));
+            cases.push(Ty::arrow_m(p.clone(), p.clone(), Mult::One));
+            cases.push(Ty::Forall(TyVar { name: "c".into(), id: u32::MAX }, Box::new(p.clone())));
+            for q in &parts {
+                cases.push(Ty::app(Ty::app(con("Either"), p.clone()), q.clone()));
+                cases.push(Ty::arrow(p.clone(), q.clone()));
+            }
+        }
+        for ty in &cases {
+            // A promoted constructor is no type of kind Type; it stands
+            // only as an argument.
+            let printed = ty.to_string();
+            let read = parsed(&printed);
+            assert_eq!(ast_shape(&read), ty_shape(ty), "`{printed}` reads back as another type");
+            // …and what the parser read prints, as written, to text that
+            // reads back the same again.
+            let rewritten = show_ast_type(&read);
+            assert_eq!(
+                ast_shape(&parsed(&rewritten)), ty_shape(ty),
+                "`{printed}` rewritten as `{rewritten}` reads back as another type");
+        }
+        assert_eq!(Ty::io(Ty::io(int())).to_string(), "IO (IO Int)");
+        assert_eq!(Ty::app(con("Maybe"), Ty::io(int())).to_string(), "Maybe (IO Int)");
+        assert_eq!(
+            Ty::arrow(
+                Ty::Forall(TyVar { name: "a".into(), id: u32::MAX }, Box::new(Ty::arrow(var("a"), var("a")))),
+                int()).to_string(),
+            "(forall a. a -> a) -> Int");
+    }
 }

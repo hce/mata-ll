@@ -438,7 +438,7 @@ impl CodeGen {
                 Box::new(TExpr::new(TExprKind::Var("error".into()), Ty::Unit)),
                 Box::new(TExpr::new(
                     TExprKind::Lit(TLiteral::Str(
-                        format!("Non-exhaustive guards in '{}'", shown).into_bytes(),
+                        crate::ast::function_failure(shown).into_bytes(),
                     )),
                     Ty::Con("String".into()),
                 )),
@@ -461,13 +461,31 @@ impl CodeGen {
         Some(func)
     }
 
+    /// The statements of one top-level function, whose match fall-off
+    /// names it as the program does (`failure_name`).
     pub(super) fn function_stmts(&mut self, func: &TFunction) -> Vec<Stmt> {
+        let shown = self.failure_name(&func.name);
+        let saved = self.fn_fall_off.replace(shown.clone());
+        let stmts = self.function_stmts_named(func, &shown);
+        self.fn_fall_off = saved;
+        stmts
+    }
+
+    /// A definition's name in the text of its match failure: the source
+    /// name it was generated from — the method `k` for an instance's
+    /// `k·Bool`, `f` for a specialization of `f` — in the spelling its
+    /// module wrote.
+    fn failure_name(&self, name: &str) -> String {
+        let stem = self.fn_origin(name);
+        let written = self.source_names.get(stem).map(String::as_str).unwrap_or(stem);
+        crate::lexer::unqualified(written).to_string()
+    }
+
+    fn function_stmts_named(&mut self, func: &TFunction, shown: &str) -> Vec<Stmt> {
         // Guarded value bindings become guard-chain CAFs first — see
         // `desugar_guarded_value` (and its mirror rule in `slot_always_whnf`).
         let desugared;
-        let shown = crate::ast::shown(self.source_names.get(&func.name).unwrap_or(&func.name))
-            .into_owned();
-        let func = match Self::desugar_guarded_value(func, &shown) {
+        let func = match Self::desugar_guarded_value(func, shown) {
             Some(f) => { desugared = f; &desugared }
             None => func,
         };

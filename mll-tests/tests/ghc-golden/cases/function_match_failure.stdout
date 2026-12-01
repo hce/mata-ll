@@ -1,0 +1,25 @@
+1
+guarded: raised
+7
+operator: raised
+value: raised
+9
+local patterns: raised
+local guards: raised
+1
+let function: raised
+8
+method guards: raised
+method patterns then guards: raised
+4
+pattern guards: raised
+pattern guards, bound: raised
+3
+fall through: raised
+3
+two arguments: raised
+two arguments, first: raised
+13
+guarded pattern binding: raised
+5
+unused: no failure

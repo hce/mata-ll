@@ -21,7 +21,7 @@ use crate::ast::*;
 use crate::fixity::{self, Fixities, Fixity};
 use crate::lexer;
 use crate::parser;
-use crate::types::Diagnostic;
+use crate::types::{Diagnostic, DiagnosticKind};
 
 /// Module loader
 pub struct ModuleLoader {
@@ -189,7 +189,7 @@ impl ModuleLoader {
     }
 
     /// Load and parse a module, caching the result
-    pub fn load_module(&mut self, module_path: &[String]) -> Result<&Module, String> {
+    pub fn load_module(&mut self, module_path: &[String]) -> Result<&Module, ResolveError> {
         let key = module_path.join(".");
 
         if self.loaded.contains_key(&key) {
@@ -217,7 +217,7 @@ impl ModuleLoader {
         // An imported module's lex and parse errors surface through the
         // import-error channel, prefixed with the module that failed.
         let (tokens, pragmas) = lexer::lex_with_pragmas(&source)
-            .map_err(|d| format!("in module '{}': {}", key, d))?;
+            .map_err(|d| syntax_errors_in_module(&key, Some(&display_name), vec![*d]))?;
         // Its pragmas become "ignored pragma" warnings attributed to the
         // imported file, exactly as the root's are in compile_impl.
         for p in &pragmas {
@@ -226,7 +226,7 @@ impl ModuleLoader {
         // An imported module's syntax errors surface through the import-error
         // channel, prefixed with the module that failed to parse.
         let module = parser::parse(tokens)
-            .map_err(|diags| syntax_errors_in_module(&key, &diags))?;
+            .map_err(|diags| syntax_errors_in_module(&key, Some(&display_name), diags))?;
 
         self.loaded.insert(key.clone(), module);
         Ok(self.loaded.get(&key).unwrap())
@@ -430,9 +430,13 @@ impl ModuleLoader {
         let mut import_paths: HashMap<String, Vec<String>> = HashMap::new();
         let mut import_forms: HashMap<String, Vec<ImportItems>> = HashMap::new();
         let mut prelude_forms: Vec<ImportItems> = Vec::new();
+        // Where each module is first imported: the position of an error
+        // about that import (`import_error`).
+        let mut import_at: HashMap<String, Span> = HashMap::new();
         for decl in &module.decls {
-            if let Decl::Import { module_path, items } = decl {
+            if let Decl::Import { module_path, items, span } = decl {
                 let key = module_path.join(".");
+                import_at.entry(key.clone()).or_insert(*span);
                 if key == PRELUDE_KEY {
                     prelude_forms.push(items.clone());
                     continue;
@@ -463,7 +467,7 @@ impl ModuleLoader {
                 let mut chain: Vec<&str> = self.in_progress_stack[start..]
                     .iter().map(String::as_str).collect();
                 chain.push(key);
-                return Err(format!(
+                return Err(self.import_error(own_key, import_at.get(key), format!(
                     "module imports form a cycle: {}\n\
                      mata-ll compiles a program as one unit in which every \
                      module's declarations come after those of the modules it \
@@ -471,16 +475,27 @@ impl ModuleLoader {
                      each other (GHC rejects import cycles for the same \
                      structural reason). Break the cycle by moving the shared \
                      definitions into a module both can import.",
-                    chain.join(" -> ")).into());
+                    chain.join(" -> "))));
             } else {
                 self.in_progress.insert(key.clone());
                 self.in_progress_stack.push(key.clone());
-                let imported = self.load_module(module_path)?.clone();
+                let imported = match self.load_module(module_path) {
+                    Ok(m) => m.clone(),
+                    // A module that cannot be read: at the import.
+                    Err(ResolveError::Import(diags)) => {
+                        return Err(ResolveError::Import(diags.into_iter()
+                            .map(|d| self.at_import(own_key, import_at.get(key), d))
+                            .collect()));
+                    }
+                    Err(e) => return Err(e),
+                };
                 // An imported module's ungroupable infix chains are syntax
                 // errors of that module, reported like its parse errors.
                 let r = self.resolve_module(&imported, key).map_err(|e| match e {
-                    ResolveError::Syntax(diags) =>
-                        ResolveError::Import(syntax_errors_in_module(key, &diags)),
+                    ResolveError::Syntax(diags) => {
+                        let file = self.module_sources.get(key).map(|(n, _)| n.clone());
+                        syntax_errors_in_module(key, file.as_deref(), diags)
+                    }
                     other => other,
                 });
                 self.in_progress.remove(key);
@@ -602,7 +617,7 @@ impl ModuleLoader {
             }
         }
         for d in &module.decls {
-            if let Decl::TypeSig { name, ty } | Decl::ExportSig { name, ty } = d {
+            if let Decl::TypeSig { name, ty, .. } | Decl::ExportSig { name, ty, .. } = d {
                 self.shapes.entry(own.val[name].clone()).or_insert_with(|| type_shape(ty));
             }
         }
@@ -657,13 +672,13 @@ impl ModuleLoader {
                         });
                         if !belongs && e.surface.names.ty.contains_key(t) {
                             let key = &e.key;
-                            return Err(format!(
+                            return Err(self.import_error(own_key, import_at.get(key), format!(
                                 "module '{key}' does not export '{sub}' as part of '{t}'\n\
                                  The import item '{t}({sub})' asks for the constructor, \
                                  field or method '{sub}' of '{t}', and '{key}' exports no \
                                  such member of '{t}'. Write '{t}(..)' for everything \
                                  '{key}' exports of '{t}', or list its exported members \
-                                 (GHC rejects the import the same way).").into());
+                                 (GHC rejects the import the same way).")));
                         }
                     }
                 }
@@ -693,13 +708,13 @@ impl ModuleLoader {
                             .and_then(|ents| ents.first())
                             .and_then(|ent| ent.parent.clone());
                         if let Some(parent) = con_parent {
-                            return Err(format!(
+                            return Err(self.import_error(own_key, import_at.get(key), format!(
                                 "module '{key}' does not export '{n}' by itself: \
                                  '{n}' is a data constructor of '{parent}'\n\
                                  An import list names a constructor through its \
                                  type: write '{parent}(..)' to import the type \
                                  with its constructors (GHC rejects the import \
-                                 the same way).").into());
+                                 the same way).")));
                         }
                         if hiding {
                             // Hiding what isn't offered is harmless;
@@ -710,8 +725,8 @@ impl ModuleLoader {
                                     format!("module '{key}' does not \
                                              export '{n}'")),
                                 context: None,
-                                span: None,
-                                file: None,
+                                span: import_at.get(key).copied(),
+                                file: self.file_of(own_key),
                                 notes: vec![format!(
                                     "the 'hiding' list of 'import {key}' \
                                      names '{n}', which '{key}''s export \
@@ -723,7 +738,7 @@ impl ModuleLoader {
                             });
                             continue;
                         }
-                        return Err(format!(
+                        return Err(self.import_error(own_key, import_at.get(key), format!(
                             "module '{key}' does not export '{n}'\n\
                              An import list can only request names the \
                              imported module's export list offers: its \
@@ -731,7 +746,7 @@ impl ModuleLoader {
                              'module X' re-export entries pass on. Add \
                              '{n}' to '{key}''s export list, or import \
                              '{n}' from its defining module directly \
-                             (GHC rejects this import the same way).").into());
+                             (GHC rejects this import the same way).")));
                     }
                 }
             }
@@ -895,7 +910,11 @@ impl ModuleLoader {
         }
         if let Some((via, names)) = collisions.into_iter().next() {
             let importer = (!is_root).then(|| self.module_label(own_key));
-            return Err(collision_error(&edges[via].key, &names, importer.as_deref()).into());
+            return Err(self.import_error(
+                own_key,
+                import_at.get(&edges[via].key),
+                collision_error(&edges[via].key, &names, importer.as_deref()),
+            ));
         }
 
         // Phase 5: the bare-name tables the rewrite of this module's own
@@ -1213,6 +1232,32 @@ impl ModuleLoader {
     }
 
     /// How a diagnostic names module `key`: its file where it has one.
+    /// The file of module `own_key` as diagnostics name it; `None` for
+    /// the entry module (lib.rs names that one).
+    fn file_of(&self, own_key: &str) -> Option<String> {
+        if own_key == ROOT_KEY {
+            None
+        } else {
+            self.module_sources.get(own_key).map(|(name, _)| name.clone())
+        }
+    }
+
+    /// `d`, an error about an import of module `own_key` that names no
+    /// position of its own, at that import (`at`, in `own_key`'s file).
+    fn at_import(&self, own_key: &str, at: Option<&Span>, mut d: Diagnostic) -> Diagnostic {
+        if d.span.is_none() && d.file.is_none() {
+            d.span = at.copied();
+            d.file = self.file_of(own_key);
+        }
+        d
+    }
+
+    /// The import error `message` about the import at `at` in `own_key`.
+    fn import_error(&self, own_key: &str, at: Option<&Span>, message: String) -> ResolveError {
+        ResolveError::Import(vec![self.at_import(
+            own_key, at, Diagnostic::new(DiagnosticKind::Other(message)))])
+    }
+
     fn module_label(&self, key: &str) -> String {
         match self.module_sources.get(key) {
             Some((display, _)) => format!("'{key}' ({display})"),
@@ -1223,21 +1268,21 @@ impl ModuleLoader {
     /// The compiled program returns ONE table to the Lua host, keyed by
     /// the names its `export` declarations carry in their own modules. Two
     /// modules exporting one name would overwrite each other's entry.
-    fn check_host_exports(&self, program: &Module) -> Result<(), String> {
+    fn check_host_exports(&self, program: &Module) -> Result<(), ResolveError> {
         let mut seen: HashMap<String, String> = HashMap::new();
         for (okey, slice) in runs(&program.origin_spans, &program.decls) {
             for d in slice {
-                let Decl::ExportSig { name, .. } = d else { continue };
+                let Decl::ExportSig { name, span, .. } = d else { continue };
                 let host = self.source_names.get(name).unwrap_or(name).clone();
                 let here = if okey == ROOT_KEY { "this file".to_string() } else { format!("module '{okey}'") };
                 if let Some(prev) = seen.get(&host) {
                     if *prev != here {
-                        return Err(format!(
+                        return Err(self.import_error(okey, Some(span), format!(
                             "'{host}' is exported to the Lua host by both {prev} and {here}\n\
                              The compiled program returns one table with one entry \
                              per exported name, so two 'export {host}' declarations \
                              cannot both be honoured. Rename one of them, or drop \
-                             one of the 'export' declarations."));
+                             one of the 'export' declarations.")));
                     }
                 } else {
                     seen.insert(host, here);
@@ -1439,11 +1484,11 @@ fn is_builtin_syntax(ns: Ns, n: &str) -> bool {
 /// its head name, when the head is a named type, and how many arguments
 /// it is applied to.
 fn newtype_rhs_spine(inner: &Type) -> (Option<&str>, usize) {
-    let mut head = inner;
+    let mut head = inner.unspanned();
     let mut args = 0;
     while let Type::App(f, _) = head {
         args += 1;
-        head = f;
+        head = f.unspanned();
     }
     match head {
         Type::Con(h) => (Some(h.as_str()), args),
@@ -1515,20 +1560,33 @@ impl Placeholders {
 /// reported as an import error naming the module.)
 #[derive(Debug)]
 pub enum ResolveError {
-    Import(String),
+    Import(Vec<Diagnostic>),
     Syntax(Vec<Diagnostic>),
 }
 
 impl From<String> for ResolveError {
     fn from(message: String) -> Self {
-        ResolveError::Import(message)
+        ResolveError::Import(vec![Diagnostic::new(DiagnosticKind::Other(message))])
     }
 }
 
-/// The import error for syntax errors in imported module `key`.
-fn syntax_errors_in_module(key: &str, diags: &[Diagnostic]) -> String {
-    let msgs: Vec<String> = diags.iter().map(|d| d.to_string()).collect();
-    format!("in module '{}': {}", key, msgs.join("\n"))
+/// The import errors for the syntax errors of imported module `key`,
+/// whose text `file` names: each error where it stands in that file, its
+/// message saying which module it is in (the first; the rest follow it).
+fn syntax_errors_in_module(key: &str, file: Option<&str>, diags: Vec<Diagnostic>) -> ResolveError {
+    ResolveError::Import(diags.into_iter().enumerate().map(|(i, mut d)| {
+        if i == 0 {
+            match &mut d.kind {
+                DiagnosticKind::Parse(msg) | DiagnosticKind::Other(msg) =>
+                    *msg = format!("in module '{}': {}", key, msg),
+                _ => {}
+            }
+        }
+        if d.file.is_none() {
+            d.file = file.map(str::to_string);
+        }
+        d
+    }).collect())
 }
 
 /// A fixity declaration for a name its module does not declare.
@@ -1588,7 +1646,7 @@ pub fn group_baseline(
 pub fn prelude_name_visible(module: &Module, prelude: &PreludeScope, name: &str) -> bool {
     let forms: Vec<&ImportItems> = module.decls.iter()
         .filter_map(|d| match d {
-            Decl::Import { module_path, items }
+            Decl::Import { module_path, items, .. }
                 if module_path.len() == 1 && module_path[0] == PRELUDE_KEY => Some(items),
             _ => None,
         })
@@ -2226,8 +2284,8 @@ impl Rename<'_> {
 
     fn decl(&self, decl: &Decl) -> Decl {
         match decl {
-            Decl::TypeSig { name, ty } => Decl::TypeSig {
-                name: self.dv(name), ty: self.ty(ty),
+            Decl::TypeSig { name, ty, span } => Decl::TypeSig {
+                name: self.dv(name), ty: self.ty(ty), span: *span,
             },
             Decl::FunDef { name, clauses } => {
                 let canon = self.dv(name);
@@ -2236,16 +2294,17 @@ impl Rename<'_> {
                     name: canon,
                 }
             }
-            Decl::ExportSig { name, ty } => Decl::ExportSig {
-                name: self.dv(name), ty: self.ty(ty),
+            Decl::ExportSig { name, ty, span } => Decl::ExportSig {
+                name: self.dv(name), ty: self.ty(ty), span: *span,
             },
-            Decl::DataDef { name, type_vars, constructors, deriving } => Decl::DataDef {
+            Decl::DataDef { name, type_vars, constructors, deriving, span } => Decl::DataDef {
+                span: *span,
                 name: self.dt(name),
                 type_vars: type_vars.clone(),
                 constructors: constructors.iter().map(|c| self.constructor(c)).collect(),
                 deriving: deriving.iter().map(|c| self.t(c)).collect(),
             },
-            Decl::NewtypeDef { name, type_vars, con_name, field, inner, deriving } => {
+            Decl::NewtypeDef { name, type_vars, con_name, field, inner, deriving, span } => {
                 // The constructor of an unsettled `newtype N = <type>`:
                 // the head of the right-hand side in the Haskell reading,
                 // settled here; in the shorthand reading the constructor
@@ -2256,7 +2315,7 @@ impl Rename<'_> {
                 let (con_name, inner) = match (con_name, self.newtype_cons.get(name)) {
                     (Some(c), _) => (Some(self.dc(c)), self.ty(inner)),
                     (None, Some(h)) => {
-                        let Type::App(_, arg) = inner else {
+                        let Type::App(_, arg) = inner.unspanned() else {
                             unreachable!("a settled newtype head takes one argument")
                         };
                         (Some(self.dc(h)), self.ty(arg))
@@ -2267,6 +2326,7 @@ impl Rename<'_> {
                     }
                 };
                 Decl::NewtypeDef {
+                    span: *span,
                     name: self.dt(name),
                     type_vars: type_vars.clone(),
                     con_name,
@@ -2275,22 +2335,25 @@ impl Rename<'_> {
                     deriving: deriving.iter().map(|c| self.t(c)).collect(),
                 }
             }
-            Decl::TypeAlias { name, params, ty } => Decl::TypeAlias {
-                name: self.t(name), params: params.clone(), ty: self.ty(ty),
+            Decl::TypeAlias { name, params, ty, span } => Decl::TypeAlias {
+                name: self.t(name), params: params.clone(), ty: self.ty(ty), span: *span,
             },
-            Decl::TypeFamily { name, params, equations } => Decl::TypeFamily {
+            Decl::TypeFamily { name, params, equations, span } => Decl::TypeFamily {
+                span: *span,
                 name: self.t(name),
                 params: params.clone(),
                 equations: equations.iter().map(|eq| TypeFamilyEq {
                     args: eq.args.iter().map(|t| self.ty(t)).collect(),
                     result: self.ty(&eq.result),
+                    span: eq.span,
                 }).collect(),
             },
             // An instance names its class in the module's scope and the
             // methods it defines through that class.
-            Decl::InstanceDecl { class_name, target_type, context, methods } => {
+            Decl::InstanceDecl { class_name, target_type, context, methods, span } => {
                 let class_name = self.t(class_name);
                 Decl::InstanceDecl {
+                    span: *span,
                     target_type: self.ty(target_type),
                     context: context.iter().map(|c| self.constraint(c)).collect(),
                     methods: methods.iter().map(|m| {
@@ -2303,13 +2366,15 @@ impl Rename<'_> {
                     class_name,
                 }
             }
-            Decl::ClassDecl { name, type_var, superclasses, methods } => Decl::ClassDecl {
+            Decl::ClassDecl { name, type_var, superclasses, methods, span } => Decl::ClassDecl {
+                span: *span,
                 name: self.dt(name),
                 type_var: type_var.clone(),
                 superclasses: superclasses.iter().map(|c| self.t(c)).collect(),
                 methods: methods.iter().map(|m| {
                     let canon = self.dv(&m.name);
                     ClassMethod {
+                        span: m.span,
                         ty: self.ty(&m.ty),
                         default_clauses: m.default_clauses.as_ref().map(|cs| {
                             cs.iter().map(|c| self.clause(c, &m.name, &canon)).collect()
@@ -2323,7 +2388,7 @@ impl Rename<'_> {
     }
 
     fn constraint(&self, c: &Constraint) -> Constraint {
-        Constraint { class_name: self.t(&c.class_name), type_arg: self.ty(&c.type_arg) }
+        Constraint { class_name: self.t(&c.class_name), type_arg: self.ty(&c.type_arg), span: c.span }
     }
 
     fn constructor(&self, c: &Constructor) -> Constructor {
@@ -2338,6 +2403,7 @@ impl Rename<'_> {
                 }).collect()),
         };
         Constructor {
+            span: c.span,
             name: self.dc(&c.name),
             external_name: c.external_name.clone(),
             fields,
@@ -2453,6 +2519,7 @@ impl Rename<'_> {
             strict: ld.strict,
             span: ld.span,
             sig_span: ld.sig_span,
+            in_do: ld.in_do,
         }
     }
 
@@ -2762,6 +2829,7 @@ impl Rename<'_> {
                 var: var.clone(), inner: Box::new(self.ty(inner)),
             },
             Type::Paren(x) => Type::Paren(Box::new(self.ty(x))),
+            Type::Spanned(span, x) => Type::Spanned(*span, Box::new(self.ty(x))),
             Type::LuaPure { lua_name, result } => Type::LuaPure {
                 lua_name: lua_name.clone(), result: Box::new(self.ty(result)),
             },
@@ -2811,7 +2879,7 @@ fn type_shape(ty: &Type) -> String {
         Type::ScopedLuaIO { inner, .. } => format!("LuaIO(_,{})", type_shape(inner)),
         Type::Forall { inner, .. } => type_shape(inner),
         Type::Unit => "()".to_string(),
-        Type::Paren(x) => type_shape(x),
+        Type::Paren(x) | Type::Spanned(_, x) => type_shape(x),
         Type::LuaPure { lua_name, result } => format!("LuaPure({},{})", lua_name, type_shape(result)),
         Type::LuaIO { lua_name, result } => format!("LuaIO({},{})", lua_name, type_shape(result)),
         Type::LuaIterator { lua_name, result } => format!("LuaIterator({},{})", lua_name, type_shape(result)),
@@ -2839,7 +2907,7 @@ fn type_shape(ty: &Type) -> String {
 pub fn signature_shapes(decls: &[Decl]) -> HashMap<String, String> {
     let mut shapes = HashMap::new();
     for d in decls {
-        if let Decl::TypeSig { name, ty } | Decl::ExportSig { name, ty } = d {
+        if let Decl::TypeSig { name, ty, .. } | Decl::ExportSig { name, ty, .. } = d {
             shapes.entry(name.clone()).or_insert_with(|| type_shape(ty));
         }
     }

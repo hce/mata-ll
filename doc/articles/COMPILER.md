@@ -734,9 +734,111 @@ node wins without any bookkeeping:
   `Expr::fault`, which looks inside parentheses: `(n)` is never what is
   wrong, `n` is;
 - whoever turns the error into a diagnostic takes the position
-  (`error_at(fallback)`): `check_function` with the clause head as the
-  fallback (an arity error of the equation itself), `check_where_binding`
-  with the binding's own equation.
+  (`error_at(fallback)`). That is `Checker::recover`, at the innermost
+  expression (next section); `check_function` with the clause head as
+  the fallback only for what is about the equation itself (its arity, a
+  parameter pattern).
+
+### One mistake, one report (`recover`, the marker)
+
+`infer_expr` and `check_expr_typed` do not fail inside the check of a
+definition: an error that reaches the wrapper of the expression it arose
+in is reported there (`recover`: at `error_span`, in the binding being
+checked) and the expression then stands for a value of the MARKER type —
+a fresh variable, which unifies with whatever the surrounding expression
+wants. Inference goes on, so:
+
+- *a mistake is reported once.* Nothing that merely consumes a failed
+  expression fails in turn. A `where`/`let` binding with a mistake inside
+  (or a signature that could not be read) gets the marker SCHEME `forall
+  a. a` (`marker_scheme`), so two uses at two types do not contradict
+  each other either. The same words at the same position are said once
+  (a lazy pattern's selectors each match the pattern again).
+- *independent mistakes are all reported.* Two wrong sub-expressions, one
+  mistake in each binding of a group, in each statement, in each equation.
+- *what depended on the lost knowledge is not judged.* The class
+  constraints raised inside the failed expression are dropped with it,
+  and the remaining constraints of the EQUATION are not reported
+  (`check_function`): the failed expression might have solved them. GHC
+  draws this line wider — an insoluble equality anywhere in the module
+  suppresses every unsolved-class report — and narrower in one respect:
+  it goes on with the type it has for a failed application (`y = x <>
+  "a"` at `x :: Int` leaves `y :: Int`) and so reports a later misuse of
+  `y`, which the marker does not.
+- `discharge_wanted_constraints` reports an unsolved constraint (class
+  and type) once per definition, at its first use in the source
+  (`already_reported`); constraints that differ are each reported, as
+  GHC reports them.
+
+The rule that separates consequence from independence: a report is a
+consequence when it could not have been made had the failed expression
+or binding typed as anything at all — a use of it, a class constraint of
+its equation; everything else is independent.
+
+### What a diagnostic names and where it stands (`types::DisplayNames`, `audit.rs`)
+
+A diagnostic speaks the program's language. Three mechanisms keep that:
+
+- **One respelling**, applied by `Diagnostic`'s `Display` to the message,
+  the context line and every note (`DisplayNames::spell`): canonical
+  `Module.name` spellings and resolution's placeholders as written; a
+  generated definition (`ast::minted`) as the source name it stands for —
+  by the checker's table for instance methods, whose generated part is a
+  printed type (`Checker::generated_names`), by the name's stem
+  otherwise; a respelled local binder, a wired-in reference, a field
+  selection as the name inside; and the type variables the compiler
+  numbered (`types::VAR_MARK`: `a°7246`, `_i°700`) under names chosen
+  once for the whole diagnostic (`VarNames`: the signature's name where
+  the variable is a copy of a signature's, the next free letter
+  otherwise). Types are printed by one printer that parenthesises by the
+  grammar's three levels (`Ty::write_at`; `kind::show_ast_type` for a
+  type as written), pinned by a print-and-parse round trip
+  (`kind::printer_tests`).
+- **Descriptions where there is no name.** A binder the compiler invented
+  (`__pat_3`, `__pga_1`, `__pgj_7`, `__tup_2`) has no spelling to give
+  back; the emitter says what it is: `typechecker::def_context` ("the
+  pattern binding at 3:1", "the instance method 'k' of 'K (Maybe a)'",
+  "the default method …, at the instance …" — from `Checker::def_origins`,
+  shared with the monomorphizer), `local_binding_frame` (the context
+  stack `ctx_stack`: where-binding, let-binding, do-block let-binding, a
+  pattern binding of one of those, the match of a lazy pattern — never a
+  kind of binding the program does not contain), `usage::shown_binder`.
+- **The audit** (`audit.rs`). `compile_impl` passes every diagnostic of
+  every compile — errors and warnings — through `audit::check`, which in
+  a debug build panics on a text that shows a generated name
+  (`audit::generated_names`: the `·` of a minted name, the `°` of a
+  numbered variable, the reserved `__` namespace, `<wired-in …>`,
+  `<field …>`, `<scope error …>`). The whole test suite and both fuzzers
+  are its input. A lexer error is exempt (it quotes the file's own
+  characters). `MLL_DIAGNOSTIC_LOG=<file>` appends every diagnostic with
+  the stage that emitted it and whether it carries a position — the
+  census the position rule is counted with.
+
+**Positions.** Every declaration says where it stands (`Decl::span`: the
+name a signature, `data`, `newtype`, `type`, `type family` or `class`
+introduces, the class name of an instance head, the module name of an
+import; constructors, method signatures, family equations and
+constraints carry their own) and every type atom is marked where the
+parser reads it (`Type::Spanned`, the twin of `Expr::Spanned`;
+`Type::start`; shape readers look under markers with `Type::unspanned` /
+`Type::bare`; a marker inside an alias's body is not followed while the
+alias is expanded). The checker keeps the declaration being processed
+(`decl_at`, set by `set_decl_position` in EVERY declaration loop, with
+the file) and the type being read (`type_at`), and `push_error_ctx`
+reports there; a kind error names the offending type (`push_error_part`).
+Checks that run after the loops go back to the signature
+(`at_signature_of`). The typed tree keeps where an expression begins
+(`TExpr::span`), which the linear-usage check (the use that is one too
+many), the monomorphizer (`cur_span` follows the node being processed;
+a default-method copy stays pinned to its instance, `default_sites`) and
+the FFI use check (`spec_sites`: the use that asked for the copy) report
+at. Lexer and parser errors name the file and show the line (`in_root`);
+an import error is a diagnostic at the import (`ModuleLoader::
+import_error`), a syntax error of an imported module one in that
+module's file. Without a position remain: the "no `main` and no
+`export`" warning (a property of the whole module), an export-list
+entry's warnings and errors (the export list carries no positions), and
+a Prelude-redefinition report for a class method or record field.
 
 Three typing rules exist so that the node found inconsistent is the one
 GHC names. A lambda against a known function type is CHECKED
@@ -1117,8 +1219,9 @@ constant folding (§7) can then recognize them.
   ad infinitum → unbounded specializations). For those cases the compiler
   falls back to passing typeclass dictionaries at runtime. So the model is
   "monomorphize by default, dictionary-pass when specialization wouldn't
-  terminate." The guard is a per-function cap (`SPEC_LIMIT`, 16): the
-  trip counts strictly more existing copies than the constant, so a
+  terminate." The guard is a per-function cap (`SPEC_LIMIT`, 17: the
+  number of copies kept, which every check and every message that states
+  the cap reads), so a
   function keeps up to 17 specializations and the 18th distinct
   instantiation trips it (`trip_spec_cap`). The trip purges every copy of
   that function — by recorded name, never by prefix — and switches it to
@@ -1716,8 +1819,14 @@ function's equations are not asked about.
 A function's equations are not under that invariant. Their fall-off is
 the match compiler's: `pattern_match_block_tails` ends every clause
 chain it cannot see to be complete (`clauses_cover_all_constructors`)
-in `error("Non-exhaustive patterns")`, or the named `error_` call
-inside a local function group, and the dead-branch pass of `opt.rs`
+in a raise of GHC's text `Non-exhaustive patterns in function <name>`
+(`ast::function_failure`) without a position — `error_` inside a local
+function group, named after the group; Lua's `error(…, 0)` for a
+top-level function, named after its source name (`CodeGen::failure_name`),
+which keeps the runtime's `error_` out of programs that do not use it;
+the runtime subset is chosen without reading the names in these texts
+(`runtime::without_failure_names`) — and the
+dead-branch pass of `opt.rs`
 drops it behind an unconditional `else`. A `case` in statement position
 goes through the same emitter and keeps that statement too; with the
 failing alternative in front of it, it is unreachable there.

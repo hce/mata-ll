@@ -31,4 +31,4 @@ main = do
 
 -- expect: user error (Pattern match failure in 'do' block at 11:5-10)
 -- expect: 3
--- expect: Non-exhaustive patterns in g
+-- expect: Non-exhaustive patterns in function g

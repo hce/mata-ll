@@ -31,6 +31,7 @@
 //! should display.
 
 pub mod ast;
+pub mod audit;
 pub mod boundary;
 pub mod codegen;
 pub mod dce;
@@ -169,7 +170,7 @@ pub struct CompileOptions {
 pub enum CompileError {
     Lex(types::Diagnostic),
     Parse(Vec<types::Diagnostic>),
-    Import(String),
+    Import(Vec<types::Diagnostic>),
     Type(Vec<types::Diagnostic>),
     /// A post-monomorphization invariant was violated — a compiler bug, not the
     /// user's. Failing here beats emitting known-wrong Lua.
@@ -187,7 +188,13 @@ impl std::fmt::Display for CompileError {
                 }
                 Ok(())
             }
-            CompileError::Import(e) => write!(f, "Import error: {}", e),
+            CompileError::Import(errors) => {
+                for (i, e) in errors.iter().enumerate() {
+                    if i > 0 { writeln!(f)?; }
+                    write!(f, "{}{}", if i == 0 { "Import error: " } else { "" }, e)?;
+                }
+                Ok(())
+            }
             CompileError::Type(errors) => {
                 for e in errors {
                     writeln!(f, "Type error: {}", e)?;
@@ -348,6 +355,9 @@ pub fn compile_with_whnf_refutation(
     compile_impl(source, source_dir, lib_paths, &CompileOptions::default(), false, true)
 }
 
+/// `compile_stages`, with every diagnostic it hands out — the errors of a
+/// failed compile, the warnings of a successful one — passed through the
+/// audit (audit.rs): the one door all diagnostics leave by.
 fn compile_impl(
     source: &str,
     source_dir: &Path,
@@ -356,13 +366,54 @@ fn compile_impl(
     stamp_check: bool,
     whnf_assert: bool,
 ) -> Result<CompileResult, CompileError> {
+    let mut stage = "lexer";
+    let result = compile_stages(source, source_dir, lib_paths, options, stamp_check, whnf_assert, &mut stage);
+    match &result {
+        Ok(compiled) => {
+            for w in &compiled.warnings {
+                audit::check("warning", "warning", w);
+            }
+        }
+        // The lexer quotes the file's own characters (see audit.rs).
+        Err(CompileError::Lex(d)) => audit::log(stage, "error", d.span.is_some(), &d.without_excerpt()),
+        Err(CompileError::Parse(diags))
+        | Err(CompileError::Type(diags))
+        | Err(CompileError::Import(diags)) => {
+            for d in diags {
+                audit::check(stage, "error", d);
+            }
+        }
+        // A compiler bug's own report: internal names are what it is about.
+        Err(CompileError::Internal(_)) => {}
+    }
+    result
+}
+
+/// The compiler's stages, in order. `stage` names the one at work — the
+/// emitter of whatever diagnostics the compile ends with, for the audit's
+/// census.
+#[allow(clippy::too_many_arguments)]
+fn compile_stages(
+    source: &str,
+    source_dir: &Path,
+    lib_paths: &[&Path],
+    options: &CompileOptions,
+    stamp_check: bool,
+    whnf_assert: bool,
+    stage: &mut &'static str,
+) -> Result<CompileResult, CompileError> {
     // Lex
-    let (tokens, pragmas) =
-        lexer::lex_with_pragmas(source).map_err(|d| CompileError::Lex(*d))?;
+    // A lexer or parser error is in the entry file: it names the file
+    // and shows the line, like every later diagnostic (`in_root`).
+    let root_name = options.source_name.as_deref();
+    let (tokens, pragmas) = lexer::lex_with_pragmas(source)
+        .map_err(|d| CompileError::Lex(in_root(vec![*d], source, root_name).remove(0)))?;
 
     // Parse. Infix expressions come back as flat chains; import resolution
     // groups them, once each operator is bound to the entity it denotes.
-    let parsed = parser::parse(tokens).map_err(CompileError::Parse)?;
+    *stage = "parser";
+    let parsed = parser::parse(tokens)
+        .map_err(|diags| CompileError::Parse(in_root(diags, source, root_name)))?;
 
     let mut loader = modules::ModuleLoader::new(source_dir);
     for path in lib_paths {
@@ -387,10 +438,25 @@ fn compile_impl(
     }
     let prelude = prelude_scope(&prelude_decls, prelude_shapes, &checker);
     loader.set_prelude(prelude.clone());
-    let module = loader.resolve_imports(&parsed).map_err(|e| match e {
-        modules::ResolveError::Import(message) => CompileError::Import(message),
-        modules::ResolveError::Syntax(diags) => CompileError::Parse(diags),
-    })?;
+    *stage = "import resolution";
+    let module = match loader.resolve_imports(&parsed) {
+        Ok(module) => module,
+        // An import error stands at the import that failed, in the entry
+        // file unless resolution named an imported one; a syntax error
+        // only resolution can see (an infix chain without a grouping) is
+        // the entry file's.
+        Err(modules::ResolveError::Import(mut diags)) => {
+            for d in &mut diags {
+                if d.file.is_none() {
+                    d.file = options.source_name.clone();
+                }
+            }
+            attach_excerpts(&mut diags, source, root_name, &loader);
+            return Err(CompileError::Import(diags));
+        }
+        Err(modules::ResolveError::Syntax(diags)) =>
+            return Err(CompileError::Parse(in_root(diags, source, root_name))),
+    };
     // Non-fatal resolution diagnostics (an import alias shadowed by a data
     // constructor) — carried into CompileResult.warnings below.
     let import_warnings = loader.take_warnings();
@@ -500,14 +566,20 @@ fn compile_impl(
     // Every CompileError::Type below goes out through this: source-line
     // excerpts attached centrally (see attach_excerpts), never at the
     // construction sites.
-    let enrich = |mut diags: Vec<types::Diagnostic>, loader: &modules::ModuleLoader| {
+    let enrich_with = |mut diags: Vec<types::Diagnostic>,
+                       loader: &modules::ModuleLoader,
+                       names: &types::DisplayNames| {
         attach_excerpts(&mut diags, source, options.source_name.as_deref(), loader);
         for d in &mut diags {
-            d.names = Some(display_names.clone());
+            d.names = Some(names.clone());
         }
         diags
     };
+    let enrich = |diags: Vec<types::Diagnostic>, loader: &modules::ModuleLoader| {
+        enrich_with(diags, loader, &display_names)
+    };
 
+    *stage = "Prelude redefinition";
     let early: Vec<types::Diagnostic> = redefined.iter()
         .filter(|r| r.load_bearing || r.duplicate)
         .map(|r| redefinition_diagnostic(r, options.source_name.as_deref()))
@@ -517,8 +589,16 @@ fn compile_impl(
     }
 
     // Type check
+    *stage = "typechecker";
     checker.set_prelude_decl_count(prelude_count);
     let tir_module = checker.check_module_with_local_start(&mut module, local_start);
+    // From here on a diagnostic may name a definition the checker
+    // generated (the method of an instance): the names table grows by the
+    // checker's own (see types::DisplayNames).
+    let display_names = display_names.clone().with_generated(checker.generated_names.clone());
+    let enrich = |diags: Vec<types::Diagnostic>, loader: &modules::ModuleLoader| {
+        enrich_with(diags, loader, &display_names)
+    };
 
     if !checker.errors.is_empty() {
         let errors = std::mem::take(&mut checker.errors);
@@ -552,8 +632,10 @@ fn compile_impl(
     //               convention, not a dependency);
     //   stamps    — refutes codegen's annotations over exactly the module
     //               codegen will see, so it runs last before generation.
+    *stage = "monomorphizer";
     let mut mono_pass = mono::Monomorphizer::new(&checker);
     let mono_module = mono_pass.run(tir_module);
+    let spec_sites = std::mem::take(&mut mono_pass.spec_sites);
 
     if !mono_pass.errors.is_empty() {
         let mut errors = std::mem::take(&mut mono_pass.errors);
@@ -576,6 +658,7 @@ fn compile_impl(
     // Invariant check: every type-directed `show` must have resolved to a
     // specialized implementation at concrete structured types. A violation means
     // the compiler would emit known-wrong output, so fail loudly instead.
+    *stage = "monomorphizer (deferred)";
     let violations = verify::check(&mono_module);
     if !violations.is_empty() {
         return Err(CompileError::Internal(violations));
@@ -633,7 +716,8 @@ fn compile_impl(
     // instantiates an import's type variable at a type with no FFI form is
     // rejected here — over the functions that survived DCE, so a generic
     // original every use of which was specialized is not reported.
-    let boundary_faults = typechecker::check_boundary_uses(&mono_module);
+    *stage = "FFI use check";
+    let boundary_faults = typechecker::check_boundary_uses(&mono_module, &checker.fn_files, &spec_sites);
     if !boundary_faults.is_empty() {
         return Err(CompileError::Type(enrich(boundary_faults, &loader)));
     }
@@ -673,6 +757,7 @@ fn compile_impl(
     // Generate Lua. The only error codegen can produce is its depth-guard
     // backstop (see CodeGen::gen_expr) — a user-input limit, reported like
     // the equivalent parser/typechecker diagnostics.
+    *stage = "codegen";
     let embed = options.embed_source.map(|mode| (mode, source));
     let generated = codegen::generate(
         &mono_module,
@@ -944,6 +1029,31 @@ fn attach_excerpts(
             d.excerpt = Some(line.replace('\t', " "));
         }
     }
+}
+
+/// Diagnostics of the entry file from the stages before any module is
+/// loaded (the lexer, the parser, the syntax errors of import
+/// resolution): each names the file, when the compile was given its name,
+/// and shows the line its position is in.
+fn in_root(
+    mut diags: Vec<types::Diagnostic>,
+    root_source: &str,
+    root_name: Option<&str>,
+) -> Vec<types::Diagnostic> {
+    for d in &mut diags {
+        let in_root_file = d.file.is_none() || d.file.as_deref() == root_name;
+        if d.file.is_none() {
+            d.file = root_name.map(str::to_string);
+        }
+        if in_root_file
+            && d.excerpt.is_none()
+            && let Some(span) = d.span
+            && let Some(line) = root_source.lines().nth(span.line.saturating_sub(1))
+        {
+            d.excerpt = Some(line.replace('\t', " "));
+        }
+    }
+    diags
 }
 
 /// The clear, user-located error for a rejected baseline redefinition.

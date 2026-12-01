@@ -2196,3 +2196,22 @@ fn wide_parameter_lists_and_calls_stay_within_the_host_frame() {
     );
     assert!(!lua.contains("__unpack(") && !lua.contains("_va1"), "no packing below the budgets");
 }
+
+// A top-level function's match fall-off raises GHC's text with Lua's own
+// `error` at level 0 — no position prefix, and no runtime helper — and the
+// name in the text is no reference to the runtime library: a program's own
+// `drop` with a partial guard chain must not pull in the runtime's `drop`
+// (the runtime subset is chosen from the identifiers of the emitted
+// program, strings included; `runtime::without_failure_names`). (Q124)
+#[test]
+fn a_fall_off_text_pulls_in_no_runtime() {
+    let source = "import Prelude hiding (drop)\n\n\
+                  drop :: Int -> Int -> Int\ndrop n x | n > x = n\n\n\
+                  main :: IO ()\nmain = print (drop 2 1)\n";
+    let lua = compile(source, Path::new("."), &[]).expect("compiles").lua_code;
+    assert!(
+        lua.contains("error(\"Non-exhaustive patterns in function drop\", 0)"),
+        "the fall-off raises GHC's text at level 0:\n{lua}");
+    assert!(!lua.contains("local function drop("), "the runtime's drop was pulled in by the text");
+    assert!(!lua.contains("local function error_("), "no runtime raise helper for a literal text");
+}

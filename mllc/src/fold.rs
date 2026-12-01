@@ -360,7 +360,7 @@ fn subst_literals(expr: TExpr, env: &HashMap<&str, &TLiteral>) -> TExpr {
     if env.is_empty() {
         return expr;
     }
-    let TExpr { kind, ty } = expr;
+    let TExpr { kind, ty, .. } = expr;
     let kind = match kind {
         TExprKind::Var(n) => match env.get(n.as_str()) {
             Some(lit) => TExprKind::Lit((*lit).clone()),
@@ -625,7 +625,7 @@ impl Folder {
             _ => {}
         }
 
-        let TExpr { kind, ty } = expr.map_children(&mut |c| self.fold_expr(c));
+        let TExpr { kind, ty, .. } = expr.map_children(&mut |c| self.fold_expr(c));
         match kind {
             // A `Number` is an IEEE double on every host, never Lua's integer
             // subtype. The monomorphizer already lowers an integer-syntax

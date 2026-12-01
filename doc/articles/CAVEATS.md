@@ -216,7 +216,7 @@ that fails at run time for the values it leaves out:
     reported;
   - the equations of a LOCAL function (`where`, `let`, do-`let`): they
     are not checked, and a value none of them takes raises
-    `Non-exhaustive patterns in <name>` at run time ("`let` bindings",
+    `Non-exhaustive patterns in function <name>` at run time ("`let` bindings",
     below). GHC warns about them as about a top-level function's;
   - a lambda over a pattern (`\(Just x) -> x`) and a pattern binding
     (`let Just k = m`): the match fails at run time, when it is made (for
@@ -238,16 +238,18 @@ literals without a catch-all it also warns ("literal patterns … have no
 catch-all"), because that is the one gap a catch-all alternative always
 closes; a case whose guards may all fail gets no warning.
 
-A function without a matching equation calls:
+A function without a matching equation — no pattern matches, or the
+guards of the equations that match all fail — raises GHC's text for it,
 
-    error("Non-exhaustive patterns")
+    Non-exhaustive patterns in function <name>
 
-A top-level function's message does not include the function name or the
-`.mll` source location, so it can be hard to track down (a caught message
-carries the position in the generated Lua in front, see "`getLine`/`readLine`
-at end of input" below); a local function's names it, `Non-exhaustive patterns
-in <name>`. A lambda whose pattern does not match its argument raises
-`Non-exhaustive patterns in lambda`.
+with the function's name as the program wrote it (a local function's, an
+instance's method, an operator bare: `in function +++`), whatever kind of
+definition it is; a guarded value binding none of whose guards holds
+raises the same text, and a pattern binding with guards `Non-exhaustive
+guards in pattern binding`. The message does not include the `.mll`
+source location GHC puts in front. A lambda whose pattern does not match
+its argument raises `Non-exhaustive patterns in lambda`.
 
 One thing a program can observe differs from GHC without optimization: a
 function that is strict in an argument on every path that returns
@@ -458,11 +460,11 @@ throws an `IOException` satisfying `isEOFError`, mata-ll raises the string
 other error; there is no `isEOFError` predicate, so a handler that must
 distinguish EOF from other failures has to inspect the message. The caught
 string is exactly that text, as is the argument of a caught `error` call.
-(An error the generated code or the runtime raises itself — a zero divisor,
-`Non-exhaustive patterns` from a top-level function — does carry Lua's
-chunk-position prefix, `[string "…"]:LINE: `, in front; match such a message
-by its suffix. A `case` no alternative matches is not one of these: its
-`Non-exhaustive patterns in case` arrives as it is.) `LIO`'s `readLine :: IO String` has the identical EOF
+(An error the generated code or the runtime raises itself — a zero
+divisor — does carry Lua's chunk-position prefix, `[string "…"]:LINE: `,
+in front; match such a message by its suffix. A failed match is not one
+of these: `Non-exhaustive patterns in case` and `Non-exhaustive patterns
+in function <name>` arrive as they are.) `LIO`'s `readLine :: IO String` has the identical EOF
 guard with its own message, `LIO.readLine: end of input` — a string error
 with no typed predicate, like `getLine`'s. `LIO.readStdin`,
 the format-argument reader, is still the raw `io.read` binding: at end of
@@ -526,8 +528,8 @@ local function is defined by one or more equations with guards, exactly
 like a top-level one, in `let`, do-`let` and `where` alike: the
 equations of one name follow each other directly, a guard chain that
 runs out falls through to the NEXT equation, and only past the last
-equation does a mismatch raise `Non-exhaustive patterns in <name>` at
-run time (GHC's partial-function semantics):
+equation does a mismatch raise `Non-exhaustive patterns in function
+<name>` at run time (GHC's partial-function semantics and text):
 
     let classify x | x > 10 = "big"
         classify 0 = "zero"
@@ -759,7 +761,7 @@ SPEC.md). Two consequences to be aware of:
   determining one comes first, or annotate.
 - **A family application that is a function type at some types** cannot
   be called through in a polymorphic recursion, or in a function with a
-  class context that is used at more than 16 types; that is a compile
+  class context that is used at more than 17 types; that is a compile
   error that says so (HASKDIFF, same section).
 
 ## A promoted index must be pinned by a GADT, not a bare phantom

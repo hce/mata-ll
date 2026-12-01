@@ -39,11 +39,10 @@ fn argument_types(ty: &Ty, width: usize) -> Vec<Option<Ty>> {
 /// (`~(_, _)`: `Parser::take_lazy`) has a name of the compiler's own,
 /// which is no name of the program's: the context then names what the
 /// binding is.
-fn where_binding_context(name: &str, ctx: &str) -> String {
-    if name.starts_with(crate::ast::LAZY_PATTERN_PREFIX) {
-        format!("the match of a lazy pattern ({ctx})")
-    } else {
-        format!("the where-binding '{name}' ({ctx})")
+fn where_binding_context(ld: &LocalDef, ctx: &str) -> String {
+    match local_binding_frame(ld, LocalGroup::Where, &[]) {
+        Some(frame) => format!("{frame} ({ctx})"),
+        None => ctx.to_string(),
     }
 }
 
@@ -113,7 +112,190 @@ fn lower_match_failures(e: &mut TExpr) {
     }
 }
 
+/// How a `where`/`let` binding is named in a context line, by the kind
+/// of group the program wrote it in. `None` for a binding the compiler
+/// wrote — a join point of the guard lowering, a lazy pattern's selector,
+/// a section's shared operand (`LocalDef::span` is `None` for those):
+/// what is inside one is in whatever binding the PROGRAM put it in, and a
+/// context line never names a kind of binding the program does not have
+/// (a lazy pattern in a program without `where` was "the where-binding",
+/// Q113).
+fn local_binding_frame(ld: &LocalDef, group: LocalGroup, patterns: &[Span]) -> Option<String> {
+    // The variable the parser put where a lazy pattern stood, and the
+    // selectors of the pattern's variables over it (the one binding the
+    // compiler writes under a name of the program's): what is checked in
+    // them is the lazy pattern's match.
+    if ld.name.starts_with(crate::ast::LAZY_PATTERN_PREFIX)
+        || (ld.span.is_none() && !ld.name.starts_with("__"))
+    {
+        return Some("the match of a lazy pattern".to_string());
+    }
+    ld.span?;
+    let kind = match group {
+        LocalGroup::Where => "where-binding",
+        LocalGroup::Let if ld.in_do => "do-block let-binding",
+        LocalGroup::Let => "let-binding",
+    };
+    Some(if is_pattern_binding(ld) || ld.span.is_some_and(|at| patterns.contains(&at)) {
+        // A local pattern binding (`(a, b) = e`): the parser binds the
+        // matched value under a name of its own.
+        format!("a pattern binding of a {}", match group {
+            LocalGroup::Where => "where group",
+            LocalGroup::Let if ld.in_do => "do-block let",
+            LocalGroup::Let => "let",
+        })
+    } else {
+        format!("the {kind} '{}'", ld.name)
+    })
+}
+
+/// Is `ld` the binding the parser writes for the value a local pattern
+/// binding matches (`(a, b) = e`: `__tup_N`, of which `a` and `b` are
+/// selections)?
+fn is_pattern_binding(ld: &LocalDef) -> bool {
+    ld.name.starts_with("__") && !crate::ast::is_local_binder(&ld.name)
+}
+
+/// Where the pattern bindings of a local group stand: every binding a
+/// pattern binding lowers to stands at the pattern's position, the
+/// selections of its variables too, and what is checked in any of them
+/// is the pattern binding's match (`local_binding_frame`).
+fn pattern_binding_spans(binds: &[LocalDef]) -> Vec<Span> {
+    binds.iter().filter(|ld| is_pattern_binding(ld)).filter_map(|ld| ld.span).collect()
+}
+
+/// The two kinds of local binding group (`local_binding_frame`).
+#[derive(Clone, Copy)]
+enum LocalGroup {
+    Where,
+    Let,
+}
+
 impl Checker {
+
+    // --- Where a diagnostic is: the binding it is in ---
+
+    /// The context line of a diagnostic arising now: the innermost binding
+    /// being checked, as the program wrote it, and the definition it
+    /// belongs to (`ctx_stack`).
+    pub(super) fn context_now(&self) -> Option<String> {
+        match self.ctx_stack.as_slice() {
+            [] => None,
+            [def] => Some(def.clone()),
+            [def, .., inner] => Some(format!("{inner} ({def})")),
+        }
+    }
+
+    /// Run `check` inside the binding `frame` names (none for a binding
+    /// the compiler wrote). An error that leaves the binding keeps the
+    /// binding's context (`error_ctx`), as it keeps its position.
+    fn in_binding<T>(
+        &mut self,
+        frame: Option<String>,
+        check: impl FnOnce(&mut Self) -> Result<T, DiagnosticKind>,
+    ) -> Result<T, DiagnosticKind> {
+        let Some(frame) = frame else { return check(self) };
+        self.ctx_stack.push(frame);
+        let r = check(self);
+        if r.is_err() && self.error_ctx.is_none() {
+            self.error_ctx = self.context_now();
+        }
+        self.ctx_stack.pop();
+        r
+    }
+
+    /// Report the error `e` that has propagated to here: at the position
+    /// inference recorded for it (or `fallback`), in the binding it arose
+    /// in (or the one being checked now, or `ctx`).
+    fn report(&mut self, e: DiagnosticKind, ctx: Option<String>, fallback: Span) {
+        let ctx = self.error_ctx.take()
+            .or_else(|| self.context_now())
+            .or(ctx)
+            .unwrap_or_else(|| "this definition".to_string());
+        let span = self.error_at(fallback);
+        self.push_error_span(e, ctx, span);
+    }
+
+    /// What is pending of the constraints inference collects, to roll back
+    /// to when an expression fails (`recover`).
+    fn pending_mark(&self) -> (usize, usize, usize) {
+        (self.wanted.len(), self.lit_pat_eq_wanted.len(), self.empty_cases.len())
+    }
+
+    /// ONE MISTAKE, ONE REPORT. An expression whose check failed is
+    /// reported here — once, at the innermost expression responsible
+    /// (`error_span`), in the binding it stands in — and then stands for a
+    /// value of the MARKER type: a fresh variable, which unifies with
+    /// whatever the surrounding expression wants of it and so makes
+    /// nothing around it fail in turn. Inference goes on, and a second,
+    /// independent mistake elsewhere in the definition is found and
+    /// reported as well (GHC reports every insoluble equality of a module;
+    /// this stopped at the first of each equation). What the failed
+    /// expression would have determined is lost with it, so everything
+    /// that could only be judged with that knowledge is left unjudged:
+    /// the class constraints the expression raised are dropped here, and
+    /// the definition's remaining ones are not reported
+    /// (`discharge_wanted_constraints`, GHC's rule: an insoluble equality
+    /// suppresses the unsolved-class reports).
+    fn recover(&mut self, e: DiagnosticKind, mark: (usize, usize, usize), at: Option<Span>) -> Ty {
+        self.wanted.truncate(mark.0);
+        self.lit_pat_eq_wanted.truncate(mark.1);
+        self.empty_cases.truncate(mark.2);
+        let ctx = self.error_ctx.take()
+            .or_else(|| self.context_now())
+            .unwrap_or_else(|| "this definition".to_string());
+        let span = self.error_span.take().or(at).or(self.clause_span);
+        match span {
+            Some(span) => self.push_error_span(e, ctx, span),
+            None => self.push_error_ctx(e, ctx),
+        }
+        // One mistake can be met twice on the way — the selectors of a
+        // lazy pattern's variables each match the pattern again: said
+        // once (the same words at the same place).
+        if let Some((last, earlier)) = self.errors.split_last()
+            && last.span.is_some()
+        {
+            let said = last.to_string();
+            if earlier.iter().rev().take(8).any(|d| d.span == last.span && d.to_string() == said) {
+                self.errors.pop();
+            }
+        }
+        self.fresh_var("_err")
+    }
+
+    /// Has this unsolved constraint been reported for the definition
+    /// already (`reported`, by kind of report, class and type)? If so the
+    /// report stays the one there is, moved to `span` when that is
+    /// earlier in the source; if not, the error about to be pushed is
+    /// recorded as the report.
+    fn already_reported(
+        &mut self,
+        reported: &mut HashMap<(String, String), usize>,
+        what: &str,
+        class: &str,
+        ty: &Ty,
+        span: Span,
+    ) -> bool {
+        let key = (format!("{what} {class}"), ty.to_string());
+        if let Some(&at) = reported.get(&key) {
+            if let Some(e) = self.errors.get_mut(at)
+                && e.span.is_some_and(|s| (span.line, span.col) < (s.line, s.col))
+            {
+                e.span = Some(span);
+            }
+            return true;
+        }
+        reported.insert(key, self.errors.len());
+        false
+    }
+
+    /// The scheme of a binding whose definition failed: the marker type at
+    /// every use (`recover`) — `forall a. a`, so two uses at two types do
+    /// not contradict each other either.
+    fn marker_scheme(&mut self) -> Scheme {
+        let a = self.fresh_tyvar("_err");
+        Scheme { vars: vec![a.clone()], mult_vars: vec![], ty: Ty::Var(a) }
+    }
 
     // --- Function checking ---
 
@@ -139,7 +321,7 @@ impl Checker {
                          the first equation binds {} {}, this one binds {} {}",
                         name, n, plural(n), odd.patterns.len(), plural(odd.patterns.len()),
                     )),
-                    format!("definition of '{}'", name),
+                    self.def_context(name),
                     odd.span,
                 );
                 if let Some(diag) = self.errors.last_mut() {
@@ -178,7 +360,7 @@ impl Checker {
                         declared_ty,
                         if arity == 0 { "none".to_string() } else { format!("only {}", count(arity)) },
                     )),
-                    format!("definition of '{}'", name),
+                    self.def_context(name),
                     first.span,
                 );
                 if let Some(diag) = self.errors.last_mut() {
@@ -267,9 +449,12 @@ impl Checker {
 
         for (clause_idx, clause) in clauses.iter().enumerate() {
             let clause_ctx = if clauses.len() > 1 {
-                format!("clause {} of '{}'", clause_idx + 1, name)
+                match self.def_origins.get(name) {
+                    Some(_) => format!("clause {} of {}", clause_idx + 1, self.def_context(name)),
+                    None => format!("clause {} of '{}'", clause_idx + 1, name),
+                }
             } else {
-                format!("definition of '{}'", name)
+                self.def_context(name)
             };
 
             // Snapshot the wanted-constraint list: if the clause fails, its
@@ -285,8 +470,24 @@ impl Checker {
             let wanted_before = self.wanted.len();
             let lit_pat_before = self.lit_pat_eq_wanted.len();
             let empty_cases_before = self.empty_cases.len();
+            let errors_before = self.errors.len();
             match self.check_clause(clause, &fresh_ty, &sig_skolems, &clause_ctx) {
                 Ok((tc, clause_subst)) => {
+                    // An equation with a mistake in it (reported where it
+                    // is; the failed expression is the marker, `recover`):
+                    // what the failed expression would have determined is
+                    // unknown, so a class constraint the equation leaves
+                    // over may be one it would have solved, and an empty
+                    // case's scrutinee one it would have typed. They are
+                    // not judged on top of the mistake — GHC reports no
+                    // unsolved class constraint next to an insoluble
+                    // equality either. The other equations' constraints
+                    // are theirs and are judged.
+                    if self.errors.len() > errors_before {
+                        self.wanted.truncate(wanted_before);
+                        self.lit_pat_eq_wanted.truncate(lit_pat_before);
+                        self.empty_cases.truncate(empty_cases_before);
+                    }
                     tclauses.push(tc);
                     // Merge, don't just compose: each clause is checked against
                     // the same signature, so two clauses routinely bind the
@@ -311,8 +512,7 @@ impl Checker {
                     // the clause head is the fallback for one that is about
                     // the equation itself (its arity against a type that is
                     // no function).
-                    let span = self.error_at(clause.span);
-                    self.push_error_span(e, clause_ctx, span);
+                    self.report(e, Some(clause_ctx), clause.span);
                 }
             }
         }
@@ -443,8 +643,8 @@ impl Checker {
             // declared type is what the rule is ABOUT, so it is named.)
             let col_tys = argument_types(&fresh_ty, width);
             self.report_coverage(
-                &format!("'{}'", name),
-                format!("definition of '{}'", name),
+                &self.def_named(name),
+                self.def_context(name),
                 &rows, &col_tys, Some(clauses[0].span),
             );
         }
@@ -542,6 +742,12 @@ impl Checker {
         // reached the type-erased runtime show, printing `()`.) A variable
         // a use DOES fix has been substituted away and is not free here.
         let determined: HashSet<TyVar> = type_vars.iter().cloned().collect();
+        // One unsolved constraint is reported once per definition, at its
+        // first use in the source, however many uses raise it (`3 + 4` at
+        // `IO ()` wants `Num (IO ())` of both literals and of the `+`;
+        // GHC solves the later wanteds from the first and reports that
+        // one). The errors pushed below are found again by class and type.
+        let mut reported: HashMap<(String, String), usize> = HashMap::new();
         // The empty cases whose scrutinee type was still open where they
         // stood (`check_case`): the binding is solved now, so the type is
         // either known or one nothing will ever fix — and a value of an
@@ -551,8 +757,8 @@ impl Checker {
             let missing = self.empty_case_witnesses(&rty);
             if !missing.is_empty() {
                 self.report_missing_patterns(
-                    &format!("case expression in '{}'", name),
-                    format!("definition of '{}'", name),
+                    &format!("case expression in {}", self.def_named(name)),
+                    self.def_context(name),
                     &missing,
                     Some(use_span.unwrap_or(span)),
                 );
@@ -564,6 +770,9 @@ impl Checker {
             // binding's own span otherwise (a clause head, a signature).
             let span = use_span.unwrap_or(span);
             if !self.has_instance(&class, &rty) {
+                if self.already_reported(&mut reported, "no instance", &class, &rty, span) {
+                    continue;
+                }
                 // When the failure is an instance whose declared context is
                 // unsatisfied, say WHICH context constraint failed and at
                 // what type — "No instance for 'Show (Tree Blob)'" alone
@@ -572,7 +781,7 @@ impl Checker {
                 let fail_note = monad_fail_note(&class);
                 self.push_error_span(
                     DiagnosticKind::NoInstance { class, ty: rty },
-                    format!("definition of '{}'", name),
+                    self.def_context(name),
                     span,
                 );
                 if let Some(diag) = self.errors.last_mut() {
@@ -600,9 +809,12 @@ impl Checker {
                 // while the skip also silenced the missing-context branch
                 // below, so `bump :: m Int -> m Int; bump x = x >>= …`
                 // typechecked with no `Monad m` in its signature (T10).
+                if self.already_reported(&mut reported, "ambiguous", &class, &rty, span) {
+                    continue;
+                }
                 self.push_error_span(
                     DiagnosticKind::AmbiguousType { class, ty: rty },
-                    format!("definition of '{}'", name),
+                    self.def_context(name),
                     span,
                 );
             } else {
@@ -665,9 +877,12 @@ impl Checker {
                                 crate::types::paren_ty(&shown), crate::types::paren_ty(&shown),
                             )
                         });
+                    if self.already_reported(&mut reported, "stuck", &lc, &shown, span) {
+                        continue;
+                    }
                     self.push_error_span(
                         DiagnosticKind::NoInstance { class: lc, ty: shown },
-                        format!("definition of '{}'", name),
+                        self.def_context(name),
                         span,
                     );
                     if let Some(diag) = self.errors.last_mut() {
@@ -708,9 +923,8 @@ impl Checker {
                                 // appended id digits here, where the name
                                 // is KNOWN to be freshened. The display
                                 // prints verbatim.
-                                let trimmed = v.name
-                                    .trim_end_matches(|c: char| c.is_ascii_digit());
-                                let name = if trimmed.is_empty() { "a" } else { trimmed };
+                                let stem = v.stem();
+                                let name = if stem.is_empty() { "a" } else { stem };
                                 TyVar { name: name.to_string(), id: v.id }
                             });
                         let fail_note = monad_fail_note(&rc);
@@ -720,9 +934,14 @@ impl Checker {
                         let lit_pat_note = (rc == "Eq" && self.lit_pat_eq_wanted.iter().any(|t| {
                             t.apply_subst(&overall_subst).demote_skolems(&demote).free_vars().contains(&v)
                         })).then(|| literal_pattern_eq_note(&shown.name));
+                        if self.already_reported(
+                            &mut reported, "missing context", &rc, &Ty::Var(shown.clone()), span,
+                        ) {
+                            continue;
+                        }
                         self.push_error_span(
                             DiagnosticKind::MissingContextConstraint { class: rc, ty: Ty::Var(shown) },
-                            format!("definition of '{}'", name),
+                            self.def_context(name),
                             span,
                         );
                         if let Some(diag) = self.errors.last_mut() {
@@ -889,12 +1108,26 @@ impl Checker {
             || c == "Hashable"
     }
 
+    /// One equation of a definition, as the binding `ctx` names
+    /// (`ctx_stack`'s bottom while it is checked).
     pub(super) fn check_clause(&mut self, clause: &Clause, fun_ty: &Ty, sig_skolems: &HashMap<TyVar, Ty>, ctx: &str) -> Result<(TClause, Subst), DiagnosticKind> {
         // Start each clause with no recorded error position (`error_span`):
         // an error raised while checking this clause records where it is,
         // and the caller reports it there.
         self.error_span = None;
+        self.error_ctx = None;
         self.error_notes.clear();
+        let outer_stack = std::mem::take(&mut self.ctx_stack);
+        let outer_span = self.clause_span.replace(clause.span);
+        let r = self.in_binding(Some(ctx.to_string()), |ck| {
+            ck.check_clause_in(clause, fun_ty, sig_skolems, ctx)
+        });
+        self.ctx_stack = outer_stack;
+        self.clause_span = outer_span;
+        r
+    }
+
+    fn check_clause_in(&mut self, clause: &Clause, fun_ty: &Ty, sig_skolems: &HashMap<TyVar, Ty>, ctx: &str) -> Result<(TClause, Subst), DiagnosticKind> {
         let mut local_env = self.env.clone();
         // Every signature variable is RIGID for the whole clause, patterns
         // included: the substitution starts as the skolemization itself, so
@@ -976,20 +1209,27 @@ impl Checker {
         let mut where_reg_tys: Vec<Ty> = Vec::with_capacity(clause.where_binds.len());
         let mut where_shadowed: Vec<Option<Scheme>> = Vec::with_capacity(clause.where_binds.len());
         let mut where_sigs: Vec<Option<LocalSig>> = Vec::with_capacity(clause.where_binds.len());
+        let mut unsigned: Vec<&str> = Vec::new();
         for ld in &clause.where_binds {
             // A binding with a signature (C6) is registered at its DECLARED
             // type, generalized over the signature's own variables, so a
             // sibling checked earlier already uses it polymorphically — the
             // rigid check against the body comes in check_where_binding.
+            let sig_errors = self.errors.len();
             let sig = match self.local_sig(ld) {
                 Ok(sig) => sig,
                 Err(e) => {
                     // At the signature line.
                     let at = self.error_at(ld.sig_span.or(ld.span).unwrap_or(clause.span));
-                    self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
+                    self.push_error_span(e, where_binding_context(ld, ctx), at);
                     None
                 }
             };
+            // A binding whose signature could not be read has no type to
+            // be used at: it is the marker, like one whose body failed.
+            if self.errors.len() > sig_errors {
+                unsigned.push(ld.name.as_str());
+            }
             let reg_ty = if let Some(sig) = &sig {
                 sig.ty.clone()
             } else if ld.patterns.is_empty() {
@@ -1024,10 +1264,21 @@ impl Checker {
         // used at two types could not exist. Checking the definitions first
         // lets each binding be GENERALIZED like a `let` group.
         let mut twhere = Vec::new();
+        // The bindings whose definition failed: each is the marker at its
+        // uses (`recover`), so nothing that uses one is reported for it.
+        let mut where_failed: HashSet<&str> = unsigned.into_iter().collect();
+        let where_patterns = pattern_binding_spans(&clause.where_binds);
         for (ld, sig) in clause.where_binds.iter().zip(&where_sigs) {
-            twhere.push(self.check_where_binding(
-                ld, sig.as_ref(), fun_ty, &where_group, clause.span, ctx, &local_env, &mut subst,
-            )?);
+            let errors_before = self.errors.len();
+            let tdef = self.in_binding(local_binding_frame(ld, LocalGroup::Where, &where_patterns), |ck| {
+                ck.check_where_binding(
+                    ld, sig.as_ref(), fun_ty, &where_group, clause.span, ctx, &local_env, &mut subst,
+                )
+            })?;
+            if self.errors.len() > errors_before {
+                where_failed.insert(ld.name.as_str());
+            }
+            twhere.push(tdef);
         }
 
         // Generalize each where-binding over the outer environment, exactly
@@ -1048,7 +1299,11 @@ impl Checker {
         let constraint_bound = self.constraint_bound_vars(&subst);
         let mut where_schemes: Vec<Scheme> = Vec::with_capacity(clause.where_binds.len());
         let mut quantified: HashSet<TyVar> = HashSet::new();
-        for reg_ty in &where_reg_tys {
+        for (ld, reg_ty) in clause.where_binds.iter().zip(&where_reg_tys) {
+            if where_failed.contains(ld.name.as_str()) {
+                where_schemes.push(self.marker_scheme());
+                continue;
+            }
             let bind_ty = reg_ty.apply_subst(&subst);
             let genv = local_env.applied(&subst);
             let mut scheme = self.generalize(&genv, &bind_ty);
@@ -1207,26 +1462,21 @@ impl Checker {
             tpatterns.push(tp);
         }
 
-        // On failure, record the error and continue with a placeholder that
-        // can never reach codegen. The failed body's substitution is lost
-        // (we continue with Subst::empty()), so class constraints emitted
-        // while inferring it reference variables whose determinations are
-        // gone — discharging them would report spurious ambiguities on top
-        // of the real error. Drop them; they are re-checked for real once
-        // the reported error is fixed.
-        let mut binding_errored = false;
-        let wanted_before = self.wanted.len();
-        let lit_pat_before = self.lit_pat_eq_wanted.len();
-        let empty_cases_before = self.empty_cases.len();
-        let (texpr, body_ty, bs) = self.infer_expr(&ld.body, &env).unwrap_or_else(|e| {
-            self.wanted.truncate(wanted_before);
-            self.lit_pat_eq_wanted.truncate(lit_pat_before);
-            self.empty_cases.truncate(empty_cases_before);
-            let at = self.error_at(binding_span);
-            self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
-            binding_errored = true;
-            (TExpr::new(TExprKind::Var("error".into()), Ty::Unit), Ty::Unit, Subst::empty())
-        });
+        // A mistake inside the body has been reported where it is and the
+        // failed expression stands for the marker (`recover`); the binding
+        // then has no type of its own to check against a signature or its
+        // uses — it is the marker too (`check_clause` gives it the marker
+        // scheme).
+        let errors_before = self.errors.len();
+        let mark = self.pending_mark();
+        let (texpr, body_ty, bs) = match self.infer_expr(&ld.body, &env) {
+            Ok(inferred) => inferred,
+            Err(e) => {
+                let ty = self.recover(e, mark, Some(binding_span));
+                (TExpr::new(TExprKind::Var("error".into()), ty.clone()), ty, Subst::empty())
+            }
+        };
+        let mut binding_errored = self.errors.len() > errors_before;
         where_subst = where_subst.compose(&bs);
         // Propagate the binding's unifications to the outer substitution.
         // Without this, the resolutions that fix a where-function's
@@ -1267,7 +1517,7 @@ impl Checker {
                     // About the binding against its signature: at the
                     // binding.
                     let at = self.error_at(binding_span);
-                    self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
+                    self.push_error_span(e, where_binding_context(ld, ctx), at);
                     binding_errored = true;
                 }
             }
@@ -1291,7 +1541,7 @@ impl Checker {
                 Err(e) => if !binding_errored {
                     // The definition against its uses: at the binding.
                     let at = self.error_at(binding_span);
-                    self.push_error_span(e, where_binding_context(&ld.name, ctx), at);
+                    self.push_error_span(e, where_binding_context(ld, ctx), at);
                 }
             }
         }
@@ -1362,6 +1612,8 @@ impl Checker {
         let mut fresh_tys: Vec<Ty> = Vec::new();
         let mut shadowed: Vec<Option<Scheme>> = Vec::new();
         let mut sigs: Vec<Option<LocalSig>> = Vec::new();
+        let mut unsigned: Vec<bool> = Vec::new();
+        let let_patterns = pattern_binding_spans(binds);
         for bind in binds {
             if slot_of.contains_key(bind.name.as_str()) {
                 continue;
@@ -1374,7 +1626,12 @@ impl Checker {
             // rigidly against the signature below. A multi-equation function
             // carries the signature on each equation; it is read once.
             // A signature that cannot be read is reported where it stands.
-            let sig = self.local_sig(bind).inspect_err(|_| self.blame(bind.sig_span))?;
+            let sig_errors = self.errors.len();
+            let sig = self.in_binding(local_binding_frame(bind, LocalGroup::Let, &let_patterns), |ck| {
+                ck.local_sig(bind).inspect_err(|_| ck.blame(bind.sig_span))
+            })?;
+            // (As for a where binding: no readable signature, no type.)
+            unsigned.push(self.errors.len() > sig_errors);
             let fv = match &sig {
                 Some(sig) => sig.ty.clone(),
                 None => self.fresh_var("_let"),
@@ -1396,33 +1653,63 @@ impl Checker {
         // affected schemes). A function equation's parameter patterns bind
         // over its body alone (`infer_local_equation`).
         let mut tbinds = Vec::new();
+        // The bindings whose definition failed (by slot): each is the
+        // marker at its uses, as a failed where-binding is (`recover`).
+        // A mistake in one binding is reported in that binding and the
+        // group goes on, so the next binding's mistake is found too.
+        let mut failed: Vec<bool> = unsigned;
         for bind in binds {
             let slot = slot_of[bind.name.as_str()];
-            let inferred = if bind.patterns.is_empty() {
-                self.infer_expr(&bind.body, &env).map(|(te, ty, s)| (te, Vec::new(), ty, s))
-            } else {
-                self.infer_local_equation(bind, &env)
-            };
-            // An error inside the binding that no expression or pattern of
-            // it locates is at the binding.
-            let (te, tpatterns, bind_ty, s) = inferred.inspect_err(|_| self.blame(bind.span))?;
-            subst.compose_with(&s);
-            env.apply_subst_mut(&s);
-            if let Some(sig) = &sigs[slot] {
-                // Rigid check against the declared type (see
-                // check_local_sig); the unifier comes back demoted, so the
-                // pre-registered unification below is then the identity.
-                let us = self.check_local_sig(&bind.name, sig, &bind_ty, &subst, &env, &group, None)
-                    .inspect_err(|_| self.blame(bind.span))?;
+            let errors_before = self.errors.len();
+            let mark = self.pending_mark();
+            let checked = self.in_binding(local_binding_frame(bind, LocalGroup::Let, &let_patterns), |ck| {
+                let inferred = if bind.patterns.is_empty() {
+                    ck.infer_expr(&bind.body, &env).map(|(te, ty, s)| (te, Vec::new(), ty, s))
+                } else {
+                    ck.infer_local_equation(bind, &env)
+                };
+                // An error inside the binding that no expression or pattern of
+                // it locates is at the binding.
+                let (te, tpatterns, bind_ty, s) = inferred.inspect_err(|_| ck.blame(bind.span))?;
+                subst.compose_with(&s);
+                env.apply_subst_mut(&s);
+                // A binding with a mistake inside has no type of its own
+                // to hold against its signature or its uses.
+                if ck.errors.len() > errors_before {
+                    return Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te });
+                }
+                if let Some(sig) = &sigs[slot] {
+                    // Rigid check against the declared type (see
+                    // check_local_sig); the unifier comes back demoted, so the
+                    // pre-registered unification below is then the identity.
+                    let us = ck.check_local_sig(&bind.name, sig, &bind_ty, &subst, &env, &group, None)
+                        .inspect_err(|_| ck.blame(bind.span))?;
+                    subst.compose_with(&us);
+                    env.apply_subst_mut(&us);
+                }
+                // The definition against its uses in the group: at the binding.
+                let us = ck.unify(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst))
+                    .inspect_err(|_| ck.blame(bind.span))?;
                 subst.compose_with(&us);
                 env.apply_subst_mut(&us);
-            }
-            // The definition against its uses in the group: at the binding.
-            let us = self.unify(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst))
-                .inspect_err(|_| self.blame(bind.span))?;
-            subst.compose_with(&us);
-            env.apply_subst_mut(&us);
-            tbinds.push(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te });
+                Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te })
+            });
+            let tdef = match checked {
+                Ok(tdef) => tdef,
+                // Outside the check of a definition there is nobody to go
+                // on for: the error is the caller's to report.
+                Err(e) if self.ctx_stack.is_empty() => return Err(e),
+                Err(e) => {
+                    let ty = self.recover(e, mark, bind.span);
+                    TLocalDef {
+                        name: bind.name.clone(),
+                        patterns: Vec::new(),
+                        body: TExpr::new(TExprKind::Var("error".into()), ty),
+                    }
+                }
+            };
+            failed[slot] |= self.errors.len() > errors_before;
+            tbinds.push(tdef);
         }
 
         // Take the group's monomorphic pre-registrations back out, restoring
@@ -1464,7 +1751,11 @@ impl Checker {
         // environment and must not influence what a binding may quantify.
         let mut schemes: Vec<Scheme> = Vec::with_capacity(names.len());
         let mut quantified: HashSet<TyVar> = HashSet::new();
-        for fresh in &fresh_tys {
+        for (slot, fresh) in fresh_tys.iter().enumerate() {
+            if failed[slot] {
+                schemes.push(self.marker_scheme());
+                continue;
+            }
             let bind_ty = fresh.apply_subst(&subst);
             let mut scheme = self.generalize(&env, &bind_ty);
             // DELIBERATE DEVIATION (documented in HASKDIFF.md): the
@@ -1550,6 +1841,13 @@ impl Checker {
                 diag.span.get_or_insert(at);
             }
         }
+        // A signature that could not be read (an unknown type in it, a
+        // kind error) is reported as that and is no signature to hold the
+        // binding against: the mismatch that would follow is its
+        // consequence.
+        if self.errors.len() > reported {
+            return sig.map(|_| None);
+        }
         sig
     }
 
@@ -1564,7 +1862,7 @@ impl Checker {
                 ld.name, ld.name
             )));
         }
-        if let Type::Constrained { constraints, ty } = sig
+        if let Type::Constrained { constraints, ty } = sig.unspanned()
             && !constraints.is_empty()
         {
             let ctx: Vec<String> = constraints
@@ -1614,7 +1912,7 @@ impl Checker {
             let id = self.next_var;
             self.next_var += 1;
             let sname = sig.source_names.get(&v.name).cloned().unwrap_or_else(|| {
-                v.name.trim_end_matches(|ch: char| ch.is_ascii_digit()).to_string()
+                v.stem().to_string()
             });
             sk_map.insert(v.clone(), Ty::Skolem(sname.clone(), id));
             demote.insert(id, Ty::Var(v.clone()));
@@ -1953,6 +2251,7 @@ impl Checker {
     /// expression is inferred arises at the marker (`arising_at`), and the
     /// marker is gone from the typed tree.
     pub(super) fn infer_expr(&mut self, expr: &Expr, env: &TypeEnv) -> Result<(TExpr, Ty, Subst), DiagnosticKind> {
+        let mark = self.pending_mark();
         let outer = self.arising_at;
         let inner = self.enter_marked(expr);
         let r = if self.expr_depth >= crate::MAX_NESTING_DEPTH {
@@ -1963,13 +2262,39 @@ impl Checker {
             self.expr_depth -= 1;
             r
         };
+        // Where this expression is, should its check have failed: where it
+        // begins, or — a compound the compiler wrote, an expression whose
+        // marker a caller took off — the innermost marked expression it
+        // stands in.
+        let here = expr.start().or(self.arising_at);
         self.arising_at = outer;
-        // The error is at the innermost expression whose inference failed
-        // (`error_span`): this one, unless a part of it has said so first.
-        if r.is_err() {
-            self.blame(expr.start());
+        match r {
+            // The typed expression remembers where it begins (`TExpr::span`).
+            // (Its own marker only: an unmarked compound begins where its
+            // leftmost part does, which that part says.)
+            Ok((te, ty, s)) => Ok((te.at(Self::marker_of(expr)), ty, s)),
+            // Outside the check of a definition the error is the caller's.
+            Err(e) if self.ctx_stack.is_empty() => {
+                self.blame(expr.start());
+                Err(e)
+            }
+            // The error is at the innermost expression whose inference
+            // failed (`error_span`): this one, unless a part of it has
+            // said so first. It is reported here and the expression is
+            // the marker from here on (`recover`).
+            Err(e) => {
+                let ty = self.recover(e, mark, here);
+                Ok((TExpr::new(TExprKind::Var("error".into()), ty.clone()), ty, Subst::empty()))
+            }
         }
-        r
+    }
+
+    /// The position marker `expr` itself carries, if it is marked.
+    fn marker_of(expr: &Expr) -> Option<Span> {
+        match expr {
+            Expr::Spanned(span, _) => Some(*span),
+            _ => None,
+        }
     }
 
     /// `expr` under its position markers, with the innermost marker's
@@ -2315,7 +2640,7 @@ impl Checker {
                     self.next_var += 1;
                     // Display by the SOURCE name (trim the freshener's id
                     // digits) so the diagnostic prints what the user wrote.
-                    let sname = v.name.trim_end_matches(|ch: char| ch.is_ascii_digit()).to_string();
+                    let sname = v.stem().to_string();
                     sk_map.insert(v.clone(), Ty::Skolem(sname.clone(), sk_id));
                     self.existential_skolems.insert(sk_id, ExSkolemInfo {
                         var: sname,
@@ -2756,8 +3081,8 @@ impl Checker {
             .collect();
         let resolved_scrut_ty = scrut_ty.apply_subst(&subst);
         let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
-        let what = format!("case expression in '{}'", fn_name);
-        let ctx = format!("definition of '{}'", fn_name);
+        let what = format!("case expression in {}", self.def_named(&fn_name));
+        let ctx = self.def_context(&fn_name);
         // At the `case`: the marked expression being inferred (for a case
         // the compiler wrote, the construct it stands for — a lambda over
         // a pattern is marked at its backslash).
@@ -3180,6 +3505,7 @@ impl Checker {
 
     pub(super) fn check_expr_typed(&mut self, expr: &Expr, expected: &Ty, env: &TypeEnv) -> Result<(TExpr, Subst), DiagnosticKind> {
         // Position markers come off here, as in `infer_expr`.
+        let mark = self.pending_mark();
         let outer = self.arising_at;
         let inner = self.enter_marked(expr);
         let r = if self.expr_depth >= crate::MAX_NESTING_DEPTH {
@@ -3190,13 +3516,22 @@ impl Checker {
             self.expr_depth -= 1;
             r
         };
+        let here = expr.start().or(self.arising_at);
         self.arising_at = outer;
-        // As in `infer_expr`: an expression that does not have the expected
-        // type is where the error is.
-        if r.is_err() {
-            self.blame(expr.start());
+        match r {
+            Ok((te, s)) => Ok((te.at(Self::marker_of(expr)), s)),
+            Err(e) if self.ctx_stack.is_empty() => {
+                self.blame(expr.start());
+                Err(e)
+            }
+            // As in `infer_expr`: an expression that does not have the
+            // expected type is where the error is, and is the marker from
+            // here on — which has every type, the expected one too.
+            Err(e) => {
+                let _ = self.recover(e, mark, here);
+                Ok((TExpr::new(TExprKind::Var("error".into()), expected.clone()), Subst::empty()))
+            }
         }
-        r
     }
 
     /// Check `expr` against a KNOWN type. The expected type is pushed into
@@ -3318,7 +3653,7 @@ impl Checker {
                 // sig) propagate into sub-expressions through variable chains
                 let full_subst = subst.compose(&s);
                 let resolved_te = te.apply_subst(&full_subst);
-                Ok((TExpr { kind: resolved_te.kind, ty: final_ty }, full_subst))
+                Ok((TExpr { span: resolved_te.span, kind: resolved_te.kind, ty: final_ty }, full_subst))
             }
         }
     }
@@ -3473,43 +3808,43 @@ impl Checker {
     /// must have their return type in `LuaIO s a` form.
     pub(super) fn check_export_callbacks(&mut self, name: &str, ty: &Type) {
         // Walk the arrow chain to find parameters
-        let mut current = ty;
+        let mut current = ty.unspanned();
         // Skip forall
         if let Type::Forall { inner, .. } = current {
-            current = inner;
+            current = inner.unspanned();
         }
         // Walk arrow parameters
         while let Type::Arrow(param, ret, _) = current {
             self.check_callback_param(name, param);
-            current = ret;
+            current = ret.unspanned();
         }
     }
 
     /// If a parameter is a function type, check its return type ends in LuaIO/ScopedLuaIO.
     pub(super) fn check_callback_param(&mut self, export_name: &str, param: &Type) {
         // Unwrap parens
-        let p = match param {
-            Type::Paren(inner) => inner.as_ref(),
-            _ => param,
+        let p = match param.unspanned() {
+            Type::Paren(inner) => inner.unspanned(),
+            other => other,
         };
         // Check if this parameter is a function type
         if let Type::Arrow(..) = p {
             // Find the ultimate return type of this callback
             let mut ret = p;
             while let Type::Arrow(_, r, _) = ret {
-                ret = r;
+                ret = r.unspanned();
             }
             // Unwrap parens on return type
             let ret = match ret {
-                Type::Paren(inner) => inner.as_ref(),
+                Type::Paren(inner) => inner.unspanned(),
                 _ => ret,
             };
             // Must be ScopedLuaIO or an IO-like type
             let is_lua_io = match ret {
                 Type::ScopedLuaIO { .. } => true,
                 Type::App(outer, _) => {
-                    if let Type::App(con, _) = outer.as_ref() {
-                        matches!(con.as_ref(), Type::Con(c) if c == "LuaIO")
+                    if let Type::App(con, _) = outer.unspanned() {
+                        matches!(con.unspanned(), Type::Con(c) if c == "LuaIO")
                     } else {
                         false
                     }
@@ -3517,14 +3852,15 @@ impl Checker {
                 _ => false,
             };
             if !is_lua_io {
-                self.errors.push(Diagnostic::in_context(
+                self.push_error_part(
                     DiagnosticKind::Other(format!(
                         "Export '{}': callback parameter must return LuaIO s a. \
                          Lua functions are untrusted and assumed effectful.",
                         export_name
                     )),
                     format!("export declaration of '{}'", export_name),
-                ));
+                    param.start(),
+                );
             }
         }
     }
@@ -3550,7 +3886,7 @@ impl Checker {
             .filter(|t| matches!(t, Ty::Arrow(..)))
             .collect();
         let mut err = |msg: String| {
-            self.errors.push(Diagnostic::in_context(DiagnosticKind::Other(msg), ctx()));
+            self.push_error_ctx(DiagnosticKind::Other(msg), ctx());
         };
 
         // The FFI's value-return type (peel an IO/LuaIO effect wrapper).

@@ -1375,6 +1375,7 @@ impl Parser {
         // take the same type-variable list.
         let (name, name_tok, mut type_vars) = self.parse_type_decl_head()?;
         self.declare(&name, DeclaredAs::Data, name_tok);
+        let span = self.span_of(name_tok);
 
         while let Token::Ident(v) = self.peek() {
             type_vars.push(v.clone());
@@ -1402,6 +1403,7 @@ impl Parser {
                         // A constructor is named by an identifier or by
                         // an operator in parentheses (`(:+:) :: E -> E ->
                         // E`), as in every prefix use of one.
+                        let con_at = p.span_of(p.cur());
                         let con_name = match p.bare_paren_conop() {
                             Some(op) => {
                                 p.advance();
@@ -1434,6 +1436,7 @@ impl Parser {
                             strict,
                             declared_infix: false,
                             fixity: None,
+                            span: Some(con_at),
                         });
                     }
                     Ok(())
@@ -1446,6 +1449,7 @@ impl Parser {
                 type_vars,
                 constructors,
                 deriving,
+                span,
             });
         }
 
@@ -1471,6 +1475,7 @@ impl Parser {
             type_vars,
             constructors,
             deriving,
+            span,
         })
     }
 
@@ -1655,6 +1660,7 @@ impl Parser {
 
     /// One constructor of the data type `type_name` (the `=`/`|` form).
     fn parse_constructor(&mut self, type_name: &str) -> PResult<Constructor> {
+        let con_at = Some(self.span_of(self.cur()));
         // Check for existential quantification: `forall a b. [Constraint =>] ConName fields`
         let mut existential_vars = Vec::new();
         let mut existential_constraints = Vec::new();
@@ -1693,6 +1699,7 @@ impl Parser {
                 strict,
                 declared_infix: true,
                 fixity: None,
+                span: con_at,
             });
         }
 
@@ -1830,6 +1837,7 @@ impl Parser {
                 strict,
                 declared_infix: false,
                 fixity: None,
+                span: con_at,
             });
         }
 
@@ -1865,6 +1873,7 @@ impl Parser {
             strict,
             declared_infix: false,
             fixity: None,
+            span: con_at,
         })
     }
 
@@ -1975,6 +1984,7 @@ impl Parser {
         self.expect(&Token::Newtype)?;
         let (name, name_tok, mut type_vars) = self.parse_type_decl_head()?;
         self.declare(&name, DeclaredAs::Newtype, name_tok);
+        let span = self.span_of(name_tok);
 
         while let Token::Ident(v) = self.peek() {
             type_vars.push(v.clone());
@@ -2057,6 +2067,7 @@ impl Parser {
             field,
             inner,
             deriving,
+            span,
         })
     }
 
@@ -2093,6 +2104,9 @@ impl Parser {
             false
         };
 
+        // The import stands at its module name: an error about the
+        // module, or about a name the import asks of it, points there.
+        let span = self.span_of(self.cur());
         let module_path: Vec<String> =
             self.expect_module_name()?.split('.').map(str::to_string).collect();
 
@@ -2135,6 +2149,7 @@ impl Parser {
             return Ok(Decl::Import {
                 module_path,
                 items: ImportItems::Qualified(alias),
+                span,
             });
         }
 
@@ -2200,12 +2215,14 @@ impl Parser {
             return Ok(Decl::Import {
                 module_path,
                 items: if hiding { ImportItems::Hiding(items) } else { ImportItems::Specific(items) },
+                span,
             });
         }
 
         Ok(Decl::Import {
             module_path,
             items: ImportItems::All,
+            span,
         })
     }
 
@@ -2738,6 +2755,7 @@ impl Parser {
         }
 
         let class_tok = self.cur();
+        let span = self.span_of(class_tok);
         let class_name = self.expect_upper_ident()?;
         self.declare(&class_name, DeclaredAs::Class, class_tok);
         let type_var = self.expect_ident()?;
@@ -2749,7 +2767,7 @@ impl Parser {
         // block) are the same declaration: a class with no methods.
         let mut methods = Vec::new();
         let Some(method_col) = self.open_body_block("class")? else {
-            return Ok(vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods }]);
+            return Ok(vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods, span }]);
         };
 
         // The head token of each method's first default equation, and the
@@ -2790,7 +2808,12 @@ impl Parser {
                         for (i, (name, tok)) in names.into_iter().enumerate() {
                             let at = if i == 0 { head_tok } else { tok };
                             p.declare(&name, DeclaredAs::Method(class_name.clone()), at);
-                            methods.push(ClassMethod { name, ty: ty.clone(), default_clauses: None });
+                            methods.push(ClassMethod {
+                                name,
+                                ty: ty.clone(),
+                                default_clauses: None,
+                                span: Some(p.span_of(at)),
+                            });
                         }
                         open_default = None;
                         continue;
@@ -2833,7 +2856,7 @@ impl Parser {
             Ok(())
         })?;
 
-        let mut decls = vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods }];
+        let mut decls = vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods, span }];
         decls.extend(fixities);
         Ok(decls)
     }
@@ -2860,6 +2883,9 @@ impl Parser {
             }
         };
 
+        // An instance stands at its head (GHC's position for what is
+        // about the instance as a whole: a missing method).
+        let span = self.span_of(self.cur());
         let class_name = self.expect_upper_ident()?;
         let target_type = self.parse_type_atom()?;
 
@@ -2870,7 +2896,7 @@ impl Parser {
         // The following declarations are NOT its methods.
         let mut methods = Vec::new();
         let Some(method_col) = self.open_body_block("instance")? else {
-            return Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods }]);
+            return Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods, span }]);
         };
 
         // The head token of each method's first equation, parallel to
@@ -2944,7 +2970,7 @@ impl Parser {
             Ok(())
         })?;
 
-        Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods }])
+        Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods, span }])
     }
 
     /// The error for a method that one class or instance body (`body`
@@ -2991,9 +3017,10 @@ impl Parser {
         // definition against whichever line came last while the export
         // wrapper marshals by the export's own type.
         self.declare(&name, DeclaredAs::ExportSignature, name_tok);
+        let span = self.span_of(name_tok);
         Ok(vec![
-            Decl::ExportSig { name: name.clone(), ty: ty.clone() },
-            Decl::TypeSig { name, ty },
+            Decl::ExportSig { name: name.clone(), ty: ty.clone(), span },
+            Decl::TypeSig { name, ty, span },
         ])
     }
 
@@ -3007,6 +3034,7 @@ impl Parser {
         if !self.at(&Token::Family) {
             let (name, name_tok, mut params) = self.parse_type_decl_head()?;
             self.declare(&name, DeclaredAs::Synonym, name_tok);
+            let span = self.span_of(name_tok);
             while matches!(self.peek(), Token::Ident(_)) {
                 if let Token::Ident(p) = self.peek().clone() {
                     params.push(p);
@@ -3015,11 +3043,12 @@ impl Parser {
             }
             self.expect(&Token::Eq)?;
             let ty = self.parse_type()?;
-            return Ok(vec![Decl::TypeAlias { name, params, ty }]);
+            return Ok(vec![Decl::TypeAlias { name, params, ty, span }]);
         }
 
         self.expect(&Token::Family)?;
         let name_tok = self.cur();
+        let span = self.span_of(name_tok);
         let name = self.expect_upper_ident()?;
         self.declare(&name, DeclaredAs::Family, name_tok);
 
@@ -3055,6 +3084,7 @@ impl Parser {
                             name, eq_name
                         )));
                     }
+                    let eq_at = p.span_of(p.cur());
                     p.advance(); // consume family name
                     let mut args = Vec::new();
                     // The patterns may hold wildcards; the result may not
@@ -3083,13 +3113,13 @@ impl Parser {
                         )));
                     }
                     let result = p.parse_type()?;
-                    equations.push(TypeFamilyEq { args, result });
+                    equations.push(TypeFamilyEq { args, result, span: Some(eq_at) });
                 }
                 Ok(())
             })?;
         }
 
-        Ok(vec![Decl::TypeFamily { name, params, equations }])
+        Ok(vec![Decl::TypeFamily { name, params, equations, span }])
     }
 
     fn parse_intrinsic_decl(&mut self) -> PResult<Vec<Decl>> {
@@ -3105,7 +3135,7 @@ impl Parser {
             self.expect(&Token::DblColon)?;
             let ty = self.parse_type()?;
             self.declare(&name, DeclaredAs::Signature, name_tok);
-            return Ok(vec![Decl::TypeSig { name, ty }]);
+            return Ok(vec![Decl::TypeSig { name, ty, span: self.span_of(name_tok) }]);
         }
         Err(self.err_here(format!(
             "An 'intrinsic' declaration is either 'intrinsic type family \
@@ -3217,7 +3247,7 @@ impl Parser {
                     .into_iter()
                     .map(|(name, tok)| {
                         self.declare(&name, DeclaredAs::Signature, tok);
-                        Decl::TypeSig { name, ty: ty.clone() }
+                        Decl::TypeSig { name, ty: ty.clone(), span: self.span_of(tok) }
                     })
                     .collect())
             }
@@ -3289,7 +3319,7 @@ impl Parser {
             return Err(Box::new(diag));
         }
         let (rhs, where_binds) = self.parse_rhs(&Token::Eq)?;
-        let rhs = self.rhs_expr(rhs, where_binds);
+        let rhs = self.rhs_expr(rhs, where_binds, crate::ast::GUARDED_BINDING_FAILURE);
         // `~p = e` is `p = e` (a pattern binding is lazy already), and a
         // variable under the tilde is a plain value binding.
         let (_, mut pattern) = Self::binding_root(pattern);
@@ -3325,7 +3355,7 @@ impl Parser {
         // sub-pattern there, and leave it in the tuple like the others.
         let lazy = self.take_lazy_patterns(std::slice::from_mut(&mut pattern));
         self.pat_fresh += 1;
-        let fresh = format!("__pat_{}", self.pat_fresh);
+        let fresh = format!("{}{}", crate::ast::PATTERN_BINDING_PREFIX, self.pat_fresh);
         let vars: Vec<String> = pattern
             .var_names()
             .into_iter()
@@ -3388,7 +3418,7 @@ impl Parser {
     fn top_pattern_signatures(&self, decls: &[Decl]) -> Result<Vec<Decl>, Vec<Diagnostic>> {
         let mut sigs: HashMap<&str, &Type> = HashMap::new();
         for d in decls {
-            if let Decl::TypeSig { name, ty } | Decl::ExportSig { name, ty } = d {
+            if let Decl::TypeSig { name, ty, .. } | Decl::ExportSig { name, ty, .. } = d {
                 sigs.entry(name.as_str()).or_insert(ty);
             }
         }
@@ -3435,7 +3465,7 @@ impl Parser {
                             }
                             ty = inner;
                         }
-                        Type::Paren(inner) => ty = inner,
+                        Type::Paren(inner) | Type::Spanned(_, inner) => ty = inner,
                         _ => break,
                     }
                 }
@@ -3472,7 +3502,7 @@ impl Parser {
             for var in quantified.into_iter().rev() {
                 ty = Type::Forall { var, inner: Box::new(ty) };
             }
-            out.push(Decl::TypeSig { name: tp.scrutinee.clone(), ty });
+            out.push(Decl::TypeSig { name: tp.scrutinee.clone(), ty, span: tp.span });
         }
         if errors.is_empty() { Ok(out) } else { Err(errors) }
     }
@@ -3537,10 +3567,12 @@ impl Parser {
     /// alone (a pattern binding, an equation nothing follows): the guard
     /// chain folded over the match-failure error, under the `where` block
     /// that scopes over guards and bodies alike.
-    fn rhs_expr(&mut self, rhs: Rhs, where_binds: Vec<LocalDef>) -> Expr {
+    /// `failure` is what it raises when no guard holds
+    /// (`ast::function_failure`, `ast::GUARDED_BINDING_FAILURE`).
+    fn rhs_expr(&mut self, rhs: Rhs, where_binds: Vec<LocalDef>, failure: &str) -> Expr {
         let fallback = Expr::App(
             Box::new(WiredIn::Error.var()),
-            Box::new(Expr::Lit(Literal::Str(b"non-exhaustive guards".to_vec()))),
+            Box::new(Expr::Lit(Literal::Str(failure.as_bytes().to_vec()))),
         );
         let body = match rhs {
             Rhs::Body(body) => body,
@@ -3791,7 +3823,8 @@ impl Parser {
         let mut defs: Vec<LocalDef> = eqs
             .into_iter()
             .map(|eq| {
-                let body = self.rhs_expr(eq.rhs, eq.where_binds);
+                let failure = crate::ast::function_failure(&eq.name);
+                let body = self.rhs_expr(eq.rhs, eq.where_binds, &failure);
                 LocalDef {
                     operand_cons: eq.operand_cons,
                     span: Some(eq.span),
@@ -4325,7 +4358,7 @@ impl Parser {
                         p.expect_pattern_binding_rhs(head_tok)?;
                         p.check_linear(head_tok, "a pattern binding")?;
                         let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
-                        let body = p.rhs_expr(rhs, where_binds);
+                        let body = p.rhs_expr(rhs, where_binds, crate::ast::GUARDED_BINDING_FAILURE);
                         let fresh = format!("{fresh_prefix}{fresh_counter}");
                         fresh_counter += 1;
                         let (strict, mut pattern) = Self::binding_root(pattern);
@@ -4417,9 +4450,10 @@ impl Parser {
         if self.at(&Token::LeftParen) {
             self.advance();
             loop {
+                let span = Some(self.span_of(self.cur()));
                 let class_name = self.expect_upper_ident()?;
                 let type_arg = self.parse_type_atom()?;
-                constraints.push(Constraint { class_name, type_arg });
+                constraints.push(Constraint { class_name, type_arg, span });
                 if self.at(&Token::Comma) {
                     self.advance();
                 } else {
@@ -4428,9 +4462,10 @@ impl Parser {
             }
             self.expect(&Token::RightParen)?;
         } else {
+            let span = Some(self.span_of(self.cur()));
             let class_name = self.expect_upper_ident()?;
             let type_arg = self.parse_type_atom()?;
-            constraints.push(Constraint { class_name, type_arg });
+            constraints.push(Constraint { class_name, type_arg, span });
         }
         Ok(constraints)
     }
@@ -4635,8 +4670,12 @@ impl Parser {
     }
 
     // Depth-guard wrapper: the grammar rule itself is in `parse_type_atom_inner`.
+    /// A type atom, marked with the position it begins at
+    /// (`Type::Spanned`): the one place type atoms are read, so every
+    /// type of the program can say where it begins (`Type::start`).
     fn parse_type_atom(&mut self) -> PResult<Type> {
-        self.guarded("type", Self::parse_type_atom_inner)
+        let at = self.span_of(self.cur());
+        Ok(self.guarded("type", Self::parse_type_atom_inner)?.at(at))
     }
 
     fn parse_type_atom_inner(&mut self) -> PResult<Type> {
@@ -4685,7 +4724,7 @@ impl Parser {
                         // type argument always names that list.
                         let lua_name = self.parse_ffi_lua_name("LuaIterator")?;
                         let result = self.parse_type_atom()?;
-                        if !matches!(result, Type::List(_)) {
+                        if !matches!(result.unspanned(), Type::List(_)) {
                             return Err(self.err_here(
                                 "LuaIterator requires the result to be written as an explicit \
                                  list `[E]`: the iterator is collected into a list that yields \
@@ -6083,9 +6122,18 @@ impl Parser {
     // chain still folds to `&&` conditions, and no Clause leaves the parser
     // with `raw_guards` set.
 
+    /// A fresh binder of the guard lowering. The spellings are the
+    /// prefixes `ast` names (`JOIN_POINT_PREFIX`, `LAZY_PATTERN_PREFIX`,
+    /// `GUARD_ARGUMENT_PREFIX`, `GUARD_SCRUTINEE_PREFIX`).
     fn pg_fresh_name(&mut self, kind: &str) -> String {
         self.pg_fresh += 1;
-        format!("__pg{}_{}", kind, self.pg_fresh)
+        let name = format!("__pg{}_{}", kind, self.pg_fresh);
+        debug_assert!(
+            [crate::ast::JOIN_POINT_PREFIX, crate::ast::LAZY_PATTERN_PREFIX,
+             crate::ast::GUARD_ARGUMENT_PREFIX, crate::ast::GUARD_SCRUTINEE_PREFIX]
+                .iter().any(|p| name.starts_with(p)),
+            "a guard-lowering binder of a kind no diagnostic can describe: {name}");
+        name
     }
 
     /// A pattern the lowering needs no fall-through branch for: it can only
@@ -6217,7 +6265,7 @@ impl Parser {
     /// (`lower_local_equations`).
     fn collapse_match_rows(&mut self, name: &str, arity: usize, rows: Vec<MatchRow>) -> (Vec<String>, Expr) {
         let params: Vec<String> = (0..arity).map(|_| self.pg_fresh_name("a")).collect();
-        let exhausted = Self::pg_error(&format!("Non-exhaustive patterns in {}", name));
+        let exhausted = Self::pg_error(&crate::ast::function_failure(name));
         let body = self.lower_match_rows(&params, rows, exhausted);
         (params, body)
     }
@@ -7065,20 +7113,17 @@ pub(crate) fn nesting_error(what: &str, span: Span) -> Box<Diagnostic> {
 /// shape, so a captured Lua error has a `Left String` slot to land in.
 fn is_either_string_type(ty: &Type) -> bool {
     // Peel parentheses.
-    let mut head = ty;
-    while let Type::Paren(inner) = head { head = inner; }
+    let head = ty.bare();
     // Decompose the application spine: Either String a == App(App(Con Either, String), a).
     let mut args: Vec<&Type> = Vec::new();
     let mut cur = head;
     loop {
         match cur {
-            Type::App(f, a) => { args.push(a.as_ref()); cur = f.as_ref(); }
+            Type::App(f, a) => { args.push(a.as_ref()); cur = f.unspanned(); }
             Type::Con(name) if name == "Either" => {
                 args.reverse();
                 if args.len() != 2 { return false; }
-                let mut fst = args[0];
-                while let Type::Paren(inner) = fst { fst = inner; }
-                return matches!(fst, Type::Con(s) if s == "String");
+                return matches!(args[0].bare(), Type::Con(s) if s == "String");
             }
             _ => return false,
         }

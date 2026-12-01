@@ -194,7 +194,7 @@ impl Cx {
             TExprKind::RecordUpdate { record, updates, num_fields } => {
                 self.update(*record, updates, num_fields, expr.ty)
             }
-            kind => TExpr { kind, ty: expr.ty },
+            kind => TExpr { span: expr.span, kind, ty: expr.ty },
         }
     }
 

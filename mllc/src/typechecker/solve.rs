@@ -734,6 +734,9 @@ impl Checker {
         let mut default_methods = HashMap::new();
 
         for method in methods {
+            // What is reported about a method is reported at its
+            // signature (`type_at`; the next declaration resets it).
+            self.type_at = method.span.or(self.type_at);
             // A class method is a top-level binding: a second class
             // declaring the same name would overwrite the first's SCHEME in
             // env below while `method_constraints` kept the first's entry
@@ -892,7 +895,7 @@ impl Checker {
         ty: &Ty,
     ) -> Vec<TyConstraint> {
         let mut sig = &method.ty;
-        while let Type::Forall { inner, .. } | Type::Paren(inner) = sig {
+        while let Type::Forall { inner, .. } | Type::Paren(inner) | Type::Spanned(_, inner) = sig {
             sig = inner;
         }
         let Type::Constrained { constraints, .. } = sig else {
@@ -902,10 +905,7 @@ impl Checker {
         let method_vars: HashSet<String> = ty.free_vars().into_iter().map(|v| v.name).collect();
         let mut own: Vec<TyConstraint> = Vec::new();
         for c in constraints {
-            let mut arg = &c.type_arg;
-            while let Type::Paren(inner) = arg {
-                arg = inner;
-            }
+            let arg = c.type_arg.bare();
             let shown_arg = super::kind::show_ast_type(arg);
             let spelled = match arg {
                 Type::App(..) | Type::Arrow(..) => format!("{} ({})", c.class_name, shown_arg),
@@ -985,12 +985,11 @@ impl Checker {
     /// Extract the head type constructor name from a Type.
     /// e.g. `Maybe a` -> "Maybe", `Int` -> "Int", `[a]` -> "List"
     pub(super) fn type_head_name(ty: &Type) -> Option<String> {
-        match ty {
+        match ty.bare() {
             Type::Con(name) => Some(name.clone()),
             Type::App(f, _) => Self::type_head_name(f),
             Type::List(_) => Some("List".to_string()),
             Type::IO(_) => Some("IO".to_string()),
-            Type::Paren(inner) => Self::type_head_name(inner),
             _ => None,
         }
     }
@@ -1024,7 +1023,7 @@ impl Checker {
                 }
                 continue;
             }
-            let var = match &c.type_arg {
+            let var = match c.type_arg.unspanned() {
                 Type::Var(v) => v.clone(),
                 other => {
                     // A type variable of the head applied to arguments
@@ -1156,7 +1155,9 @@ impl Checker {
             if provided.contains(method_name.as_str())
                 || class_info.default_methods.contains_key(method_name)
             {
-                method_fns.insert(method_name.clone(), minted(method_name, &ty_str));
+                let generated = minted(method_name, &ty_str);
+                self.generated_names.insert(generated.clone(), method_name.clone());
+                method_fns.insert(method_name.clone(), generated);
             }
         }
         let (ctx, applied) = self.convert_instance_context(class_name, &target_ty, context, false);
@@ -1866,6 +1867,8 @@ impl Checker {
             declared
         };
 
+        // The instance as a context line names it: `K (Maybe a)`.
+        let instance_shown = format!("{} {}", class_name, crate::types::paren_ty(&target_ty));
         for method_def in methods {
             // Find the class method's type
             let class_method_ty = class_info.methods.iter()
@@ -1899,6 +1902,14 @@ impl Checker {
             // (`ast::minted`: a spelling no source name has).
             let mangled_name = minted(&method_def.name, &ty_str);
             instance_info.method_fns.insert(method_def.name.clone(), mangled_name.clone());
+            self.generated_names.insert(mangled_name.clone(), method_def.name.clone());
+            if let Some(f) = &self.cur_file {
+                self.fn_files.insert(mangled_name.clone(), f.clone());
+            }
+            self.def_origins.insert(mangled_name.clone(), DefOrigin::InstanceMethod {
+                method: method_def.name.clone(),
+                instance: instance_shown.clone(),
+            });
 
             // Type-check the instance method against the specialized type,
             // with the instance's declared context and the method's own
@@ -1926,6 +1937,16 @@ impl Checker {
 
                 let mangled_name = minted(method_name, &ty_str);
                 instance_info.method_fns.insert(method_name.clone(), mangled_name.clone());
+                self.generated_names.insert(mangled_name.clone(), method_name.clone());
+                if let Some(f) = &self.cur_file {
+                    self.fn_files.insert(mangled_name.clone(), f.clone());
+                }
+                self.default_sites.insert(mangled_name.clone(), (self.decl_at, self.cur_file.clone()));
+                self.def_origins.insert(mangled_name.clone(), DefOrigin::DefaultMethod {
+                    method: method_name.clone(),
+                    class: class_name.to_string(),
+                    instance: instance_shown.clone(),
+                });
 
                 // A default body is checked at this instance's type, so it
                 // gets the same declared context as an explicit method body.

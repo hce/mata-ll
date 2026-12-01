@@ -613,7 +613,8 @@ Pattern matching compiles to nested if/elseif chains. Constructor
 tags are checked at index 1; fields are extracted from subsequent
 indices. Each clause becomes a branch. Guards are interleaved as
 additional conditions within branches. A function's equations that
-match nothing fall through to `error("Non-exhaustive patterns")`, which
+match nothing fall through to `error("Non-exhaustive patterns in
+function <name>", 0)` (GHC's text, `ast::function_failure`), which
 the match compiler puts behind every clause chain it cannot see to be
 complete. A `case` needs no such statement: the type checker has
 written the alternative that fails, `_ -> error "Non-exhaustive

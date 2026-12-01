@@ -588,6 +588,42 @@ pub struct Checker {
     /// source node was involved in (an arity mismatch of the equation
     /// itself). Reset per clause in `check_clause`.
     pub(super) error_span: Option<crate::ast::Span>,
+    /// Where the declaration being processed stands (`Decl::span`, set by
+    /// `set_decl_position`): the position of a diagnostic about the
+    /// declaration that names no closer one.
+    pub(super) decl_at: Option<crate::ast::Span>,
+    /// Where the type being converted or kind-checked begins: the
+    /// innermost position marker entered (`Type::Spanned`). A diagnostic
+    /// raised while a type of a declaration is read points at that type.
+    pub(super) type_at: Option<crate::ast::Span>,
+    /// How many alias bodies deep the conversion of a type is
+    /// (`ast_type_to_ty`): markers inside an alias's body are not
+    /// positions of the type that uses the alias.
+    alias_expansions: u32,
+    /// `Decl::span` of every declaration, parallel to the declaration
+    /// list (filled by `check_module`).
+    decl_spans: Vec<Option<crate::ast::Span>>,
+    /// The declaration that signs each value name (its `TypeSig`), by
+    /// index: where a check that runs after the declaration loops — an
+    /// export's or an FFI import's boundary types — reports what it finds
+    /// about the signature (`at_signature_of`).
+    sig_decls: HashMap<String, usize>,
+    /// The bindings whose check is under way, outermost first: the
+    /// definition (or the equation of it) at the bottom, then each
+    /// `where`/`let` binding entered below it, each as the context line
+    /// names it. The context of a diagnostic is the innermost one, with
+    /// the definition in parentheses (`context_now`). Empty outside the
+    /// check of a definition.
+    pub(super) ctx_stack: Vec<String>,
+    /// The context of the error about to propagate: what `context_now`
+    /// was in the innermost binding the error left (`in_binding`), so that
+    /// whoever reports it further out still names that binding. Consumed
+    /// with `error_span`.
+    pub(super) error_ctx: Option<String>,
+    /// The head of the equation being checked: the position of an error
+    /// in it that nothing closer locates.
+    pub(super) clause_span: Option<crate::ast::Span>,
+
     /// `note:` lines for the error currently propagating out of expression
     /// inference, recorded where the cause is known (deep in a case branch)
     /// and attached when the clause-level handler pushes the diagnostic
@@ -787,6 +823,25 @@ pub struct Checker {
     /// preregistered, because a derived instance may lean on an instance
     /// declared anywhere in the module.
     derived_obligations: Vec<DerivedObligation>,
+    /// The definitions the checker checks under a name of its own, and
+    /// what each is in the program's words (`DefOrigin`): the context line
+    /// of a diagnostic inside one says that (`def_context`), never the
+    /// generated name. Handed on to the monomorphizer, whose diagnostics
+    /// are reported per enclosing definition too.
+    pub def_origins: HashMap<String, DefOrigin>,
+    /// Where the instance stands that each default-method copy was made
+    /// for (`DefOrigin::DefaultMethod`): position and file. The copy's
+    /// equations are the class's — text of another declaration, possibly
+    /// of another file or of the Prelude — so what a later pass reports
+    /// about the copy is reported at the instance, which is where the
+    /// program can act on it.
+    pub default_sites: HashMap<String, (Option<Span>, Option<String>)>,
+    /// Generated definition name -> the source name it stands for, for
+    /// the names whose generated part is a printed type (the method of an
+    /// instance: `k·Maybe a` is `k`), which no reading of the name alone
+    /// can delimit. `types::DisplayNames` respells by this table; lib.rs
+    /// attaches it to every diagnostic.
+    pub generated_names: HashMap<String, String>,
     /// File of each successfully checked top-level function, by name — the
     /// monomorphizer's diagnostics (reported per enclosing function, after
     /// the checker is done) are attributed through this in lib.rs.
@@ -904,11 +959,57 @@ impl Default for Checker {
     }
 }
 
+/// What a definition with a generated name is, as its author wrote it.
+#[derive(Debug, Clone)]
+pub enum DefOrigin {
+    /// A method an instance defines: `k` of `instance K (Maybe a)`.
+    InstanceMethod { method: String, instance: String },
+    /// A class's default method, checked at an instance that does not
+    /// define the method itself.
+    DefaultMethod { method: String, class: String, instance: String },
+    /// A top-level pattern binding (`(a, b) = e`), which the parser binds
+    /// under a name of its own; the position is the binding's.
+    PatternBinding(Span),
+}
+
+/// The context line of a diagnostic inside the definition `name`: the
+/// definition under the name the program gave it, or — for a definition
+/// with a generated name — what it is. One function for the checker and
+/// the monomorphizer.
+pub fn def_context(origins: &HashMap<String, DefOrigin>, name: &str) -> String {
+    match origins.get(name) {
+        Some(DefOrigin::InstanceMethod { method, instance }) =>
+            format!("the instance method '{method}' of '{instance}'"),
+        Some(DefOrigin::DefaultMethod { method, class, instance }) =>
+            format!("the default method '{method}' of class '{class}', at the instance '{instance}'"),
+        Some(DefOrigin::PatternBinding(at)) =>
+            format!("the pattern binding at {}:{}", at.line, at.col),
+        None => format!("definition of '{}'", name),
+    }
+}
+
+/// The definition `name` as a message names it: quoted, or described.
+pub fn def_named(origins: &HashMap<String, DefOrigin>, name: &str) -> String {
+    match origins.get(name) {
+        Some(DefOrigin::PatternBinding(at)) =>
+            format!("the pattern binding at {}:{}", at.line, at.col),
+        _ => format!("'{}'", name),
+    }
+}
+
 impl Checker {
     pub fn new() -> Self {
         let mut checker = Checker {
             expr_depth: 0,
             error_span: None,
+            decl_at: None,
+            type_at: None,
+            alias_expansions: 0,
+            decl_spans: Vec::new(),
+            sig_decls: HashMap::new(),
+            ctx_stack: Vec::new(),
+            error_ctx: None,
+            clause_span: None,
             error_notes: Vec::new(),
             type_depth: 0,
             alias_fuel: 0,
@@ -951,6 +1052,9 @@ impl Checker {
             cur_file: None,
             cur_decl_idx: None,
             derived_obligations: Vec::new(),
+            def_origins: HashMap::new(),
+            default_sites: HashMap::new(),
+            generated_names: HashMap::new(),
             fn_files: HashMap::new(),
             local_classes: HashSet::new(),
             local_types: HashSet::new(),
@@ -1002,13 +1106,13 @@ impl Checker {
     fn fresh_var(&mut self, prefix: &str) -> Ty {
         let id = self.next_var;
         self.next_var += 1;
-        Ty::Var(TyVar { name: format!("{}{}", prefix, id), id })
+        Ty::Var(TyVar::numbered(prefix, id))
     }
 
     fn fresh_tyvar(&mut self, prefix: &str) -> TyVar {
         let id = self.next_var;
         self.next_var += 1;
-        TyVar { name: format!("{}{}", prefix, id), id }
+        TyVar::numbered(prefix, id)
     }
 
     /// A fresh multiplicity variable, for arrows the inference engine invents
@@ -1084,6 +1188,21 @@ impl Checker {
     /// non-empty, so compilation stops after this pass. Checked BEFORE
     /// descending, so the walk itself can never overflow the native stack.
     fn ast_type_to_ty(&mut self, ast_ty: &Type) -> Ty {
+        // Position markers come off here, at no cost in nesting depth, as
+        // an expression's do in `infer_expr`: what is reported while the
+        // marked type is converted is reported at the marker (`type_at`).
+        // A marker inside the body of an alias being expanded points into
+        // the alias's declaration, which is not where the mistake is —
+        // and may be another file: such a marker is not followed.
+        if let Type::Spanned(span, inner) = ast_ty {
+            if self.alias_expansions > 0 {
+                return self.ast_type_to_ty(inner);
+            }
+            let outer = self.type_at.replace(*span);
+            let ty = self.ast_type_to_ty(inner);
+            self.type_at = outer;
+            return ty;
+        }
         // Fresh alias-expansion fuel per top-level type resolution, so a big
         // program with many small types never accumulates a false trip, while
         // any single type that expands exponentially exhausts it (see
@@ -1112,6 +1231,9 @@ impl Checker {
                      expansion never terminates"
                         .to_string(),
                 );
+                diag.span = self.type_at.or(self.decl_at);
+                diag.file = self.cur_file.clone();
+                diag.baseline = self.checking_prelude;
                 self.errors.push(diag);
             }
             return Ty::Unit;
@@ -1157,6 +1279,9 @@ impl Checker {
                      so it reports this instead of looping"
                         .to_string(),
                 );
+                diag.span = self.type_at.or(self.decl_at);
+                diag.file = self.cur_file.clone();
+                diag.baseline = self.checking_prelude;
                 self.errors.push(diag);
             }
             return false;
@@ -1167,6 +1292,7 @@ impl Checker {
 
     fn ast_type_to_ty_inner(&mut self, ast_ty: &Type) -> Ty {
         match ast_ty {
+            Type::Spanned(..) => unreachable!("`ast_type_to_ty` takes the position markers off"),
             Type::Con(name) => {
                 // Check for type alias expansion
                 if let Some((params, alias_ty)) = self.type_aliases.get(name).cloned()
@@ -1177,7 +1303,10 @@ impl Checker {
                         if !self.charge_alias_expansion(&alias_ty) {
                             return Ty::Unit;
                         }
-                        return self.ast_type_to_ty(&alias_ty);
+                        self.alias_expansions += 1;
+                        let expanded = self.ast_type_to_ty(&alias_ty);
+                        self.alias_expansions -= 1;
+                        return expanded;
                     }
                     // Parameterized alias used without args — treat as constructor
                 Ty::Con(name.clone())
@@ -1296,10 +1425,10 @@ impl Checker {
         }
         // Collect the head and args from nested App: F a b -> (F, [a, b])
         let mut args = Vec::new();
-        let mut head = ty;
+        let mut head = ty.unspanned();
         while let Type::App(f, a) = head {
             args.push(a.as_ref());
-            head = f.as_ref();
+            head = f.unspanned();
         }
         args.reverse();
 
@@ -1411,10 +1540,10 @@ impl Checker {
     /// Expand a type alias application: `AliasName arg1 arg2` → substituted body.
     fn try_expand_type_alias(&mut self, ty: &Type) -> Option<Ty> {
         let mut args = Vec::new();
-        let mut head = ty;
+        let mut head = ty.unspanned();
         while let Type::App(f, a) = head {
             args.push(a.as_ref());
-            head = f.as_ref();
+            head = f.unspanned();
         }
         args.reverse();
         let alias_name = match head {
@@ -1435,7 +1564,12 @@ impl Checker {
         if !self.charge_alias_expansion(&expanded) {
             return Some(Ty::Unit);
         }
-        Some(self.ast_type_to_ty(&expanded))
+        // (The arguments substituted into the body are the using type's
+        // own and keep their markers; the body's are not followed.)
+        self.alias_expansions += 1;
+        let expanded = self.ast_type_to_ty(&expanded);
+        self.alias_expansions -= 1;
+        Some(expanded)
     }
 
     /// Match a type pattern against an actual type, collecting variable bindings.
@@ -1468,12 +1602,15 @@ impl Checker {
             Type::List(a) => Type::List(Box::new(self.substitute_type(a, bindings))),
             Type::IO(a) => Type::IO(Box::new(self.substitute_type(a, bindings))),
             Type::Paren(inner) => self.substitute_type(inner, bindings),
+            // The body's markers go with its parentheses: they point into
+            // the alias's declaration (see `ast_type_to_ty`).
+            Type::Spanned(_, inner) => self.substitute_type(inner, bindings),
             Type::Tuple(elems) => Type::Tuple(
                 elems.iter().map(|e| self.substitute_type(e, bindings)).collect(),
             ),
             Type::ScopedLuaIO { scope_var, inner } => {
                 // Rename the scope variable too if the alias maps it to one.
-                let new_scope = match bindings.get(scope_var) {
+                let new_scope = match bindings.get(scope_var).map(|t| t.bare()) {
                     Some(Type::Var(n)) => n.clone(),
                     _ => scope_var.clone(),
                 };
@@ -1527,6 +1664,7 @@ impl Checker {
                 constraints: constraints.iter().map(|c| Constraint {
                     class_name: c.class_name.clone(),
                     type_arg: self.substitute_type(&c.type_arg, bindings),
+                    span: None,
                 }).collect(),
                 ty: Box::new(self.substitute_type(ty, bindings)),
             },
@@ -1640,7 +1778,7 @@ impl Checker {
         let source_name = |fresh: &TyVar| -> String {
             match source_of.get(fresh.name.as_str()) {
                 Some(src) => (*src).to_string(),
-                None => fresh.name.trim_end_matches(|ch: char| ch.is_ascii_digit()).to_string(),
+                None => fresh.stem().to_string(),
             }
         };
 
@@ -1676,6 +1814,22 @@ impl Checker {
         self.checking_prelude = decl_idx < self.prelude_decl_count;
         self.cur_file = self.decl_files.get(decl_idx).cloned().flatten();
         self.cur_decl_idx = Some(decl_idx);
+        self.decl_at = self.decl_spans.get(decl_idx).copied().flatten();
+        self.type_at = None;
+    }
+
+    /// Run `check` positioned at the signature of `name` (see
+    /// `sig_decls`); unpositioned for a name without one.
+    pub(super) fn at_signature_of<T>(&mut self, name: &str, check: impl FnOnce(&mut Self) -> T) -> T {
+        match self.sig_decls.get(name).copied() {
+            Some(idx) => {
+                self.set_decl_position(idx);
+                let r = check(self);
+                self.clear_decl_position();
+                r
+            }
+            None => check(self),
+        }
     }
 
     /// Leave decl-processing: clears the position `set_decl_position` set.
@@ -1684,6 +1838,8 @@ impl Checker {
         self.checking_prelude = false;
         self.cur_file = None;
         self.cur_decl_idx = None;
+        self.decl_at = None;
+        self.type_at = None;
     }
 
     /// Install the per-declaration file map (see `decl_files`). Called by
@@ -1693,12 +1849,38 @@ impl Checker {
         self.decl_files = files;
     }
 
+    /// `def_context` of a definition this checker checks.
+    pub(super) fn def_context(&self, name: &str) -> String {
+        def_context(&self.def_origins, name)
+    }
+
+    /// `def_named` of a definition this checker checks.
+    pub(super) fn def_named(&self, name: &str) -> String {
+        def_named(&self.def_origins, name)
+    }
+
+    /// Record an error about the declaration being processed that names
+    /// no position of its own: it is at the type being read (`type_at`),
+    /// or at the declaration's head (`decl_at`).
     fn push_error_ctx(&mut self, kind: DiagnosticKind, ctx: String) {
         let baseline = self.checking_prelude;
         let mut notes = self.existential_provenance_notes(&kind);
         notes.append(&mut self.error_notes);
         let file = self.cur_file.clone();
-        self.errors.push(Diagnostic { kind, context: Some(ctx), span: None, file, notes, baseline, excerpt: None, names: None });
+        let span = self.type_at.or(self.decl_at);
+        self.errors.push(Diagnostic { kind, context: Some(ctx), span, file, notes, baseline, excerpt: None, names: None });
+    }
+
+    /// `push_error_ctx` for an error about one part of the declaration
+    /// (a constructor, a method signature, an equation of a family) that
+    /// knows where it stands; the declaration's head when it does not.
+    pub(super) fn push_error_part(&mut self, kind: DiagnosticKind, ctx: String, at: Option<Span>) {
+        let outer = self.type_at;
+        if at.is_some() {
+            self.type_at = at;
+        }
+        self.push_error_ctx(kind, ctx);
+        self.type_at = outer;
     }
 
     /// `push_error_ctx` plus one explanatory `note:` line, carried as a
@@ -1750,6 +1932,7 @@ impl Checker {
             return;
         }
         let file = self.cur_file.clone();
+        let span = span.or(self.decl_at);
         self.warnings.push(Diagnostic {
             kind, context: Some(ctx), span, file, notes,
             baseline: false, excerpt: None, names: None,
@@ -2011,10 +2194,9 @@ impl Checker {
     /// `Type` — such a field is not a usable type-level index anyway, and the
     /// constructor's RESULT kind (what indexing checks against) is still exact.
     fn promote_field_kind(&self, ty: &Type) -> Kind {
-        match ty {
+        match ty.bare() {
             Type::Con(name) if self.promotable_kinds.contains(name) =>
                 Kind::Promoted(name.clone()),
-            Type::Paren(inner) => self.promote_field_kind(inner),
             _ => Kind::Type,
         }
     }
@@ -2067,8 +2249,8 @@ impl Checker {
                     name, type_name, name
                 )),
                 context: Some(ctx.to_string()),
-                span: None,
-                file: None,
+                span: self.type_at.or(self.decl_at),
+                file: self.cur_file.clone(),
                 notes: vec![format!(
                     "GHC (with DataKinds) accepts the un-ticked pun when the name is unambiguous; mata-ll always requires the tick."
                 )],
@@ -2163,7 +2345,7 @@ impl Checker {
         ctx: &str,
     ) {
         for c in constraints {
-            match &c.type_arg {
+            match c.type_arg.unspanned() {
                 Type::Var(v) if is_existential(v) => {
                     if !self.classes.contains_key(&c.class_name) {
                         let kind = self.scope_error(&c.class_name).unwrap_or_else(|| DiagnosticKind::Other(format!(
@@ -2214,7 +2396,7 @@ impl Checker {
         loop {
             match core {
                 Type::Forall { inner, .. } => core = inner,
-                Type::Paren(inner) => core = inner,
+                Type::Paren(inner) | Type::Spanned(_, inner) => core = inner,
                 Type::Constrained { constraints: cs, ty } => {
                     constraints.extend(cs.iter().cloned());
                     core = ty;
@@ -2299,7 +2481,7 @@ impl Checker {
             // rejects everything else, so a malformed constraint is dropped
             // rather than half-registered.
             let mut ex_constraints: Vec<TyConstraint> = con.existential_constraints.iter()
-                .filter_map(|c| match &c.type_arg {
+                .filter_map(|c| match c.type_arg.unspanned() {
                     Type::Var(v) if con.existential_vars.contains(v) =>
                         Some(TyConstraint { class_name: c.class_name.clone(), type_var: v.clone() }),
                     _ => None,
@@ -2321,7 +2503,7 @@ impl Checker {
                     }
                 }
                 for c in &gadt_constraints {
-                    if let Type::Var(v) = &c.type_arg
+                    if let Type::Var(v) = c.type_arg.unspanned()
                         && ex_tvars.iter().any(|t| &t.name == v) {
                             ex_constraints.push(TyConstraint {
                                 class_name: c.class_name.clone(),
@@ -2486,11 +2668,11 @@ impl Checker {
         inner: &'t Type,
     ) -> (String, &'t Type) {
         // Peel the application spine: `MkRad Double` is App(Con MkRad, Double).
-        let mut head = inner;
+        let mut head = inner.unspanned();
         let mut args: Vec<&Type> = Vec::new();
         while let Type::App(f, a) = head {
             args.push(a);
-            head = f;
+            head = f.unspanned();
         }
         if let Type::Con(h) = head
             && !self.kinds.contains_key(h)
@@ -2765,6 +2947,7 @@ impl Checker {
     /// after. Do not reorder the calls without re-reading those contracts.
     pub fn check_module(&mut self, module: &mut Module) -> TModule {
         self.resolution = module.resolution.clone();
+        self.decl_spans = module.decls.iter().map(Decl::span).collect();
 
         self.preregister_families_and_aliases(module);
         self.scan_promotable_kinds(module);
@@ -2805,11 +2988,13 @@ impl Checker {
 
         // Collect names that have function bodies
         let mut defined_fns: HashSet<String> = HashSet::new();
-        for decl in &module.decls {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             if let Decl::FunDef { name, .. } = decl {
                 defined_fns.insert(name.clone());
             }
         }
+        self.clear_decl_position();
 
         self.preregister_signatures(&sigs);
         self.prescan_json_instances(module);
@@ -2860,17 +3045,19 @@ impl Checker {
     /// belong; this early pass only makes reduction available from the very
     /// first `ast_type_to_ty`, e.g. a data field of family type in pass 1.)
     fn preregister_families_and_aliases(&mut self, module: &Module) {
-        for decl in &module.decls {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             match decl {
-                Decl::TypeFamily { name, params, equations } => {
+                Decl::TypeFamily { name, params, equations, .. } => {
                     self.register_type_family(name, params, equations);
                 }
-                Decl::TypeAlias { name, params, ty } => {
+                Decl::TypeAlias { name, params, ty, .. } => {
                     self.type_aliases.insert(name.clone(), (params.clone(), ty.clone()));
                 }
                 _ => {}
             }
         }
+        self.clear_decl_position();
         self.build_ty_families();
     }
 
@@ -2882,7 +3069,8 @@ impl Checker {
     /// can infer an index variable's kind from a promoted constructor in a
     /// GADT return type (`n : Nat` from `Vec 'Z a`).
     fn scan_promotable_kinds(&mut self, module: &Module) {
-        for decl in &module.decls {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             if let Decl::DataDef { name, type_vars, constructors, .. } = decl {
                 let promotable = type_vars.is_empty()
                     && constructors.iter().all(|c|
@@ -2892,7 +3080,9 @@ impl Checker {
                 }
             }
         }
-        for decl in &module.decls {
+        self.clear_decl_position();
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             if let Decl::DataDef { name, constructors, .. } = decl {
                 if self.promotable_kinds.contains(name) {
                     for con in constructors {
@@ -2902,6 +3092,7 @@ impl Checker {
                 }
             }
         }
+        self.clear_decl_position();
     }
 
     /// Pass 1: register type aliases, data types, and newtypes.
@@ -2930,6 +3121,7 @@ impl Checker {
                     Decl::TypeAlias { name, .. } => (name, "type alias"),
                     _ => continue,
                 };
+                self.set_decl_position(i);
                 if let Some(prev) = seen.insert(name.clone(), what) {
                     self.push_error_ctx_note(
                         DiagnosticKind::Other(format!(
@@ -2946,11 +3138,13 @@ impl Checker {
                 }
             }
         }
-        for decl in &module.decls {
-            if let Decl::TypeAlias { name, params, ty } = decl {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
+            if let Decl::TypeAlias { name, params, ty, .. } = decl {
                 self.type_aliases.insert(name.clone(), (params.clone(), ty.clone()));
             }
         }
+        self.clear_decl_position();
         for (decl_idx, decl) in module.decls.iter().enumerate() {
             self.set_decl_position(decl_idx);
             match decl {
@@ -2971,20 +3165,22 @@ impl Checker {
     /// `preregister_families_and_aliases`).
     fn register_classes_and_families(&mut self, module: &Module) {
         for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             match decl {
-                Decl::ClassDecl { name, type_var, superclasses, methods } => {
+                Decl::ClassDecl { name, type_var, superclasses, methods, .. } => {
                     let in_prelude = decl_idx < self.prelude_decl_count;
                     self.register_class(name, type_var, superclasses, methods, in_prelude);
                 }
-                Decl::TypeFamily { name, params, equations } => {
+                Decl::TypeFamily { name, params, equations, .. } => {
                     self.register_type_family(name, params, equations);
                 }
-                Decl::TypeAlias { name, params, ty } => {
+                Decl::TypeAlias { name, params, ty, .. } => {
                     self.type_aliases.insert(name.clone(), (params.clone(), ty.clone()));
                 }
                 _ => {}
             }
         }
+        self.clear_decl_position();
     }
 
     /// Pass 2b: validate every type reference in declarations. All names a
@@ -2995,7 +3191,8 @@ impl Checker {
     /// undefined type is reported as "unknown type" instead of surfacing
     /// later as a misleading missing-instance error.
     fn validate_declaration_types(&mut self, module: &Module) {
-        for decl in &module.decls {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             match decl {
                 Decl::DataDef { name, type_vars, constructors, .. } => {
                     let ctx = format!("the definition of data type '{}'", name);
@@ -3063,7 +3260,7 @@ impl Checker {
                     let params = self.param_kind_seed(name, type_vars);
                     self.check_constructor_kinds(&[&inner], params, &ctx);
                 }
-                Decl::TypeAlias { name, params, ty } => {
+                Decl::TypeAlias { name, params, ty, .. } => {
                     self.check_alias_kinds(
                         name,
                         params,
@@ -3097,6 +3294,7 @@ impl Checker {
                 _ => {}
             }
         }
+        self.clear_decl_position();
     }
 
     /// Pass 3: collect type signatures and FFI info. Also kind-checks every
@@ -3109,13 +3307,15 @@ impl Checker {
     ) -> (HashMap<String, Ty>, HashMap<String, (String, FfiKind)>) {
         let mut sigs: HashMap<String, Ty> = HashMap::new();
         let mut ffi_info: HashMap<String, (String, FfiKind)> = HashMap::new();
-        for decl in &module.decls {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             // An export signature is a type the user wrote too; it must be a
             // well-kinded complete type just like an ordinary signature.
-            if let Decl::ExportSig { name, ty } = decl {
+            if let Decl::ExportSig { name, ty, .. } = decl {
                 self.check_type_kind(ty, &format!("the export signature for '{}'", name));
             }
-            if let Decl::TypeSig { name, ty } = decl {
+            if let Decl::TypeSig { name, ty, .. } = decl {
+                self.sig_decls.insert(name.clone(), decl_idx);
                 // Kind-check the type signature (also rejects unknown type names)
                 self.check_type_kind(ty, &format!("the type signature for '{}'", name));
                 // Extract FFI info before reducing the type
@@ -3123,7 +3323,7 @@ impl Checker {
                     ffi_info.insert(name.clone(), info);
                 }
                 // Extract typeclass constraints before ast_type_to_ty discards them
-                if let Type::Constrained { constraints, .. } = ty {
+                if let Type::Constrained { constraints, .. } = ty.unspanned() {
                     let declared: Vec<(String, Ty)> = constraints.iter()
                         .map(|c| (c.class_name.clone(), self.ast_type_to_ty(&c.type_arg)))
                         .collect();
@@ -3149,6 +3349,7 @@ impl Checker {
                 sigs.insert(name.clone(), resolved);
             }
         }
+        self.clear_decl_position();
         (sigs, ffi_info)
     }
 
@@ -3230,7 +3431,8 @@ impl Checker {
     fn prescan_json_instances(&mut self, module: &Module) {
         self.fromjson_types.clear();
         self.tojson_types.clear();
-        for decl in &module.decls {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
             match decl {
                 Decl::DataDef { name, deriving, .. } => {
                     if deriving.iter().any(|c| self.derivable(c) == Some("FromJSON")) {
@@ -3253,6 +3455,7 @@ impl Checker {
                 _ => {}
             }
         }
+        self.clear_decl_position();
     }
 
     /// Pass 4a: process deriving clauses first (so derived instances are
@@ -3264,7 +3467,7 @@ impl Checker {
         let mut instance_fns = Vec::new();
         for (decl_idx, decl) in module.decls.iter().enumerate() {
             self.set_decl_position(decl_idx);
-            if let Decl::DataDef { name, type_vars, constructors, deriving } = decl {
+            if let Decl::DataDef { name, type_vars, constructors, deriving, .. } = decl {
                 // A field-key rename (`field as "key" :: T`) gives the field
                 // one shared EXTERNAL name: the key in the runtime Lua table
                 // that `deriving (LuaDict)` lays the record out as, the
@@ -3391,6 +3594,7 @@ impl Checker {
                 // like a data declaration's after resolution; the
                 // derivings display its source name.
                 let con = Constructor {
+                    span: None,
                     name: con_key.clone(),
                     external_name: None,
                     fields,
@@ -3499,18 +3703,20 @@ impl Checker {
     /// checked method implementations to `instance_fns`, after the derived
     /// ones from pass 4a.
     fn check_instance_decls(&mut self, module: &Module, instance_fns: &mut Vec<TFunction>) {
-        for decl in module.decls.iter() {
-            if let Decl::InstanceDecl { class_name, target_type, context, methods } = decl {
+        for (decl_idx, decl) in module.decls.iter().enumerate() {
+            self.set_decl_position(decl_idx);
+            if let Decl::InstanceDecl { class_name, target_type, context, methods, .. } = decl {
                 self.preregister_instance(class_name, target_type, context, methods);
             }
         }
+        self.clear_decl_position();
         // Every instance of the module is registered now — pass 4a's
         // derived ones and the written heads above — so the derived
         // instances' superclass and field requirements can be decided.
         self.check_derived_obligations();
         for (decl_idx, decl) in module.decls.iter().enumerate() {
             self.set_decl_position(decl_idx);
-            if let Decl::InstanceDecl { class_name, target_type, context, methods } = decl {
+            if let Decl::InstanceDecl { class_name, target_type, context, methods, .. } = decl {
                 let ifns = self.check_instance(class_name, target_type, context, methods);
                 instance_fns.extend(ifns);
             }
@@ -3536,7 +3742,7 @@ impl Checker {
             let (lua_name, ffi_kind) = &ffi_info[name];
             if !defined_fns.contains(name)
                 && let Some(ty) = sigs.get(name) {
-                    self.validate_ffi_callbacks(name, ty);
+                    self.at_signature_of(name, |ck| ck.validate_ffi_callbacks(name, ty));
                     // The import's declared signature as the boundary reads
                     // it: validated here (an argument or result whose type
                     // has no boundary form is rejected), and carried on the
@@ -3551,7 +3757,7 @@ impl Checker {
                         crate::boundary::call_payload(crate::boundary::CallForm::Plain, res),
                         ffi::ffi_call_payload(*ffi_kind, res),
                     ));
-                    self.validate_ffi_import_types(name, *ffi_kind, &sig, res);
+                    self.at_signature_of(name, |ck| ck.validate_ffi_import_types(name, *ffi_kind, &sig, res));
                     let ffi_fn = self.generate_ffi_function(name, lua_name, *ffi_kind, ty, sig);
                     functions.push(ffi_fn);
                     // Register in env
@@ -3578,11 +3784,12 @@ impl Checker {
             .collect();
         undefined_sigs.sort();
         for name in undefined_sigs {
-            self.push_error_ctx(
+            // At the signature.
+            self.at_signature_of(name, |ck| ck.push_error_ctx(
                 DiagnosticKind::Other(format!(
                     "Type signature for '{}' has no accompanying definition", name)),
                 format!("signature '{}'", name),
-            );
+            ));
         }
     }
 
@@ -3619,6 +3826,11 @@ impl Checker {
                         // function's file (see `fn_files`).
                         self.fn_files.insert(name.clone(), f.clone());
                     }
+                    if name.starts_with(crate::ast::PATTERN_BINDING_PREFIX)
+                        && let Some(first) = clauses.first()
+                    {
+                        self.def_origins.insert(name.clone(), DefOrigin::PatternBinding(first.span));
+                    }
                     if let Some(declared_ty) = sigs.get(name) {
                         if let Some(tfun) = self.check_function(name, clauses, declared_ty) {
                             functions.push(tfun);
@@ -3626,11 +3838,11 @@ impl Checker {
                     } else {
                         self.push_error_ctx(
                             DiagnosticKind::Other(format!("Missing type signature for '{}'", name)),
-                            format!("definition of '{}'", name),
+                            self.def_context(name),
                         );
                     }
                 }
-                Decl::ExportSig { name, ty } => {
+                Decl::ExportSig { name, ty, .. } => {
                     exports.push(name.clone());
                     // Validate: callback parameters in exports must return LuaIO s
                     self.check_export_callbacks(name, ty);
@@ -3640,7 +3852,7 @@ impl Checker {
                     // declared context is visible (the resolved type has the
                     // context stripped). Peel a leading forall/parens first.
                     let mut ctx_ty = ty;
-                    while let Type::Forall { inner, .. } | Type::Paren(inner) = ctx_ty {
+                    while let Type::Forall { inner, .. } | Type::Paren(inner) | Type::Spanned(_, inner) = ctx_ty {
                         ctx_ty = inner;
                     }
                     if let Type::Constrained { constraints, .. } = ctx_ty
@@ -3772,7 +3984,7 @@ fn extract_ffi_info(ty: &Type) -> Option<(String, FfiKind)> {
         Type::LuaTry { lua_name, .. } => Some((lua_name.clone(), FfiKind::Try)),
         Type::LuaCatch { lua_name, .. } => Some((lua_name.clone(), FfiKind::Catch)),
         Type::LuaIOCatch { lua_name, .. } => Some((lua_name.clone(), FfiKind::IOCatch)),
-        Type::Paren(inner) => extract_ffi_info(inner),
+        Type::Paren(inner) | Type::Spanned(_, inner) => extract_ffi_info(inner),
         // Peel a class-constraint context (`LuaDict b => … -> LuaIO …`) and a
         // rank-N `forall`, exactly as `ast_type_to_ty` does: the FFI form that
         // makes this a body-less import sits at the tail of the arrow chain,
@@ -3795,8 +4007,11 @@ fn extract_ffi_info(ty: &Type) -> Option<(String, FfiKind)> {
 fn ast_type_size_up_to(ty: &Type, cap: u32) -> u32 {
     fn go(ty: &Type, cap: u32, acc: &mut u32) {
         if *acc >= cap { return; }
+        // (A position marker is no node of the type.)
+        let ty = ty.unspanned();
         *acc += 1;
         match ty {
+            Type::Spanned(..) => unreachable!("`unspanned` peels every marker"),
             Type::App(a, b) | Type::Arrow(a, b, _) => { go(a, cap, acc); go(b, cap, acc); }
             Type::List(a) | Type::IO(a) => go(a, cap, acc),
             Type::Paren(inner) => go(inner, cap, acc),

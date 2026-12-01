@@ -10,14 +10,17 @@ use crate::tir::*;
 use crate::typechecker::{Checker, ClassInfo, InstanceInfo};
 use crate::types::{Diagnostic, DiagnosticKind, InstHead, Ty, TyVar, TyConstraint, Subst, TyFamilies};
 
-/// Per-function cap on generated specializations: a function whose
-/// specializations already outnumber it trips the cap at its next distinct
+/// Per-function cap on generated specializations: THE NUMBER OF COPIES
+/// KEPT. A function that has this many trips the cap at its next distinct
 /// instantiation (see `Monomorphizer::trip_spec_cap`) — 17 copies are kept
 /// and the 18th instantiation trips. Guards polymorphic recursion —
 /// each specialization demanding another at a bigger type — by switching a
 /// constrained function to dictionary passing and a constraint-free one to
-/// its shared generic copy.
-const SPEC_LIMIT: usize = 16;
+/// its shared generic copy. Every check against the cap and every message
+/// that states it reads this one constant (the constant was once 16 with
+/// the checks written `> 16`, and the messages said "16" of a limit that
+/// was 17, Q117).
+const SPEC_LIMIT: usize = 17;
 
 /// A specialization demand: function name + the concrete type it is
 /// instantiated at. Keyed on the structured type — never its Display string —
@@ -239,6 +242,12 @@ pub struct Monomorphizer {
     /// Errors collected during monomorphization, located at the clause
     /// being processed when they arose (see `cur_ctx`/`cur_span`).
     pub errors: Vec<Diagnostic>,
+    /// Where each specialization was first asked for: the use that made
+    /// the copy (position and file). A check that finds a fault in a copy
+    /// whose own text is the compiler's — the host call of an FFI import,
+    /// instantiated at the types of one use (`check_boundary_uses`) —
+    /// reports it there.
+    pub spec_sites: HashMap<String, (Option<Span>, Option<String>)>,
     /// Diagnoses of BACKEND limitations, keyed by the function whose body
     /// they sit in, reported only if that function survives dead-code
     /// elimination (see `compile_impl`). The one producer today is the
@@ -256,9 +265,24 @@ pub struct Monomorphizer {
     /// The enclosing definition currently being monomorphized, phrased like
     /// the typechecker's contexts ("definition of 'main'", "clause 2 of 'f'").
     cur_ctx: Option<String>,
-    /// Source span of the clause currently being monomorphized. `None` inside
-    /// compiler-synthesized clauses (derived instances, generated impls).
+    /// Where a diagnostic arising now is: the innermost expression being
+    /// processed that says where it begins (`TExpr::span`), or the head of
+    /// the clause being monomorphized. `None` inside compiler-synthesized
+    /// clauses (derived instances, generated impls).
     cur_span: Option<Span>,
+    /// The file of the definition being monomorphized (`fn_files`).
+    cur_file: Option<String>,
+    /// The checker's `fn_files` and `def_origins`: the file each
+    /// definition was written in, and what a definition with a generated
+    /// name is — a context line here reads as the checker's does.
+    fn_files: HashMap<String, String>,
+    def_origins: HashMap<String, crate::typechecker::DefOrigin>,
+    /// The checker's `default_sites`, and whether the definition being
+    /// monomorphized is such a copy: its diagnostics stay at the instance
+    /// (`span_pinned`), since the positions inside it are another
+    /// declaration's.
+    default_sites: HashMap<String, (Option<Span>, Option<String>)>,
+    span_pinned: bool,
     /// Constrained functions that use dictionary-passing instead of
     /// monomorphization. A constraint-free function that trips the
     /// specialization cap has no dictionary form; it joins
@@ -617,8 +641,14 @@ impl Monomorphizer {
             errors: Vec::new(),
             deferred_errors: Vec::new(),
             cur_rewrite_fn: None,
+            spec_sites: HashMap::new(),
             cur_ctx: None,
             cur_span: None,
+            cur_file: None,
+            fn_files: checker.fn_files.clone(),
+            def_origins: checker.def_origins.clone(),
+            default_sites: checker.default_sites.clone(),
+            span_pinned: false,
             dict_passing_fns: HashSet::new(),
             dict_passing_counts: HashMap::new(),
             purged_specs: HashMap::new(),
@@ -1083,7 +1113,7 @@ impl Monomorphizer {
                 let methods = self.dictform_impls.get(&(class.clone(), head.clone()))
                     .cloned()
                     .unwrap_or(methods);
-                TExpr {
+                TExpr { span: None,
                     kind: TExprKind::SpecCall {
                         original,
                         specialized: SpecKind::DictCtor { class, head: Some(head), methods },
@@ -1092,7 +1122,7 @@ impl Monomorphizer {
                     ty: expr.ty,
                 }
             }
-            kind => TExpr { kind, ty: expr.ty },
+            kind => TExpr { span: None, kind, ty: expr.ty },
         };
         expr.map_children(&mut |c| self.fill_dict_demands(c))
     }
@@ -1127,14 +1157,16 @@ impl Monomorphizer {
             // Location for any diagnostic the rewrite pushes (a first-class
             // use of a dict-passing function at a polymorphic type).
             let saved_ctx = self.cur_ctx.replace(
-                format!("definition of '{}'", func.name));
+                crate::typechecker::def_context(&self.def_origins, &func.name));
             let saved_span = std::mem::replace(&mut self.cur_span, clause.span);
+            let saved_file = std::mem::replace(&mut self.cur_file, self.fn_files.get(&func.name).cloned());
             self.map_clause_exprs_scoped(clause, &mut |m, e| {
                 let e = m.revert_purged(e);
                 m.rewrite_dict_call_sites(e)
             });
             self.cur_ctx = saved_ctx;
             self.cur_span = saved_span;
+            self.cur_file = saved_file;
         }
         self.cur_rewrite_fn = saved_fn;
     }
@@ -1323,10 +1355,10 @@ impl Monomorphizer {
         if self.method_to_class.contains_key(op) {
             match self.dispatch_method(op, ty, ev) {
                 MethodUse::Impl(mangled) => {
-                    return OpFuncValue::Resolved(TExpr { kind: TExprKind::Var(mangled), ty: ty.clone() });
+                    return OpFuncValue::Resolved(TExpr { span: None, kind: TExprKind::Var(mangled), ty: ty.clone() });
                 }
                 MethodUse::Evidence(kind) => {
-                    return OpFuncValue::Resolved(TExpr { kind, ty: ty.clone() });
+                    return OpFuncValue::Resolved(TExpr { span: None, kind, ty: ty.clone() });
                 }
                 MethodUse::Missing(binding) => {
                     if report_missing {
@@ -1336,7 +1368,7 @@ impl Monomorphizer {
                 MethodUse::Native | MethodUse::Deferred => {}
             }
             if !lowered {
-                return OpFuncValue::Resolved(TExpr { kind: TExprKind::Var(op.to_string()), ty: ty.clone() });
+                return OpFuncValue::Resolved(TExpr { span: None, kind: TExprKind::Var(op.to_string()), ty: ty.clone() });
             }
         }
         if lowered { OpFuncValue::Lowered } else { OpFuncValue::Named }
@@ -2352,12 +2384,14 @@ impl Monomorphizer {
         // (same key, same code) — they must stay, not be redirected.
         self.purged_specs.remove(&mangled);
         self.specializations.insert(key, mangled.clone());
+        self.spec_sites.entry(mangled.clone())
+            .or_insert_with(|| (self.cur_span, self.cur_file.clone()));
         self.generate_specialization(name, &mangled, spec_ty);
         Some(mangled)
     }
 
     /// True when `name` has just tripped the per-function specialization
-    /// cap: more than `SPEC_LIMIT` specializations exist and another
+    /// cap: `SPEC_LIMIT` specializations exist and another
     /// distinct instantiation is wanted — a polymorphic-recursion symptom (each
     /// specialization demands another at a bigger type) or simply one
     /// genuine instantiation too many. Purges exactly the specializations
@@ -2398,14 +2432,14 @@ impl Monomorphizer {
             let shapes = self.specializations.keys()
                 .filter(|k| k.name == name && self.arity_widening(name, &k.ty))
                 .count();
-            if shapes <= SPEC_LIMIT {
+            if shapes < SPEC_LIMIT {
                 return false;
             }
             self.push_arity_shape_limit_error(name);
             return true;
         }
         let count = self.specializations.keys().filter(|k| k.name == name).count();
-        if count <= SPEC_LIMIT {
+        if count < SPEC_LIMIT {
             return false;
         }
         // The count at trip time — the existing copies plus the
@@ -2504,6 +2538,8 @@ impl Monomorphizer {
         let mangled = self.mangle_name(name, &shape);
         self.purged_specs.remove(&mangled);
         self.specializations.insert(key, mangled.clone());
+        self.spec_sites.entry(mangled.clone())
+            .or_insert_with(|| (self.cur_span, self.cur_file.clone()));
         let subst = self.compute_body_subst(&poly_fn, &shape);
         let mut copy = poly_fn;
         copy.name = mangled.clone();
@@ -2550,7 +2586,7 @@ impl Monomorphizer {
             kind: DiagnosticKind::Other(msg),
             context: self.cur_ctx.clone(),
             span: self.cur_span,
-            file: None,
+            file: self.cur_file.clone(),
             notes: vec![
                 format!(
                     "mata-ll compiles every function as one Lua function with one parameter \
@@ -2584,7 +2620,7 @@ impl Monomorphizer {
             kind: DiagnosticKind::Other(msg),
             context: self.cur_ctx.clone(),
             span: self.cur_span,
-            file: None,
+            file: self.cur_file.clone(),
             notes: vec![
                 format!(
                     "a use that binds a type variable of '{}' to a function \
@@ -2654,12 +2690,16 @@ impl Monomorphizer {
     fn ty_to_suffix(&self, ty: &Ty) -> String {
         match ty {
             Ty::Con(name) => name.clone(),
-            Ty::Var(v) => format!("v{}", v.name),
+            // (A numbered variable under its historical spelling, `a123`:
+            // the suffix reaches emitted field names, which the mark of
+            // `types::VAR_MARK` is not to change.)
+            Ty::Var(v) => format!("v{}", v.name.replace(crate::types::VAR_MARK, "")),
             Ty::Arrow(a, b, _) => format!("{}T{}", self.ty_to_suffix(a), self.ty_to_suffix(b)),
             Ty::App(a, b) => format!("{}A{}", self.ty_to_suffix(a), self.ty_to_suffix(b)),
             Ty::List(a) => format!("L{}", self.ty_to_suffix(a)),
             Ty::IO(a) => format!("IO{}", self.ty_to_suffix(a)),
-            Ty::LuaIO(s, a) => format!("LIO{}_{}", s.name, self.ty_to_suffix(a)),
+            Ty::LuaIO(s, a) => format!(
+                "LIO{}_{}", s.name.replace(crate::types::VAR_MARK, ""), self.ty_to_suffix(a)),
             Ty::Forall(_, inner) => self.ty_to_suffix(inner),
             Ty::Skolem(name, id) => format!("SK{}_{}", name, id),
             Ty::Unit => "Unit".to_string(),
@@ -2692,7 +2732,7 @@ impl Monomorphizer {
             kind: DiagnosticKind::Other(msg),
             context: self.cur_ctx.clone(),
             span: self.cur_span,
-            file: None,
+            file: self.cur_file.clone(),
             notes,
             baseline: false, excerpt: None, names: None,
         });
@@ -2709,7 +2749,11 @@ impl Monomorphizer {
         // An instance method reports as the instance the user wrote (or the
         // deriving clause that generated it) — never its internal mangled
         // name, which appears nowhere in the source.
-        let described = self.instance_fn_ctx.get(&display_name).cloned();
+        let described = self.def_origins.contains_key(&display_name)
+            .then(|| crate::typechecker::def_context(&self.def_origins, &display_name))
+            .or_else(|| self.instance_fn_ctx.get(&display_name).cloned());
+        let file = self.fn_files.get(&display_name).cloned();
+        let site = self.default_sites.get(&display_name).cloned();
         func.clauses = func.clauses.into_iter().enumerate()
             .map(|(idx, c)| {
                 let ctx = match (&described, multi_clause) {
@@ -2720,10 +2764,18 @@ impl Monomorphizer {
                 // Save/restore: specialization generation re-enters
                 // mono_function from inside an enclosing clause.
                 let saved_ctx = self.cur_ctx.replace(ctx);
-                let saved_span = std::mem::replace(&mut self.cur_span, c.span);
+                let (at, in_file, pinned) = match &site {
+                    Some((at, in_file)) => (*at, in_file.clone(), true),
+                    None => (c.span, file.clone(), false),
+                };
+                let saved_span = std::mem::replace(&mut self.cur_span, at);
+                let saved_file = std::mem::replace(&mut self.cur_file, in_file);
+                let saved_pin = std::mem::replace(&mut self.span_pinned, pinned);
                 let result = self.mono_clause(c);
                 self.cur_ctx = saved_ctx;
                 self.cur_span = saved_span;
+                self.cur_file = saved_file;
+                self.span_pinned = saved_pin;
                 result
             })
             .collect();
@@ -2848,9 +2900,9 @@ impl Monomorphizer {
                 }).collect();
                 TExprKind::Case { scrutinee: Box::new(scrutinee), branches }
             }
-            kind => return TExpr { kind, ty }.map_children(&mut |c| f(self, c)),
+            kind => return TExpr { span: None, kind, ty }.map_children(&mut |c| f(self, c)),
         };
-        TExpr { kind, ty }
+        TExpr { span: None, kind, ty }
     }
 
     /// Monomorphize a local function/value binding: its own parameters are
@@ -2967,22 +3019,22 @@ impl Monomorphizer {
         // Reconstruct spine bottom-up
         for frame in spine.into_iter().rev() {
             result = match frame {
-                SpineFrame::Bind { ty, op, lhs, lambda_ty, params } => TExpr {
+                SpineFrame::Bind { ty, op, lhs, lambda_ty, params } => TExpr { span: None,
                     kind: TExprKind::InfixApp {
                         op,
                         lhs: Box::new(lhs),
-                        rhs: Box::new(TExpr {
+                        rhs: Box::new(TExpr { span: None,
                             kind: TExprKind::Lambda { params, body: Box::new(result) },
                             ty: lambda_ty,
                         }),
                     },
                     ty,
                 },
-                SpineFrame::Seq { ty, op, lhs } => TExpr {
+                SpineFrame::Seq { ty, op, lhs } => TExpr { span: None,
                     kind: TExprKind::InfixApp { op, lhs: Box::new(lhs), rhs: Box::new(result) },
                     ty,
                 },
-                SpineFrame::Let { ty, binds } => TExpr {
+                SpineFrame::Let { ty, binds } => TExpr { span: None,
                     kind: TExprKind::Let { binds, body: Box::new(result) },
                     ty,
                 },
@@ -2991,7 +3043,38 @@ impl Monomorphizer {
         result
     }
 
+    /// One node, with what it reports reported where it begins: its own
+    /// position, or — an application has none of its own — its head's
+    /// (`TExpr::span`, `head_span`).
     fn mono_expr_node(&mut self, expr: TExpr) -> TExpr {
+        let Some(at) = Self::head_span(&expr).filter(|_| !self.span_pinned) else {
+            return self.mono_expr_node_at(expr);
+        };
+        let outer = self.cur_span.replace(at);
+        // What the node becomes (a specialized call, a host call) stands
+        // where it stood, for the checks that read the result.
+        let result = self.mono_expr_node_at(expr).at(Some(at));
+        self.cur_span = outer;
+        result
+    }
+
+    /// Where an expression begins: its own position, or that of the head
+    /// of the application it is.
+    fn head_span(expr: &TExpr) -> Option<Span> {
+        let mut e = expr;
+        loop {
+            if e.span.is_some() {
+                return e.span;
+            }
+            match &e.kind {
+                TExprKind::App(f, _) => e = f,
+                TExprKind::Paren(inner) => e = inner,
+                _ => return None,
+            }
+        }
+    }
+
+    fn mono_expr_node_at(&mut self, expr: TExpr) -> TExpr {
         let ty = expr.ty.clone();
         let kind = match expr.kind {
             TExprKind::Var(ref name) => {
@@ -3002,12 +3085,12 @@ impl Monomorphizer {
                 if self.method_to_class.contains_key(name) && !self.locals.contains(name) {
                     match self.dispatch_method(name, &ty, &DictEnv::default()) {
                         MethodUse::Impl(mangled) => {
-                            return TExpr { kind: TExprKind::Var(mangled), ty };
+                            return TExpr { span: None, kind: TExprKind::Var(mangled), ty };
                         }
                         // A method at an EXISTENTIAL type (a skolem bound
                         // by an enclosing constructor match): the
                         // dictionary the constructor captured for it.
-                        MethodUse::Evidence(kind) => return TExpr { kind, ty },
+                        MethodUse::Evidence(kind) => return TExpr { span: None, kind, ty },
                         MethodUse::Missing(binding) => self.push_no_instance(name, &binding),
                         MethodUse::Native | MethodUse::Deferred => {}
                     }
@@ -3062,7 +3145,7 @@ impl Monomorphizer {
                 {
                     let name = name.clone();
                     if let Some(copy) = self.widening_copy(&name, &ty) {
-                        return TExpr { kind: TExprKind::Var(copy), ty };
+                        return TExpr { span: None, kind: TExprKind::Var(copy), ty };
                     }
                 }
                 let poly_use = self.poly_fns.contains_key(name)
@@ -3101,9 +3184,9 @@ impl Monomorphizer {
                         && let Some((_, mangled)) = self.gen_stack.iter().rev()
                             .find(|(n, _)| n == name)
                     {
-                        return TExpr { kind: TExprKind::Var(mangled.clone()), ty };
+                        return TExpr { span: None, kind: TExprKind::Var(mangled.clone()), ty };
                     }
-                    return TExpr { kind: expr.kind, ty };
+                    return TExpr { span: None, kind: expr.kind, ty };
                 }
                 // A concrete use specializes at its type. A still-polymorphic
                 // use with only dead residual variables specializes at the
@@ -3165,10 +3248,10 @@ impl Monomorphizer {
                             if self.arity_widening(name, &ty) {
                                 let name = name.clone();
                                 if let Some(copy) = self.widening_copy(&name, &ty) {
-                                    return TExpr { kind: TExprKind::Var(copy), ty };
+                                    return TExpr { span: None, kind: TExprKind::Var(copy), ty };
                                 }
                             }
-                            return TExpr { kind: expr.kind, ty };
+                            return TExpr { span: None, kind: expr.kind, ty };
                         }
                     }
                 } else {
@@ -3176,7 +3259,7 @@ impl Monomorphizer {
                 }
             }
             TExprKind::App(func, arg) => {
-                let whole = TExpr { kind: TExprKind::App(func, arg), ty: ty.clone() };
+                let whole = TExpr { span: None, kind: TExprKind::App(func, arg), ty: ty.clone() };
                 // A SATURATED constrained-existential constructor: pack the
                 // dictionaries for the hidden type as hidden trailing
                 // arguments (see ExCtor). Checked on the un-rewritten spine
@@ -3237,7 +3320,7 @@ impl Monomorphizer {
                     OpFuncValue::Resolved(e) => return e,
                     OpFuncValue::Lowered => TExprKind::OpFunc(op),
                     OpFuncValue::Named => {
-                        return self.mono_expr_node(TExpr { kind: TExprKind::Var(op), ty });
+                        return self.mono_expr_node(TExpr { span: None, kind: TExprKind::Var(op), ty });
                     }
                 }
             }
@@ -3278,7 +3361,7 @@ impl Monomorphizer {
                 if !self.locals.contains(&op) && self.poly_fns.contains_key(&op) {
                     let op_ty = Ty::fun(&[lhs.ty.clone(), rhs.ty.clone()], ty.clone());
                     let partial_ty = Ty::fun(std::slice::from_ref(&rhs.ty), ty.clone());
-                    let app = TExpr {
+                    let app = TExpr { span: None,
                         kind: TExprKind::App(
                             Box::new(TExpr::new(
                                 TExprKind::App(
@@ -3359,11 +3442,11 @@ impl Monomorphizer {
             // dictionary nodes, callbacks, non-numeric literals — is pure
             // structural descent: no dispatch decision and no scope to track.
             other => {
-                return TExpr { kind: other, ty }
+                return TExpr { span: None, kind: other, ty }
                     .map_children(&mut |c| self.mono_expr(c));
             }
         };
-        TExpr { kind, ty }
+        TExpr { span: None, kind, ty }
     }
 
     /// A method applied infix: `method lhs rhs` as two Apps (the shape
@@ -3371,7 +3454,7 @@ impl Monomorphizer {
     /// use for an operator that dispatched to a function or a dictionary
     /// read.
     fn method_operator_app(method_expr: TExpr, lhs: TExpr, rhs: TExpr, ty: Ty) -> TExpr {
-        TExpr {
+        TExpr { span: None,
             kind: TExprKind::App(
                 Box::new(TExpr::new(
                     TExprKind::App(Box::new(method_expr), Box::new(lhs)),
@@ -3403,7 +3486,7 @@ impl Monomorphizer {
             }
             MethodUse::Impl(_) | MethodUse::Native | MethodUse::Deferred => return Err(inner),
         };
-        Ok(TExpr {
+        Ok(TExpr { span: None,
             kind: TExprKind::App(Box::new(neg), Box::new(inner)),
             ty: ty.clone(),
         })
@@ -3489,7 +3572,7 @@ impl Monomorphizer {
                 let raw = TExpr::new(TExprKind::Lit(TLiteral::Integer(n)), Ty::Con("Int".into()));
                 // At Integer the conversion IS the lift: one call, not two.
                 if lifts {
-                    return Ok(TExpr { kind: to_integer(raw).kind, ty: ty.clone() });
+                    return Ok(TExpr { span: None, kind: to_integer(raw).kind, ty: ty.clone() });
                 }
                 to_integer(raw)
             }
@@ -3501,9 +3584,9 @@ impl Monomorphizer {
         if lifts {
             // A big literal at Integer is already an Integer value (codegen
             // emits `__int_from_decimal`).
-            return Ok(TExpr { kind: arg.kind, ty: ty.clone() });
+            return Ok(TExpr { span: None, kind: arg.kind, ty: ty.clone() });
         }
-        Ok(TExpr {
+        Ok(TExpr { span: None,
             kind: TExprKind::App(Box::new(conv), Box::new(arg)),
             ty: ty.clone(),
         })
@@ -3844,7 +3927,7 @@ impl Monomorphizer {
         let expr = match expr.kind {
             TExprKind::Var(name) => {
                 let name = self.purged_specs.get(&name).cloned().unwrap_or(name);
-                TExpr { kind: TExprKind::Var(name), ty: expr.ty }
+                TExpr { span: None, kind: TExprKind::Var(name), ty: expr.ty }
             }
             // The threading SpecKind payloads carry function-name STRINGS
             // too (a list/Maybe eq or show's element function); a purged
@@ -3876,12 +3959,12 @@ impl Monomorphizer {
                     }
                     _ => {}
                 }
-                TExpr {
+                TExpr { span: None,
                     kind: TExprKind::SpecCall { original, specialized, args },
                     ty: expr.ty,
                 }
             }
-            other => TExpr { kind: other, ty: expr.ty },
+            other => TExpr { span: None, kind: other, ty: expr.ty },
         };
         expr.map_children(&mut |c| self.revert_purged(c))
     }
@@ -4163,8 +4246,8 @@ impl Monomorphizer {
                 }
                 if self.method_to_class.contains_key(name) {
                     match self.dispatch_method(name, &ty, ev) {
-                        MethodUse::Impl(mangled) => return TExpr { kind: TExprKind::Var(mangled), ty },
-                        MethodUse::Evidence(kind) => return TExpr { kind, ty },
+                        MethodUse::Impl(mangled) => return TExpr { span: None, kind: TExprKind::Var(mangled), ty },
+                        MethodUse::Evidence(kind) => return TExpr { span: None, kind, ty },
                         // A missing instance was reported by the main walk.
                         MethodUse::Native | MethodUse::Deferred | MethodUse::Missing(_) => {}
                     }
@@ -4372,7 +4455,7 @@ impl Monomorphizer {
                     OpFuncValue::Resolved(e) => return e,
                     OpFuncValue::Lowered => TExprKind::OpFunc(op),
                     OpFuncValue::Named => {
-                        return self.rewrite_dict_expr(TExpr { kind: TExprKind::Var(op), ty }, func_name, ev);
+                        return self.rewrite_dict_expr(TExpr { span: None, kind: TExprKind::Var(op), ty }, func_name, ev);
                     }
                 }
             }
@@ -4383,7 +4466,7 @@ impl Monomorphizer {
                 let inner = self.rewrite_dict_expr(*inner, func_name, ev);
                 match self.negate_use(&ty, inner, ev) {
                     Ok(e) => return e,
-                    Err(inner) => return TExpr { kind: TExprKind::Negate(Box::new(inner)), ty },
+                    Err(inner) => return TExpr { span: None, kind: TExprKind::Negate(Box::new(inner)), ty },
                 }
             }
             // An unsaturated constrained-existential constructor at this
@@ -4411,7 +4494,7 @@ impl Monomorphizer {
             }
             other => other,
         };
-        self.map_children_scoped(TExpr { kind, ty }, &mut |m, c| {
+        self.map_children_scoped(TExpr { span: None, kind, ty }, &mut |m, c| {
             m.rewrite_dict_expr(c, func_name, ev)
         })
     }
@@ -4490,7 +4573,7 @@ impl Monomorphizer {
                 }
                 kind => {
                     args.reverse();
-                    return (TExpr { kind, ty: e.ty }, args);
+                    return (TExpr { span: None, kind, ty: e.ty }, args);
                 }
             }
         }
@@ -4498,6 +4581,16 @@ impl Monomorphizer {
 
     /// Rewrite call sites to dict-passing functions.
     fn rewrite_dict_call_sites(&mut self, expr: TExpr) -> TExpr {
+        let Some(at) = Self::head_span(&expr).filter(|_| !self.span_pinned) else {
+            return self.rewrite_dict_call_sites_at(expr);
+        };
+        let outer = self.cur_span.replace(at);
+        let result = self.rewrite_dict_call_sites_at(expr);
+        self.cur_span = outer;
+        result
+    }
+
+    fn rewrite_dict_call_sites_at(&mut self, expr: TExpr) -> TExpr {
         let ty = expr.ty.clone();
         match expr.kind {
             TExprKind::App(_, _) => {
@@ -4545,12 +4638,12 @@ impl Monomorphizer {
                     // them at compile time, so this use cannot be compiled —
                     // report it rather than emit the silent miscompile.
                     self.push_first_class_dict_error(&name, &ty);
-                    return TExpr { kind: TExprKind::Var(name), ty };
+                    return TExpr { span: None, kind: TExprKind::Var(name), ty };
                 }
                 if self.dictify_feasible(&name, 0, &ty) {
                     self.dictify_use(&name, Vec::new(), ty)
                 } else {
-                    TExpr { kind: TExprKind::Var(name), ty }
+                    TExpr { span: None, kind: TExprKind::Var(name), ty }
                 }
             }
             _ => self.map_children_scoped(expr, &mut |m, c| m.rewrite_dict_call_sites(c)),
@@ -4941,7 +5034,7 @@ impl Monomorphizer {
         if !has_arrow(ty) {
             let n = *fresh;
             *fresh += 1;
-            return Ty::Var(TyVar { name: format!("_s{n}"), id: n });
+            return Ty::Var(TyVar::numbered("_s", n));
         }
         match ty {
             Ty::Arrow(a, b, m) => Ty::Arrow(
@@ -5015,7 +5108,7 @@ impl Monomorphizer {
                 Ty::Var(v) => {
                     let n = map.len() as u32;
                     let id = *map.entry((v.name.clone(), v.id)).or_insert(n);
-                    Ty::Var(crate::types::TyVar { name: format!("_w{id}"), id })
+                    Ty::Var(crate::types::TyVar::numbered("_w", id))
                 }
                 Ty::Arrow(a, b, m) => Ty::Arrow(
                     Box::new(walk(a, map)),
@@ -5095,7 +5188,7 @@ impl Monomorphizer {
             kind: DiagnosticKind::Other(msg.clone()),
             context: self.cur_ctx.clone(),
             span: self.cur_span,
-            file: None,
+            file: self.cur_file.clone(),
             notes: vec![
                 match self.dict_passing_counts.get(name) {
                     Some(n) => format!(
@@ -5264,7 +5357,7 @@ impl Monomorphizer {
         inst_fn_ty: Option<Ty>,
     ) -> TExpr {
         if args.len() == n_params {
-            return TExpr {
+            return TExpr { span: None,
                 kind: TExprKind::DictCall {
                     func_name: call_name.to_string(),
                     dict_args,
@@ -5285,12 +5378,12 @@ impl Monomorphizer {
             }
             let mut value_args = args;
             for (p, pty) in &params {
-                value_args.push(TExpr {
+                value_args.push(TExpr { span: None,
                     kind: TExprKind::Var(p.clone()),
                     ty: pty.clone(),
                 });
             }
-            let body = TExpr {
+            let body = TExpr { span: None,
                 kind: TExprKind::DictCall {
                     func_name: call_name.to_string(),
                     dict_args,
@@ -5298,7 +5391,7 @@ impl Monomorphizer {
                 },
                 ty: rest.clone(),
             };
-            return TExpr {
+            return TExpr { span: None,
                 kind: TExprKind::Lambda { params, body: Box::new(body) },
                 ty: node_ty,
             };
@@ -5310,7 +5403,7 @@ impl Monomorphizer {
                 dc_ty = *to;
             }
         }
-        let mut result = TExpr {
+        let mut result = TExpr { span: None,
             kind: TExprKind::DictCall {
                 func_name: call_name.to_string(),
                 dict_args,
@@ -5327,7 +5420,7 @@ impl Monomorphizer {
             } else {
                 node_ty.clone()
             };
-            result = TExpr {
+            result = TExpr { span: None,
                 kind: TExprKind::App(Box::new(result), Box::new(a)),
                 ty: next_ty,
             };
@@ -5453,7 +5546,7 @@ impl Monomorphizer {
                             kind: DiagnosticKind::Other(msg),
                             context: self.cur_ctx.clone(),
                             span: self.cur_span,
-                            file: None,
+                            file: self.cur_file.clone(),
                             notes: vec![format!(
                                 "the enclosing function is compiled with dictionary \
                                  passing (it exceeded the specialization limit or is \
@@ -5725,7 +5818,7 @@ impl Monomorphizer {
         let mut next = || {
             let n = *fresh;
             *fresh += 1;
-            Ty::Var(TyVar { name: format!("_s{n}"), id: n })
+            Ty::Var(TyVar::numbered("_s", n))
         };
         match ty {
             Ty::Arrow(_, to, m) => {
@@ -5763,7 +5856,7 @@ impl Monomorphizer {
         {
             return Some(field.clone());
         }
-        if self.shapes_of(class_name, method).len() > SPEC_LIMIT {
+        if self.shapes_of(class_name, method).len() >= SPEC_LIMIT {
             self.push_arity_shape_limit_error(method);
             return None;
         }
@@ -6144,7 +6237,7 @@ impl Monomorphizer {
                     kind: DiagnosticKind::Other(msg),
                     context: self.cur_ctx.clone(),
                     span: self.cur_span,
-                    file: None,
+                    file: self.cur_file.clone(),
                     notes: vec![
                         format!(
                             "mata-ll compiles every function as one Lua function with one \
@@ -6388,7 +6481,7 @@ impl Monomorphizer {
                         let app = |f: TExpr, a: TExpr| TExpr::new(
                             TExprKind::App(Box::new(f), Box::new(a)), Ty::Unit);
                         let call = app(app(app(var("__mll_shows_prec"), var("_d")), shown), var("_s"));
-                        TExpr { kind: call.kind, ty: sp_str_ty }
+                        TExpr { span: None, kind: call.kind, ty: sp_str_ty }
                     },
                     &show,
                 );
@@ -7585,7 +7678,7 @@ mod spec_cap_tests {
         SpecKey { name: name.into(), ty: Ty::fun(&[Ty::Con(format!("T{i}"))], Ty::Unit) }
     }
 
-    /// The trip counts strictly more than `SPEC_LIMIT` existing copies:
+    /// The trip counts `SPEC_LIMIT` existing copies:
     /// with 16 of them a 17th is still generated, and the 18th distinct
     /// instantiation trips (the documented "16" is the constant, not the
     /// copy count — pinned here so the prose and the code say the same
@@ -7597,13 +7690,13 @@ mod spec_cap_tests {
     fn cap_trips_at_the_eighteenth_instantiation() {
         let checker = crate::typechecker::Checker::new();
         let mut m = Monomorphizer::new(&checker);
-        for i in 0..(SPEC_LIMIT as u32) {
+        for i in 0..(SPEC_LIMIT as u32 - 1) {
             m.specializations.insert(key("plain", i), format!("plain·{i}"));
         }
-        assert!(!m.trip_spec_cap("plain"), "{} copies leave room for one more", SPEC_LIMIT);
+        assert!(!m.trip_spec_cap("plain"), "{} copies leave room for one more", SPEC_LIMIT - 1);
         m.specializations.insert(key("plain", 99), "plain·99".into());
-        assert!(m.trip_spec_cap("plain"), "the {}th distinct instantiation trips", SPEC_LIMIT + 2);
-        assert_eq!(m.dict_passing_counts.get("plain"), Some(&(SPEC_LIMIT + 2)));
+        assert!(m.trip_spec_cap("plain"), "the {}th distinct instantiation trips", SPEC_LIMIT + 1);
+        assert_eq!(m.dict_passing_counts.get("plain"), Some(&(SPEC_LIMIT + 1)));
         assert!(m.arity_only_fns.contains("plain"), "a constraint-free function is shared");
         assert!(!m.dict_passing_fns.contains("plain"), "it has no dictionary form");
         assert!(m.specializations.keys().all(|k| k.name != "plain"), "its copies are purged");
@@ -7612,7 +7705,7 @@ mod spec_cap_tests {
         m.fn_constraints.insert("shown".into(), vec![TyConstraint {
             class_name: "Show".into(), type_var: "a".into(),
         }]);
-        for i in 0..(SPEC_LIMIT as u32 + 1) {
+        for i in 0..(SPEC_LIMIT as u32) {
             m.specializations.insert(key("shown", i), format!("shown·{i}"));
         }
         assert!(m.trip_spec_cap("shown"));
@@ -7643,7 +7736,7 @@ mod spec_cap_tests {
         m.fn_constraints.insert("shown".into(), vec![TyConstraint {
             class_name: "Show".into(), type_var: "a".into(),
         }]);
-        for i in 0..(SPEC_LIMIT as u32 + 1) {
+        for i in 0..(SPEC_LIMIT as u32) {
             let ty = Ty::fun(&[Ty::Con(format!("T{i}"))], Ty::Con("String".into()));
             let mangled = m.mangle_name("shown", &ty);
             m.specializations.insert(SpecKey { name: "shown".into(), ty }, mangled.clone());
@@ -7655,7 +7748,7 @@ mod spec_cap_tests {
         assert!(m.trip_spec_cap("shown"));
         assert!(m.dict_passing_fns.contains("shown"));
         assert!(m.purged_specs.is_empty(), "no copy of a constrained function is redirected");
-        for i in 0..(SPEC_LIMIT as u32 + 1) {
+        for i in 0..(SPEC_LIMIT as u32) {
             let ty = Ty::fun(&[Ty::Con(format!("T{i}"))], Ty::Con("String".into()));
             let name = m.mangle_name("shown", &ty);
             assert!(m.ground_forms.contains(&name), "{name} stays a function of its type");
@@ -7700,7 +7793,7 @@ mod spec_cap_tests {
             dict_params: vec![],
             derived_strict: false,
         });
-        for i in 0..(SPEC_LIMIT as u32 + 1) {
+        for i in 0..(SPEC_LIMIT as u32) {
             // one more arrow than the declared type: a widening shape
             let ty = Ty::fun(&[Ty::Con("A".into()), Ty::Con(format!("T{i}"))], Ty::Unit);
             m.specializations.insert(SpecKey { name: "shared".into(), ty }, format!("shared·{i}"));
@@ -7710,7 +7803,7 @@ mod spec_cap_tests {
         assert_eq!(m.errors.len(), 1, "reported once");
         let text = format!("{}", m.errors[0]);
         assert!(text.contains(&format!("more than {} distinct function-type shapes", SPEC_LIMIT)), "got: {text}");
-        assert_eq!(m.specializations.len(), SPEC_LIMIT + 1, "nothing purged");
+        assert_eq!(m.specializations.len(), SPEC_LIMIT, "nothing purged");
         assert!(m.purged_specs.is_empty());
     }
 }

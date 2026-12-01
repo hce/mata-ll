@@ -1569,7 +1569,7 @@ rule (Haskell 2010 §4.4.3.1) governs every local binding group — a
 `where` block, a let-expression, a do-`let`, a guard or comprehension
 `let`: adjacent equations of one name are one local function (its
 guards fall through to the next equation, and a mismatch past the last
-equation raises "Non-exhaustive patterns in <name>"), while a name a
+equation raises "Non-exhaustive patterns in function <name>"), while a name a
 group binds twice, by two value bindings or by equations another
 binding separates, is "Conflicting definitions for 'x'" with both
 locations named.
@@ -2483,7 +2483,7 @@ derives themselves keep their specialised native codecs, which encode
 and decode directly without building representation values (the generic
 pair costs measurably more at runtime, chiefly under LuaJIT). A single
 generic function is specialised once per type up to the monomorphiser's
-16-specialisation guard (17 copies are kept; the 18th distinct type
+specialisation guard (17 copies are kept; the 18th distinct type
 trips it); past it the
 generic machinery switches to dictionary passing — still correct at any
 number of types, at some runtime indirection cost (see HASKDIFF).

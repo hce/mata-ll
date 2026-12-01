@@ -199,6 +199,7 @@ impl Desugar<'_> {
                         strict: b.strict,
                         span: b.span,
                         sig_span: b.sig_span,
+                        in_do: true,
                     }).collect();
                     // A strict binding of the group (`let !x = e`) is
                     // evaluated before the statements after it — GHC reads

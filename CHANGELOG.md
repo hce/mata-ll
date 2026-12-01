@@ -44,6 +44,78 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A diagnostic speaks the program's language: it names what the
+  program wrote, reports one mistake once, and says where** (Q7, Q91,
+  Q106, Q108, Q109, Q110, Q112, Q113, Q117, Q118, Q124, Q129, Q132).
+  *Names.* An error inside an instance's method was "in definition of
+  'k_Maybe a'", "Non-exhaustive patterns in 'k_Maybe a'", "Equations for
+  'foo_Int' have different numbers of arguments" — the checker's
+  generated definition with an underscore, a name no source has. It is
+  "in the instance method 'k' of 'K (Maybe a)'", and the message says
+  `'k'`, `'foo'` (GHC: "In an equation for 'k' / In the instance
+  declaration for 'K Int'"); a class default checked at an instance is
+  "the default method 'k' of class 'K', at the instance 'K Bool'". A
+  top-level pattern binding was "in definition of '__pat_1'" and is "the
+  pattern binding at 3:1"; the linearity check named the binders of the
+  guard lowering ("'__pga_4' must be consumed exactly once", "'__pgj_7'
+  …") and now describes them ("the argument", "the equations a failed
+  guard falls through to"). A type variable printed with the checker's
+  number — "No instance for 'C (R a3751)'" for `f :: R a -> Int; f r = c
+  r` — and prints as the signature wrote it, `C (R a)`, as in GHC. A type
+  is printed with the parentheses the parser requires: `IO (IO Int)` was
+  'IO IO Int', `Maybe (IO Int)` 'Maybe IO Int', `(forall a. a -> a) ->
+  Int` lost its parentheses. All of it goes through one respelling
+  (`types::DisplayNames::spell`) and one type printer, and a debug build
+  checks every diagnostic of every compile for a generated name
+  (`audit.rs`), so the test suite and the fuzzers hold the rule.
+  *One mistake, one report.* `do { print 1; 3 + 4 }` reported "No
+  instance for 'Num (IO ())'" three times, at three columns; an unsolved
+  constraint is reported once per definition, at its first use (GHC: one
+  error, 4:3). A where binding `y = x <> "a"` that failed was given the
+  unit type, and its use `y + z` then reported "Cannot unify '()' with
+  'Int'"; a failed expression or binding is now a marker that unifies
+  with anything, so nothing that uses it is reported (GHC: one error).
+  And the other direction: inference stopped at the first mistake of an
+  equation, so `(x + True) + (x + "s")`, two wrong bindings of one `let`
+  or two wrong statements of one `do` reported one of two; every
+  independent mistake is reported, at GHC's positions. The class
+  constraints of an equation with a mistake in it are not judged on top
+  of it. *Where.* Kind errors, unknown types, deriving errors,
+  duplicate declarations, a missing signature, FFI and export boundary
+  errors, the missing-method warning and import errors carried no
+  position; of 1535 diagnostics the test suite produced, 276 had none.
+  Declarations and types now say where they stand (`Decl::span`,
+  `Type::Spanned`): `data T = T (Maybe Int Int)` is reported at 1:13,
+  `instance C (Maybe)` at 9:13, `g :: Either Int -> Int` at 3:6 (GHC's
+  positions), the missing-method warning at the instance head (GHC:
+  7:10), an import error at the import, a syntax error with its line and
+  a caret and, in an imported module, in that module's file. Linear
+  overuse, a method use the monomorphizer finds no implementation for and
+  a call of an FFI import at a type that cannot cross were reported at
+  the head of the equation (or nowhere) and are reported at the
+  expression. The context line names the innermost binding as the program
+  wrote it — a `let` of a do block was "in definition of 'main'" where
+  its `where` twin named the binding; a lazy pattern's variables were
+  "the where-binding 'a'" in a program without a `where`. *Texts.* "'f'
+  is used at more than 16 distinct function-type shapes … up to the
+  specialization limit of 16" stated a limit that is 17 (17 copies are
+  kept, the 18th is refused): `SPEC_LIMIT` is now the number of copies
+  kept and every check and message reads it. A function none of whose
+  equations accepts its arguments raised five different texts — a
+  top-level one Lua's own error with a position in the emitted file
+  ("out.lua:876: Non-exhaustive patterns"), a local one "Non-exhaustive
+  patterns in go", a guarded value "Non-exhaustive guards in 'v'", a
+  local guard chain "non-exhaustive guards", equations with pattern
+  guards "Non-exhaustive patterns in pg" — and raises GHC's, "Non-exhaustive
+  patterns in function f" (without the source span, like the case and
+  lambda texts), from one emitter (`ast::function_failure`), for
+  top-level, local, instance-method and operator definitions alike; a
+  pattern binding whose guards all fail raises GHC's "Non-exhaustive
+  guards in pattern binding". Programs that print such a caught text see
+  the new one. Cases: `function_match_failure.mll` (GHC-goldened), the
+  runtime test `function_without_a_matching_equation_raises_ghcs_error`,
+  and the W89 block of `compile_errors.rs`.
+
 - **The coverage check sees every match the program writes, and names
   what is missing as GHC does** (review ids U19, U18, U20; Q94, Q100,
   Q102). *Matches with pattern guards are checked.* `f (Just x) | Just y

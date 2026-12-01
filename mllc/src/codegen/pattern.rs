@@ -185,18 +185,22 @@ impl CodeGen {
         conditions.push(Cond::Force { expr: scrutinee.clone(), binds, truthy: false });
     }
 
-    /// The match fall-off statement: inside a local function group, the
-    /// named Haskell `error` (see `local_fn_fall_off`); otherwise the plain
-    /// `error("Non-exhaustive patterns")`.
+    /// The match fall-off statement of the function being emitted: GHC's
+    /// failure of a function no equation of which accepts its arguments
+    /// (`ast::function_failure`), raised without a position so that
+    /// `try`/`catch` receive exactly that text. Inside a local function
+    /// group it is the Haskell `error` (`error_`, as it always was there);
+    /// for a top-level function it is Lua's own `error` at level 0 — the
+    /// same raise for a text that needs no forcing, and one that keeps the
+    /// runtime's `error_` (and what that pulls in) out of a program that
+    /// does not use it.
     fn non_exhaustive_stmt(&self) -> Stmt {
-        match &self.local_fn_fall_off {
-            Some(name) => Stmt::Expr(Expr::call_named(
-                "error_",
-                vec![Expr::lit(lua_quoted_string(
-                    format!("Non-exhaustive patterns in {}", name).as_bytes(),
-                ))],
-            )),
-            None => Stmt::Expr(Expr::call_named(
+        let text = |name: &str| Expr::lit(lua_quoted_string(crate::ast::function_failure(name).as_bytes()));
+        match (&self.local_fn_fall_off, &self.fn_fall_off) {
+            (Some(name), _) => Stmt::Expr(Expr::call_named("error_", vec![text(name)])),
+            (None, Some(name)) => Stmt::Expr(Expr::call_named("error", vec![text(name), Expr::lit("0")])),
+            // Outside every function (no emitter puts a match there).
+            (None, None) => Stmt::Expr(Expr::call_named(
                 "error",
                 vec![Expr::lit(lua_quoted_string(b"Non-exhaustive patterns"))],
             )),

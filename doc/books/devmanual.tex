@@ -357,6 +357,37 @@ cannot depend on them.  A pass that inspects an AST shape before the checker
 looks under them with \texttt{Expr::unspanned} /
 \texttt{Pattern::unspanned}.
 
+\paragraph{One mistake, one report.}  Inside the check of a definition
+\texttt{infer\_expr} and \texttt{check\_expr\_typed} do not fail: the
+expression an error arose in is reported there (\texttt{Checker::recover})
+and then stands for a value of the \emph{marker} type, a fresh variable that
+unifies with whatever is wanted of it.  Nothing that only consumes a failed
+expression fails in turn; a binding with a mistake inside gets the marker
+scheme \texttt{forall a. a}; independent mistakes --- in two
+sub-expressions, bindings, statements, equations --- are all reported; and
+the class constraints of an equation with a mistake in it are not judged on
+top of it.  An unsolved constraint is reported once per definition, at its
+first use in the source.
+
+\paragraph{What a diagnostic names, and where it stands.}  A diagnostic is
+rendered through one respelling (\texttt{types::DisplayNames::spell}):
+canonical names as written, a generated definition as the source name it
+stands for, numbered type variables (\texttt{a°7246}) under names chosen
+once per diagnostic (\texttt{VarNames}).  What has no source name is
+described where the diagnostic is built (\texttt{def\_context},
+\texttt{local\_binding\_frame}, \texttt{usage::shown\_binder}).  Types are
+printed by one printer that parenthesises as the parser requires
+(\texttt{Ty::write\_at}).  In a debug build every diagnostic of every
+compile passes \texttt{audit::check}, which panics on a generated name; the
+test suite and the fuzzers are its input, and
+\texttt{MLL\_DIAGNOSTIC\_LOG=<file>} logs every diagnostic with its stage
+and whether it has a position.  Declarations carry their position
+(\texttt{Decl::span}), type atoms are marked (\texttt{Type::Spanned}, read
+through \texttt{Type::unspanned} / \texttt{Type::bare}), and the typed tree
+keeps where an expression begins (\texttt{TExpr::span}) for the passes that
+report after inference.  See COMPILER.md, ``What a diagnostic names and
+where it stands''.
+
 Coverage of a match is \texttt{typechecker/coverage.rs}.  Whether a match
 leaves a value out is decided by the coverage matrix (Maranget's usefulness
 check): the first column is specialized by each alternative of its type ---
@@ -482,8 +513,8 @@ Collects \texttt{(function\_name, concrete\_type)} pairs and generates
 specialized copies with mangled names.  Typeclass method calls are resolved to
 concrete instance functions.
 
-A function keeps up to 17 specializations (\texttt{SPEC\_LIMIT} is 16, and
-the trip counts strictly more existing copies than that); at the 18th distinct
+A function keeps up to 17 specializations (\texttt{SPEC\_LIMIT}, the number
+of copies kept, which the checks and the messages both read); at the 18th distinct
 instantiation the monomorphizer falls back to dictionary-passing: the function
 receives a Lua table of method implementations as a parameter.  A function
 without a class context has no dictionary form and falls back to its one

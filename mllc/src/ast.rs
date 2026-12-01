@@ -160,6 +160,26 @@ pub const CASE_FAILURE: &str = "Non-exhaustive patterns in case";
 /// text, as `CASE_FAILURE`).
 pub const LAMBDA_FAILURE: &str = "Non-exhaustive patterns in lambda";
 
+/// What a function raises for arguments none of its equations accepts —
+/// no pattern matches, or the guards of the ones that match all fail —
+/// and a guarded value binding none of whose guards holds: GHC's text for
+/// all of these (`f.hs:3:1-8: Non-exhaustive patterns in function f`)
+/// without the source span, as `CASE_FAILURE`. `name` is the function as
+/// the program names it: `f`, a local `go`, the method `k` of an
+/// instance, an operator bare (`+++`). THE spelling of every emitter: the
+/// code generator's match fall-off (top-level and local functions alike),
+/// its guarded value bindings, and the parser's lowering of equations
+/// whose guards fall through to a later one. (A top-level function once
+/// raised a bare "Non-exhaustive patterns", a local one "… in go", a
+/// guarded value "Non-exhaustive guards in 'v'", Q124.)
+pub fn function_failure(name: &str) -> String {
+    format!("Non-exhaustive patterns in function {name}")
+}
+
+/// What a pattern binding with guards raises when none of them holds
+/// (`(a, b) | c = e`; GHC's text, without the span).
+pub const GUARDED_BINDING_FAILURE: &str = "Non-exhaustive guards in pattern binding";
+
 /// What a `WiredIn::reference` spelling starts with. `<` and the space
 /// are in no source name.
 const WIRED_IN_REFERENCE_PREFIX: &str = "<wired-in ";
@@ -178,6 +198,22 @@ const RESPELLED_LOCAL_PREFIX: &str = "__local_";
 pub fn local_binder(name: &str) -> String {
     format!("{RESPELLED_LOCAL_PREFIX}{name}")
 }
+
+/// Is `name` a `local_binder` spelling (a binder of the program's,
+/// respelled — not one the compiler made up)?
+pub fn is_local_binder(name: &str) -> bool {
+    name.starts_with(RESPELLED_LOCAL_PREFIX)
+}
+
+/// The spellings the parser and import resolution write where the source
+/// has a name of its own, as (prefix, closing character): a respelled
+/// local binder, a wired-in reference, a field selection. A diagnostic
+/// shows each as the source name inside it (`types::DisplayNames`).
+pub const WRITTEN_FOR_A_SOURCE_NAME: &[(&str, Option<char>)] = &[
+    (RESPELLED_LOCAL_PREFIX, None),
+    (WIRED_IN_REFERENCE_PREFIX, Some('>')),
+    (FIELD_SELECTION_PREFIX, Some('>')),
+];
 
 /// The separator inside the name of a definition the compiler generates
 /// for one particular program: the method of an instance (`show·Color`),
@@ -346,6 +382,8 @@ pub enum Decl {
     TypeSig {
         name: String,
         ty: Type,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Function definition: `add a b = a + b`
     FunDef {
@@ -358,6 +396,8 @@ pub enum Decl {
         type_vars: Vec<String>,
         constructors: Vec<Constructor>,
         deriving: Vec<String>,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Newtype: `newtype A = Int`
     NewtypeDef {
@@ -376,6 +416,8 @@ pub enum Decl {
         field: Option<String>,
         inner: Type,
         deriving: Vec<String>,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Typeclass declaration: `class Eq a => Ord a where compare :: a -> a -> Int`
     ClassDecl {
@@ -383,6 +425,8 @@ pub enum Decl {
         type_var: String,
         superclasses: Vec<String>,
         methods: Vec<ClassMethod>,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Typeclass instance: `instance Show Int where show x = ...`
     InstanceDecl {
@@ -394,11 +438,15 @@ pub enum Decl {
         /// the instance at a concrete type must satisfy.
         context: Vec<Constraint>,
         methods: Vec<InstanceMethod>,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Export declaration: `export add :: Int -> Int -> Int`
     ExportSig {
         name: String,
         ty: Type,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Type family: `type family Element container where Element [a] = a`
     TypeFamily {
@@ -409,17 +457,23 @@ pub enum Decl {
         /// family the compiler later extends, like `Rep`).
         params: Vec<String>,
         equations: Vec<TypeFamilyEq>,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Import: `import Data.Tree (depth, Tree(..))`
     Import {
         module_path: Vec<String>,
         items: ImportItems,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Type alias: `type String = [Char]`
     TypeAlias {
         name: String,
         params: Vec<String>,
         ty: Type,
+        /// Where the declaration's head stands (see `Decl::span`).
+        span: Span,
     },
     /// Fixity declaration: `infixl 6 +` or `infixr 5 :`, one node per
     /// operator of a comma list. `span` is the operator's position in the
@@ -430,6 +484,32 @@ pub enum Decl {
         op: String,
         span: Span,
     },
+}
+
+impl Decl {
+    /// Where the declaration stands in its file: the position a
+    /// diagnostic about the declaration as a whole is reported at, and the
+    /// fallback for one about a part of it that carries no position of its
+    /// own. It is the token a reader looks for — the name a signature, a
+    /// `data`, `newtype`, `type`, `type family` or `class` declaration
+    /// introduces, the class name of an instance head (GHC's position for
+    /// a missing method), the module name of an import — and, for a
+    /// definition, the head of its first equation.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Decl::TypeSig { span, .. }
+            | Decl::DataDef { span, .. }
+            | Decl::NewtypeDef { span, .. }
+            | Decl::ClassDecl { span, .. }
+            | Decl::InstanceDecl { span, .. }
+            | Decl::ExportSig { span, .. }
+            | Decl::TypeFamily { span, .. }
+            | Decl::Import { span, .. }
+            | Decl::TypeAlias { span, .. }
+            | Decl::FixityDecl { span, .. } => Some(*span),
+            Decl::FunDef { clauses, .. } => clauses.first().map(|c| c.span),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,7 +666,20 @@ pub struct LocalDef {
     pub span: Option<Span>,
     /// Where the signature line `sig` came from stands.
     pub sig_span: Option<Span>,
+    /// The binding was written in the `let` statement of a do block
+    /// (set by `desugar.rs`, which turns the statement into a `let`
+    /// expression over the rest of the block). Read for the context line
+    /// of a diagnostic alone, which names a binding by the kind of group
+    /// the program wrote it in.
+    pub in_do: bool,
 }
+
+/// The name prefix of the definition the parser writes for a TOP-LEVEL
+/// pattern binding (`(a, b) = e`: `Parser::top_pattern_binding` binds
+/// the matched tuple under it and each variable as a selection). In the
+/// reserved `__` namespace; the checker reads the prefix to say "the
+/// pattern binding at …" where a diagnostic would name the definition.
+pub const PATTERN_BINDING_PREFIX: &str = "__pat_";
 
 /// The name prefix of a pattern-guard JOIN POINT: the lazily `let`-bound
 /// "rest of the alternatives" the parser's guard lowering jumps to on a
@@ -598,6 +691,16 @@ pub struct LocalDef {
 /// rather than inferred (`check_expr_typed`) — which is what carries a
 /// GADT refinement across the join.
 pub const JOIN_POINT_PREFIX: &str = "__pgj_";
+
+/// The name prefixes of the two other binders the guard lowering writes
+/// (`Parser::pg_fresh_name`): the parameters that stand for a clause
+/// group's argument patterns once its guards fall through to a later
+/// equation (`collapse_match_rows`), and the variable a case's scrutinee
+/// is bound to for the alternatives a guard falls through to. The
+/// linearity checker tracks such a binder like any other and names it in
+/// words (`usage::shown_binder`).
+pub const GUARD_ARGUMENT_PREFIX: &str = "__pga_";
+pub const GUARD_SCRUTINEE_PREFIX: &str = "__pgs_";
 
 /// The name prefix of the variable the parser puts where a lazy pattern
 /// `~p` stood (`Parser::take_lazy_patterns`); the variables of `p` are
@@ -655,6 +758,7 @@ impl LocalDef {
             strict: false,
             span: None,
             sig_span: None,
+            in_do: false,
         }
     }
 
@@ -670,6 +774,8 @@ pub struct ClassMethod {
     pub name: String,
     pub ty: Type,
     pub default_clauses: Option<Vec<Clause>>,
+    /// Where the method's signature stands in the class declaration.
+    pub span: Option<Span>,
 }
 
 /// A method implementation in an instance declaration
@@ -1223,6 +1329,7 @@ impl Expr {
                     strict: ld.strict,
                     span: ld.span,
                     sig_span: ld.sig_span,
+                    in_do: ld.in_do,
                 }).collect(),
                 body: Box::new(f(*body)),
             },
@@ -1240,6 +1347,7 @@ impl Expr {
                         strict: ld.strict,
                         span: ld.span,
                         sig_span: ld.sig_span,
+                        in_do: ld.in_do,
                     }).collect(),
                 },
                 DoStmt::PatternBind { pattern, expr, span, end } =>
@@ -1482,6 +1590,16 @@ pub enum Type {
     },
     /// Promoted data constructor (DataKinds): `'Empty`, `'NonEmpty`
     Promoted(String),
+    /// A position marker: `Spanned(span, t)` IS `t`, which begins at
+    /// `span` in the source — the type-level twin of `Expr::Spanned`. The
+    /// parser marks every type atom where atoms are read
+    /// (`Parser::parse_type_atom`), so every type of the program can say
+    /// where it begins (`Type::start`: a compound type begins where its
+    /// leftmost atom does) and a diagnostic about a type inside a
+    /// declaration points at that type. Every reader of a type's SHAPE
+    /// looks under markers with `Type::unspanned`; the conversion to
+    /// `types::Ty` drops them.
+    Spanned(Span, Box<Type>),
     /// An infix type as the source wrote it (`f :+: g :*: h`): operands and
     /// type operators in order, not yet grouped. Like `Expr::OpChain`, it
     /// is grouped by module resolution, which knows the type each operator
@@ -1494,18 +1612,92 @@ pub enum Type {
 }
 
 /// A type family equation: `Element [a] = a`
+impl Type {
+    /// Peel any `Spanned` markers to reach the type itself: THE accessor
+    /// of every reader that asks what shape a type has.
+    pub fn unspanned(&self) -> &Type {
+        let mut t = self;
+        while let Type::Spanned(_, inner) = t {
+            t = inner;
+        }
+        t
+    }
+
+    /// `unspanned`, by value.
+    pub fn into_unspanned(self) -> Type {
+        let mut t = self;
+        while let Type::Spanned(_, inner) = t {
+            t = *inner;
+        }
+        t
+    }
+
+    /// The type under its markers AND its parentheses: what a reader that
+    /// asks "is this a plain variable / a named constructor / an
+    /// application?" of something the source may have parenthesised looks
+    /// at.
+    pub fn bare(&self) -> &Type {
+        let mut t = self;
+        while let Type::Spanned(_, inner) | Type::Paren(inner) = t {
+            t = inner;
+        }
+        t
+    }
+
+    /// Where the type under this type's parentheses begins (`(Maybe)` is
+    /// at its `Maybe`): the position of `bare()`.
+    pub fn bare_start(&self) -> Option<Span> {
+        let mut t = self;
+        let mut at = None;
+        loop {
+            match t {
+                Type::Spanned(span, inner) => {
+                    at = Some(*span);
+                    t = inner;
+                }
+                Type::Paren(inner) => t = inner,
+                _ => return at.or_else(|| t.start()),
+            }
+        }
+    }
+
+    /// This type marked as beginning at `span` (see `Spanned`).
+    pub fn at(self, span: Span) -> Type {
+        Type::Spanned(span, Box::new(self))
+    }
+
+    /// Where this type begins in the source: its marker, or the start of
+    /// its leftmost part. `None` for a type the compiler wrote.
+    pub fn start(&self) -> Option<Span> {
+        match self {
+            Type::Spanned(span, _) => Some(*span),
+            Type::App(f, _) => f.start(),
+            Type::Arrow(a, _, _) => a.start(),
+            Type::OpChain { first, .. } => first.start(),
+            Type::Constrained { constraints, ty } =>
+                constraints.first().and_then(|c| c.span).or_else(|| ty.start()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeFamilyEq {
     /// The argument patterns (e.g., [a], (HashMap k v))
     pub args: Vec<Type>,
     /// The result type
     pub result: Type,
+    /// Where the equation begins (the family's name on its left side).
+    pub span: Option<Span>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Constraint {
     pub class_name: String,
     pub type_arg: Type,
+    /// Where the constraint stands (its class name). `None` for a
+    /// constraint the compiler wrote.
+    pub span: Option<Span>,
 }
 
 /// Data constructor definition. `external_name` is the optional rename from
@@ -1556,6 +1748,9 @@ pub struct Constructor {
     /// by the fixity expressions and patterns are read with — the defining
     /// module's, wherever the value is shown.
     pub fixity: Option<(Assoc, u8)>,
+    /// Where the constructor stands in its declaration. `None` for a
+    /// constructor the compiler wrote.
+    pub span: Option<Span>,
 }
 
 impl Constructor {

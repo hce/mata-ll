@@ -675,6 +675,12 @@ mll_test!(block_semicolons, "block_semicolons.mll");
 // case is emitted in — and only when its value is demanded (Q105).
 mll_test!(case_match_failure, "case_match_failure.mll");
 
+// A function no equation of which accepts its arguments fails — no
+// pattern matches, or the guards of the matching equations all fail — for
+// top-level, local, operator and instance-method definitions and guarded
+// values alike, and only when its value is demanded (Q124).
+mll_test!(function_match_failure, "function_match_failure.mll");
+
 // The forms typed in GHC's order of checking so that an error in them is
 // reported where it is (F13) — a lambda against a known function type, a
 // comprehension's generator before its later qualifiers, a list literal's

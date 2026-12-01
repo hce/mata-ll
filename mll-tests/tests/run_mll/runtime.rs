@@ -1030,6 +1030,10 @@ limit
   where
     error = 2
 
+top :: Int -> Int -> Int
+top error n
+    | n > error = n
+
 message :: Either String a -> String
 message r = case r of
     Left msg -> msg
@@ -1040,11 +1044,13 @@ main = do
     a <- try (print (unwrap 1 Nothing))
     assert (message a == "Non-exhaustive patterns in lambda") "a pattern lambda"
     b <- try (print (pick 5 1))
-    assert (message b == "non-exhaustive guards") "a where guard chain"
+    assert (message b == "Non-exhaustive patterns in function go") "a where guard chain"
     c <- try (bound 1)
     assert (message c == "user error (Pattern match failure in 'do' block at 13:5-10)") "a refutable bind"
     d <- try (print limit)
-    assert (message d == "Non-exhaustive guards in 'limit'") "a guarded value"
+    assert (message d == "Non-exhaustive patterns in function limit") "a guarded value"
+    e <- try (print (top 5 1))
+    assert (message e == "Non-exhaustive patterns in function top") "a top-level guard chain"
 "#;
     let lua_code = compile(source, Path::new("."), &[])
         .expect("binders named error next to partial matches should compile")
@@ -1529,6 +1535,103 @@ fn case_alternative_where_block_is_evaluated_when_demanded() {
     ];
     let cases: Vec<(&str, &str)> = cases.iter().map(|(s, m)| (s.as_str(), *m)).collect();
     expect_raise_after_before(&cases);
+}
+
+// A function none of whose equations accepts its arguments raises GHC's
+// text for it, "Non-exhaustive patterns in function <name>", without the
+// source span GHC puts in front (`m1.hs:13:1-15: Non-exhaustive patterns
+// in function g`) — the convention of the case and lambda texts. The name
+// is the function's as the program wrote it, whatever the definition is:
+// a top-level function, an operator (bare, as GHC prints it), a guarded
+// value, a local function of a `where` or a `let`, the method of an
+// instance, equations whose pattern guards fall through. GHC's text is
+// the same whether no pattern matched or every guard failed; a pattern
+// binding whose guards all fail is "Non-exhaustive guards in pattern
+// binding". Before, a top-level function raised Lua's own error with a
+// position in the EMITTED file ("out.lua:876: Non-exhaustive patterns"),
+// a local one "Non-exhaustive patterns in go", a guarded value
+// "Non-exhaustive guards in 'v'", a local guard chain and a guarded
+// pattern binding "non-exhaustive guards", and equations with pattern
+// guards "Non-exhaustive patterns in pg". WHEN each fails, against GHC,
+// is function_match_failure.mll. (Q124)
+#[test]
+fn function_without_a_matching_equation_raises_ghcs_error() {
+    let source = r#"
+class K a where
+  k :: a -> Int -> Int
+
+instance K Bool where
+  k _ n | n > 5 = 1
+
+g :: Int -> Int
+g x | x > 5 = 1
+
+(+++) :: Int -> Int -> Int
+x +++ y | x > 5 = y
+
+v :: Int
+v | 1 > (2 :: Int) = 1
+
+h :: Int -> Int
+h n = go n + lg n
+  where
+    go 1 = 1
+    lg m | m > 5 = 2
+
+pg :: Maybe Int -> Int
+pg m | Just x <- m, x > 3 = x
+
+two :: Int -> Int
+two 1 = 1
+two n | n > 5 = 2
+
+message :: Either String a -> String
+message r = case r of
+  Left msg -> msg
+  Right _ -> "no failure"
+
+main :: IO ()
+main = do
+  a <- try (print (g 2))
+  assert (message a == "Non-exhaustive patterns in function g") "a top-level function's guards"
+  b <- try (print (2 +++ 2))
+  assert (message b == "Non-exhaustive patterns in function +++") "an operator"
+  c <- try (print v)
+  assert (message c == "Non-exhaustive patterns in function v") "a guarded value"
+  d <- try (print (h 2))
+  assert (message d == "Non-exhaustive patterns in function go") "a local function's patterns"
+  e <- try (print (h 1))
+  assert (message e == "Non-exhaustive patterns in function lg") "a local function's guards"
+  f <- try (print (k False 1))
+  assert (message f == "Non-exhaustive patterns in function k") "an instance's method"
+  i <- try (print (pg Nothing))
+  assert (message i == "Non-exhaustive patterns in function pg") "pattern guards"
+  j <- try (print (two 3))
+  assert (message j == "Non-exhaustive patterns in function two") "guards that fall through to nothing"
+  l <- try (print (let lf 1 = 1 in lf (2 :: Int)))
+  assert (message l == "Non-exhaustive patterns in function lf") "a let-bound function"
+  m <- try (print (let (p, q) | 1 > (2 :: Int) = (1 :: Int, 2 :: Int) in p + q))
+  assert (message m == "Non-exhaustive guards in pattern binding") "a guarded pattern binding"
+  let suspended = g 1
+  n <- try (pure suspended)
+  assert (message n == "no failure") "a suspended application fails only when demanded"
+  o <- catch (print (g 3) >> pure "printed") (\msg -> pure msg)
+  assert (o == "Non-exhaustive patterns in function g") "catch receives the same text"
+"#;
+    let lua_code = compile(source, Path::new("."), &[])
+        .expect("partial functions compile")
+        .lua_code;
+    let lua = mlua::Lua::new();
+    lua.load(&lua_code).set_name("function_match_failure_text").exec()
+        .expect("each failure should be the function's own, caught with GHC's text");
+
+    // Uncaught, it ends the program where the value is demanded.
+    expect_raise_after_before(&[
+        (
+            "g :: Int -> Int\ng x | x > 5 = 1\n\nmain :: IO ()\nmain = do\n  putStrLn \"before\"\n  let v = g 2\n  print (g 6 + 1)\n  print (v + 1)\n  putStrLn \"after\"\n",
+            "Non-exhaustive patterns in function g",
+        ),
+    ]);
 }
 
 // A case that no alternative matches raises GHC's error for the construct,

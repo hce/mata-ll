@@ -270,7 +270,9 @@ impl Checker {
             let (arg_tys, payload, _) = boundary::export_positions(ty);
             for (i, a) in arg_tys.iter().enumerate() {
                 if let Err(fault) = cx.export_arg(a) {
-                    self.push_boundary_fault(BoundaryKind::Export, name, &format!("argument {}", i + 1), &fault);
+                    self.at_signature_of(name, |ck| {
+                        ck.push_boundary_fault(BoundaryKind::Export, name, &format!("argument {}", i + 1), &fault)
+                    });
                 }
             }
             if let Err(mut fault) = cx.export_result(payload) {
@@ -278,7 +280,9 @@ impl Checker {
                 let mut t = ty;
                 while let Ty::Forall(_, inner) = t { t = inner; }
                 fault.whole = t.peel_arrows().1.clone();
-                self.push_boundary_fault(BoundaryKind::Export, name, "the result", &fault);
+                self.at_signature_of(name, |ck| {
+                    ck.push_boundary_fault(BoundaryKind::Export, name, "the result", &fault)
+                });
             }
         }
     }
@@ -333,8 +337,16 @@ impl Checker {
 /// would have been, reported against the function the call was compiled
 /// into. The code generator asks the same question a third time to render
 /// the conversions, and can then rely on the answer.
-pub fn check_boundary_uses(module: &TModule) -> Vec<Diagnostic> {
-    fn walk(e: &TExpr, env: &boundary::BoundaryTypes, faults: &mut Vec<(String, String, String)>) {
+pub fn check_boundary_uses(
+    module: &TModule,
+    fn_files: &HashMap<String, String>,
+    spec_sites: &HashMap<String, (Option<crate::ast::Span>, Option<String>)>,
+) -> Vec<Diagnostic> {
+    type Fault = (String, String, String, Option<crate::ast::Span>);
+    fn head_span(e: &TExpr) -> Option<crate::ast::Span> {
+        e.span
+    }
+    fn walk(e: &TExpr, env: &boundary::BoundaryTypes, faults: &mut Vec<Fault>) {
         if let TExprKind::SpecCall { specialized, args, .. } = &e.kind {
             let host = match specialized {
                 SpecKind::Host(h) | SpecKind::Io(h) => Some((h, CallForm::Plain)),
@@ -348,13 +360,13 @@ pub fn check_boundary_uses(module: &TModule) -> Vec<Diagnostic> {
                     if let Err(fault) = sig.arg_at_use(env, i, &a.ty) {
                         let (msg, note) = boundary_fault_text(
                             BoundaryKind::FfiImport, &sig.name, &format!("argument {}", i + 1), &fault);
-                        faults.push((sig.name.clone(), msg, note));
+                        faults.push((sig.name.clone(), msg, note, head_span(e)));
                     }
                 }
                 if let Err(fault) = sig.result_at_use(env, boundary::call_payload(form, &e.ty)) {
                     let (msg, note) = boundary_fault_text(
                         BoundaryKind::FfiImport, &sig.name, "the result", &fault);
-                    faults.push((sig.name.clone(), msg, note));
+                    faults.push((sig.name.clone(), msg, note, head_span(e)));
                 }
             }
         }
@@ -375,7 +387,18 @@ pub fn check_boundary_uses(module: &TModule) -> Vec<Diagnostic> {
                 walk(&w.body, &module.boundary, &mut faults);
             }
         }
-        for (import, msg, note) in faults {
+        // The host call sits in the import's own function, copied for
+        // the types of a use: the use that asked for the copy is where
+        // the fault is (`Monomorphizer::spec_sites`). Failing that, the
+        // definition `f` was compiled from (a specialization's name
+        // begins with its original's).
+        let site = spec_sites.get(&f.name);
+        let file = site.and_then(|(_, file)| file.clone())
+            .or_else(|| fn_files.get(&f.name).cloned())
+            .or_else(|| fn_files.get(crate::ast::minted_parts(&f.name).0).cloned());
+        let head = site.and_then(|(at, _)| *at)
+            .or_else(|| f.clauses.first().and_then(|c| c.span));
+        for (import, msg, note, at) in faults {
             // One report per message: every specialization of one generic
             // caller would repeat it.
             if out.iter().any(|d| matches!(&d.kind, DiagnosticKind::Other(m) if *m == msg)) {
@@ -385,6 +408,10 @@ pub fn check_boundary_uses(module: &TModule) -> Vec<Diagnostic> {
                 DiagnosticKind::Other(msg),
                 format!("a use of the FFI import '{}'", import),
             );
+            // At the call (`TExpr::span` of its head), or at the head of
+            // the definition the call is in.
+            d.span = at.or(head);
+            d.file = file.clone();
             d.notes.push(note);
             d.notes.push(format!(
                 "the declaration of '{}' leaves this type to its uses: a type variable of an \

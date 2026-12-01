@@ -222,6 +222,10 @@ fn join_count(a: Count, b: Count) -> Count {
 struct UseInfo {
     count: Count,
     cause: Option<String>,
+    /// Where a use of the variable stands (`TExpr::span`): of two uses in
+    /// sequence the one later in the source — the use that is one too
+    /// many, which is where an overuse is reported.
+    at: Option<Span>,
 }
 
 /// Per-variable usage of an expression. Keys are every variable name the
@@ -241,6 +245,12 @@ fn add_usage(acc: &mut Usage, other: Usage) {
                 // once") is the accurate one.
                 if info.cause.is_none() {
                     info.cause = v.cause;
+                }
+                // (The walk does not compose usages in source order — a
+                // let's body before its bindings —, so "later" is read off
+                // the positions.)
+                if v.at.map(|s| (s.line, s.col)) > info.at.map(|s| (s.line, s.col)) {
+                    info.at = v.at;
                 }
                 info.count = Count::Many;
             }
@@ -385,6 +395,10 @@ struct Violation {
     /// when the overuse came from scaling rather than plain repetition.
     cause: Option<String>,
     kind: ViolKind,
+    /// Where the violation is, when it is at a use (an overuse: the use
+    /// that is one too many). A value never consumed has no such place;
+    /// it is reported at the head of the equation.
+    at: Option<Span>,
 }
 
 /// How much use a tracked binder requires and allows: exactly one (`%1`),
@@ -407,15 +421,34 @@ struct LinearInfo {
     bound: Bound,
 }
 
-/// A linear binder as a message names it: the program's name in quotes,
-/// or — for the variable the parser put where a lazy pattern stood —
-/// what it stands for.
+/// A binder as a message names it: the program's name in quotes, or —
+/// for a binder the parser wrote, which has no name of the program's —
+/// what it stands for, in words. Every binder name a linearity message
+/// mentions goes through this (a guard that falls through to a later
+/// equation once had its argument reported as '__pga_4' and the rest of
+/// the equations as '__pgj_7', Q106).
 fn shown_binder(name: &str) -> String {
+    use crate::ast::{GUARD_ARGUMENT_PREFIX, GUARD_SCRUTINEE_PREFIX, JOIN_POINT_PREFIX};
     if name.starts_with(LAZY_PATTERN_PREFIX) {
         "the value a lazy pattern ('~p') matches".to_string()
+    } else if name.starts_with(JOIN_POINT_PREFIX) {
+        "the equations (or alternatives) a failed guard falls through to".to_string()
+    } else if name.starts_with(GUARD_ARGUMENT_PREFIX) {
+        "the argument".to_string()
+    } else if name.starts_with(GUARD_SCRUTINEE_PREFIX) {
+        "the value this 'case' examines".to_string()
+    } else if name.starts_with("__") && !crate::ast::is_local_binder(name) {
+        "a value the compiler holds between two steps of this definition".to_string()
     } else {
         format!("'{name}'")
     }
+}
+
+/// "the local binding 'x'" — or, for a binder the parser wrote, what it
+/// is (`shown_binder`), which is no binding of the program's.
+fn through_binding(name: &str) -> String {
+    let shown = shown_binder(name);
+    if shown.starts_with('\'') { format!("the local binding {shown}") } else { shown }
 }
 
 /// Does this pattern discard anything through a wildcard? Matching part of
@@ -586,6 +619,7 @@ impl<'a> UsageCk<'a> {
             // bound includes the at-least-once lower half, so this is a
             // leak regardless of the binder's flavor.
             self.viols.push(Violation {
+                at: None,
                 name: name.to_string(),
                 origin: ai.origin.clone(),
                 cause: None,
@@ -619,6 +653,7 @@ impl<'a> UsageCk<'a> {
                 _ => None,
             });
             self.viols.push(Violation {
+                at: info.at,
                 name: name.to_string(),
                 origin: ai.origin.clone(),
                 cause,
@@ -647,6 +682,7 @@ impl<'a> UsageCk<'a> {
                 let n_in = alts.iter().filter(|u| u.contains_key(&name)).count();
                 if n_in > 0 && n_in < alts.len() {
                     self.viols.push(Violation {
+                        at: None,
                         name,
                         origin: ai.origin,
                         cause: None,
@@ -678,6 +714,7 @@ impl<'a> UsageCk<'a> {
         names.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, ai) in names {
             self.viols.push(Violation {
+                at: None,
                 name,
                 origin: ai.origin,
                 cause: None,
@@ -693,6 +730,7 @@ impl<'a> UsageCk<'a> {
     fn flag_discarded_result(&mut self, src: &str) {
         let Some(ai) = self.linear.get(src).cloned() else { return };
         self.viols.push(Violation {
+            at: None,
             name: src.to_string(),
             origin: ai.origin,
             cause: None,
@@ -746,7 +784,7 @@ impl<'a> UsageCk<'a> {
         match &e.kind {
             TExprKind::Var(n) => {
                 let mut u = Usage::new();
-                u.insert(n.clone(), UseInfo { count: Count::One, cause: None });
+                u.insert(n.clone(), UseInfo { count: Count::One, cause: None, at: e.span });
                 u
             }
             TExprKind::Con(_) | TExprKind::Lit(_) | TExprKind::OpFunc(_)
@@ -844,6 +882,7 @@ impl<'a> UsageCk<'a> {
                         let ai = self.linear.get(src).cloned();
                         if let Some(ai) = ai {
                             self.viols.push(Violation {
+                                at: None,
                                 name: src.clone(),
                                 origin: ai.origin,
                                 cause: None,
@@ -864,6 +903,7 @@ impl<'a> UsageCk<'a> {
                         let ai = self.linear.get(src).cloned();
                         if let Some(ai) = ai {
                             self.viols.push(Violation {
+                                at: None,
                                 name: src.clone(),
                                 origin: ai.origin,
                                 cause: None,
@@ -1012,6 +1052,7 @@ impl<'a> UsageCk<'a> {
                 // `\_ -> …` at a `%1` (or rigid `%m`) arrow: the parameter
                 // is discarded outright, so the value is never consumed.
                 self.viols.push(Violation {
+                    at: None,
                     name: "_".to_string(),
                     origin: "the function that binds it has a '%1' (or \
                              multiplicity-variable '%m') arrow at this \
@@ -1477,13 +1518,13 @@ impl<'a> UsageCk<'a> {
                 // function does with its ARGUMENTS is refined separately,
                 // by the inferred per-parameter factors at each call site.)
                 (Factor::Any, Some(format!(
-                    "it is used inside the local function '{}', which may \
-                     be called any number of times", b.name)))
+                    "it is used inside the local function {}, which may \
+                     be called any number of times", shown_binder(&b.name))))
             } else if recursive {
                 (Factor::Any, Some(format!(
                     "it is used by the recursive (or mutually recursive) \
-                     local binding '{}', whose definition may be consumed \
-                     any number of times", b.name)))
+                     local binding {}, whose definition may be consumed \
+                     any number of times", shown_binder(&b.name))))
             } else if matches!(n_body, Some(Count::One)) {
                 // Used exactly once: the thunk is forced at most once and
                 // its value consumed once, so the right-hand side's own
@@ -1502,14 +1543,14 @@ impl<'a> UsageCk<'a> {
                 let inflated = result.get(&b.name).and_then(|i| i.cause.clone());
                 let cause = match inflated {
                     Some(why) => format!(
-                        "it is used through the local binding '{}', and '{}' \
+                        "it is used through {}, and {} \
                          may itself be consumed more than once (or never): \
-                         {}", b.name, b.name, why),
+                         {}", through_binding(&b.name), shown_binder(&b.name), why),
                     None => format!(
-                        "it is used through the local binding '{}', and '{}' \
-                         is used more than once — each use of '{}' is \
+                        "it is used through {0}, and {1} \
+                         is used more than once — each use of {1} is \
                          another use of everything its definition consumed",
-                        b.name, b.name, b.name),
+                        through_binding(&b.name), shown_binder(&b.name)),
                 };
                 (Factor::Any, Some(cause))
             };
@@ -1647,9 +1688,9 @@ impl<'a> UsageCk<'a> {
                                 self.linear.insert(name.clone(), LinearInfo {
                                     origin: format!(
                                         "it was bound (with '<-') from an \
-                                         action that consumes '{}', which \
+                                         action that consumes {}, which \
                                          must itself be consumed exactly \
-                                         once", src),
+                                         once", shown_binder(src)),
                                     bound: *bound,
                                 });
                                 checked.push(name.clone());
@@ -1678,6 +1719,7 @@ impl<'a> UsageCk<'a> {
                             let ai = self.linear.get(src).cloned();
                             if let Some(ai) = ai {
                                 self.viols.push(Violation {
+                                    at: None,
                                     name: src.clone(),
                                     origin: ai.origin,
                                     cause: Some(
@@ -1846,6 +1888,7 @@ impl Checker {
                 if let Some((bound, origin)) = tracked {
                     if pattern_has_as(pat) {
                         walker.viols.push(Violation {
+                            at: None,
                             name: "@".to_string(),
                             origin: origin.clone(),
                             cause: None,
@@ -1858,6 +1901,7 @@ impl Checker {
                     }
                     if pattern_has_wildcard(pat) {
                         walker.viols.push(Violation {
+                            at: None,
                             name: "_".to_string(),
                             origin: origin.clone(),
                             cause: None,
@@ -1878,6 +1922,7 @@ impl Checker {
                     // construct; its variable is then not tracked.
                     if binders.iter().any(|(n, _, _)| n.starts_with(LAZY_PATTERN_PREFIX)) {
                         walker.viols.push(Violation {
+                            at: None,
                             name: "~".to_string(),
                             origin: origin.clone(),
                             cause: None,
@@ -1917,7 +1962,7 @@ impl Checker {
 
             let viols = std::mem::take(&mut walker.viols);
             drop(walker);
-            let span = clause.span.unwrap_or_default();
+            let clause_span = clause.span.unwrap_or_default();
             // The same violation can be observed at more than one check
             // point (e.g. a leak seen at a branch join and again at clause
             // end); report each rendered message once.
@@ -1961,11 +2006,8 @@ impl Checker {
                 if !seen.insert(msg.clone()) {
                     continue;
                 }
-                self.push_error_span(
-                    DiagnosticKind::Other(msg),
-                    format!("definition of '{}'", fun.name),
-                    span,
-                );
+                let ctx = self.def_context(&fun.name);
+                self.push_error_span(DiagnosticKind::Other(msg), ctx, v.at.unwrap_or(clause_span));
                 if let Some(diag) = self.errors.last_mut() {
                     diag.notes.push(note.to_string());
                 }

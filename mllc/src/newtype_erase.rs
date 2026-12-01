@@ -121,7 +121,7 @@ fn erase_expr(ctors: &HashSet<String>, expr: TExpr) -> TExpr {
         }
         // The pattern positions map_children does not visit (it enumerates
         // child EXPRESSIONS): case alternatives and local bindings.
-        TExprKind::Case { scrutinee, branches } => TExpr {
+        TExprKind::Case { scrutinee, branches } => TExpr { span: expr.span,
             kind: TExprKind::Case {
                 scrutinee,
                 branches: branches
@@ -134,14 +134,14 @@ fn erase_expr(ctors: &HashSet<String>, expr: TExpr) -> TExpr {
             },
             ty: expr.ty,
         },
-        TExprKind::Let { binds, body } => TExpr {
+        TExprKind::Let { binds, body } => TExpr { span: expr.span,
             kind: TExprKind::Let {
                 binds: binds.into_iter().map(|wb| erase_local_patterns(ctors, wb)).collect(),
                 body,
             },
             ty: expr.ty,
         },
-        kind => TExpr { kind, ty: expr.ty },
+        kind => TExpr { span: expr.span, kind, ty: expr.ty },
     }
 }
 

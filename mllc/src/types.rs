@@ -589,8 +589,47 @@ impl Ty {
     }
 }
 
-impl fmt::Display for Ty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Where a type stands in a larger one, for the printer: what may be
+/// written there without parentheses. The three levels are the grammar's
+/// (Haskell 2010 §4.1.2 `type`, `btype`, `atype`), which is also the
+/// grammar `Parser::parse_type` reads, so what is printed parses back to
+/// the type it was printed from.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum TyPos {
+    /// The whole type, a list's or tuple's component: anything.
+    Top,
+    /// An arrow's result: an arrow, but no `forall` (the parser reads a
+    /// quantifier at the start of a type only).
+    Result,
+    /// The left of an arrow: an application, but no arrow and no `forall`.
+    ArrowLhs,
+    /// The head of an application: a name or another application.
+    AppHead,
+    /// An argument of an application: an atom.
+    Arg,
+}
+
+impl Ty {
+    /// THE printer of types (`Display` is this at `TyPos::Top`). `IO a`
+    /// and `LuaIO s a` are applications like any other: they are
+    /// parenthesised as an argument, and so is their own argument (`IO (IO
+    /// Int)` — it once printed `IO IO Int`, and `Maybe (IO Int)` as `Maybe
+    /// IO Int`, Q132). A quantified type is parenthesised everywhere but
+    /// at the top.
+    fn write_at(&self, f: &mut fmt::Formatter<'_>, pos: TyPos) -> fmt::Result {
+        let parens = match self {
+            Ty::Con(_) | Ty::Promoted(_) | Ty::Var(_) | Ty::Skolem(..)
+            | Ty::Unit | Ty::List(_) | Ty::Tuple(_) => false,
+            Ty::Forall(..) => pos > TyPos::Top,
+            Ty::Arrow(..) => pos > TyPos::Result,
+            Ty::App(..) => pos > TyPos::AppHead,
+            Ty::IO(_) | Ty::LuaIO(..) => pos > TyPos::ArrowLhs,
+        };
+        if parens {
+            write!(f, "(")?;
+            self.write_at(f, TyPos::Top)?;
+            return write!(f, ")");
+        }
         match self {
             Ty::Con(name) => write!(f, "{}", name),
             Ty::Promoted(name) => write!(f, "'{}", name),
@@ -605,20 +644,24 @@ impl fmt::Display for Ty {
                     Mult::Rigid(_) => "%m ->",
                     _ => "->",
                 };
-                match a.as_ref() {
-                    Ty::Arrow(..) => write!(f, "({}) {} {}", a, arrow, b),
-                    _ => write!(f, "{} {} {}", a, arrow, b),
-                }
+                a.write_at(f, TyPos::ArrowLhs)?;
+                write!(f, " {} ", arrow)?;
+                b.write_at(f, TyPos::Result)
             }
             Ty::App(a, b) => {
-                match b.as_ref() {
-                    Ty::App(_, _) | Ty::Arrow(..) => write!(f, "{} ({})", a, b),
-                    _ => write!(f, "{} {}", a, b),
-                }
+                a.write_at(f, TyPos::AppHead)?;
+                write!(f, " ")?;
+                b.write_at(f, TyPos::Arg)
             }
             Ty::List(a) => write!(f, "[{}]", a),
-            Ty::IO(a) => write!(f, "IO {}", a),
-            Ty::LuaIO(s, a) => write!(f, "LuaIO {} {}", s, a),
+            Ty::IO(a) => {
+                write!(f, "IO ")?;
+                a.write_at(f, TyPos::Arg)
+            }
+            Ty::LuaIO(s, a) => {
+                write!(f, "LuaIO {} ", s)?;
+                a.write_at(f, TyPos::Arg)
+            }
             Ty::Forall(v, inner) => write!(f, "forall {}. {}", v, inner),
             Ty::Skolem(name, _) => write!(f, "{}", name),
             Ty::Unit => write!(f, "()"),
@@ -631,6 +674,12 @@ impl fmt::Display for Ty {
                 write!(f, ")")
             }
         }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_at(f, TyPos::Top)
     }
 }
 
@@ -715,6 +764,38 @@ impl std::hash::Hash for TyVar {
         state.write_u8(self.name.len() as u8);
         state.write_u8(self.name.as_bytes().first().copied().unwrap_or(0));
     }
+}
+
+/// What stands between the stem and the number in the name of a type
+/// variable the compiler numbered (`TyVar::numbered`): `a°7246` is the
+/// checker's own copy of a signature's `a`, `_i°700` a variable inference
+/// made up. The lexer takes the character in no identifier (its
+/// identifiers are ASCII), so no variable a program wrote has such a name,
+/// and a message can tell the two apart by spelling alone: rendering names
+/// every numbered variable for the reader (`VarNames`), and a diagnostic
+/// that still shows the mark is caught by the audit
+/// (`audit::generated_names`).
+pub const VAR_MARK: char = '\u{b0}';
+
+impl TyVar {
+    /// The variable number `id` made from `stem`: a signature variable's
+    /// source name, or an inference prefix (`_i`, `_w`, …).
+    pub fn numbered(stem: &str, id: u32) -> TyVar {
+        TyVar { name: format!("{stem}{VAR_MARK}{id}"), id }
+    }
+
+    /// The name this variable was numbered from — the name the program
+    /// wrote, for a copy of a signature variable — and the name itself for
+    /// a variable that was never numbered. Exact, where trimming trailing
+    /// digits was not: `t1` numbered is `t1°1519`, whose stem is `t1`.
+    pub fn stem(&self) -> &str {
+        var_stem(&self.name)
+    }
+}
+
+/// `TyVar::stem` of a variable given by name.
+pub fn var_stem(name: &str) -> &str {
+    name.split_once(VAR_MARK).map_or(name, |(stem, _)| stem)
 }
 
 impl fmt::Display for TyVar {
@@ -2302,18 +2383,108 @@ pub struct Diagnostic {
     pub names: Option<DisplayNames>,
 }
 
-/// Canonical declaration name -> the spelling a diagnostic shows for it.
-/// Import resolution names every declaration of an imported module
-/// `Module.name` (see modules.rs), and the checker's messages are built
-/// from those names; a message must show the name as its author wrote it
-/// (`insert`, not `Data.Map.insert`). Rendering looks every name-shaped
-/// token of the message, context and notes up in this table.
-#[derive(Clone)]
-pub struct DisplayNames(std::sync::Arc<HashMap<String, String>>);
+/// How a diagnostic spells the names the compiler made: THE respelling of
+/// every diagnostic (`DisplayNames::spell`, applied by `Diagnostic`'s
+/// `Display` to the message, the context line and every note). A message
+/// is built from the names the passes work with; four families of those
+/// are no names of the program, and each is given the spelling its author
+/// can find in the source:
+///
+///   * a canonical declaration name (`canonical`): import resolution names
+///     every declaration of an imported module `Module.name`
+///     (modules.rs), and its placeholders for a reference that denotes
+///     nothing (`<scope error N>`, `ast::Resolution`) are in the same
+///     table — shown as written (`insert`, not `Data.Map.insert`);
+///   * a generated definition (`ast::minted`: the method of an instance
+///     `area·Shapes.Sq`, a specialization, a dictionary form) — shown as
+///     the source name it was generated from (`area`), from `generated`
+///     where the checker registered the definition (an instance head is a
+///     printed type and may contain spaces, which no reading of the name
+///     alone can delimit) and from the name's stem otherwise;
+///   * a type variable the compiler numbered (`VAR_MARK`) — named for the
+///     reader by `VarNames`, one naming for the whole diagnostic;
+///   * a reference the parser or import resolution wrote for a source
+///     name: a respelled local binder (`ast::local_binder`), a wired-in
+///     reference (`WiredIn::reference`), a field selection
+///     (`ast::field_selection`) — shown as the name they stand for.
+///
+/// A binder the compiler invented for something the program has no name
+/// for (`__pat_3`, `__pgj_1`, …) has no spelling to give back: a
+/// diagnostic describes such a thing in words where it is built, and
+/// `audit::generated_names` fails the test suite on one that does not.
+#[derive(Clone, Default)]
+pub struct DisplayNames {
+    canonical: std::sync::Arc<HashMap<String, String>>,
+    generated: std::sync::Arc<HashMap<String, String>>,
+}
 
 impl DisplayNames {
-    pub fn new(names: HashMap<String, String>) -> Self {
-        DisplayNames(std::sync::Arc::new(names))
+    pub fn new(canonical: HashMap<String, String>) -> Self {
+        DisplayNames { canonical: std::sync::Arc::new(canonical), generated: Default::default() }
+    }
+
+    /// With the checker's table of generated definitions (`Checker::
+    /// generated_names`: generated name -> the source name it stands for).
+    pub fn with_generated(mut self, generated: HashMap<String, String>) -> Self {
+        self.generated = std::sync::Arc::new(generated);
+        self
+    }
+
+    /// `text` as a diagnostic shows it (see the type's comment). `vars`
+    /// is the diagnostic's naming of numbered type variables.
+    pub fn spell(&self, text: &str, vars: &VarNames) -> String {
+        let text = vars.apply(text);
+        let text = self.spell_generated(&text);
+        let text = spell_written(&text);
+        spell_names(&text, &self.canonical)
+    }
+
+    /// Generated definition names as the source names they stand for.
+    fn spell_generated<'t>(&self, text: &'t str) -> std::borrow::Cow<'t, str> {
+        use crate::ast::MINT;
+        if !text.contains(MINT) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        // Registered names first, longest first, so that a name is not
+        // read as a shorter one it starts with.
+        let mut text = text.to_string();
+        let mut known: Vec<(&String, &String)> = self.generated.iter()
+            .filter(|(name, _)| text.contains(name.as_str()))
+            .collect();
+        known.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        for (name, shown) in known {
+            text = text.replace(name.as_str(), shown);
+        }
+        // What is left is read by shape: the stem, then everything the
+        // name was minted at — a run of name characters (a specialization
+        // suffix, a canonical type name) and further separators.
+        let is_rest = |c: char| c.is_alphanumeric() || "_'.[]".contains(c) || c == MINT || c == VAR_MARK;
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        let mut copied = 0;
+        while i < chars.len() {
+            if chars[i] != MINT {
+                i += 1;
+                continue;
+            }
+            // The stem is kept as it stands (a parser-made type wildcard
+            // `_·3` is the `_` it was written as); what it was minted at
+            // is dropped.
+            out.extend(&chars[copied..i]);
+            let mut end = i + 1;
+            while end < chars.len() && is_rest(chars[end]) {
+                end += 1;
+            }
+            // A sentence's own punctuation is not part of the name.
+            while end > i + 1 && matches!(chars[end - 1], '.' | '\'') {
+                end -= 1;
+            }
+            copied = end;
+            i = end;
+        }
+        out.extend(&chars[copied..]);
+        std::borrow::Cow::Owned(out)
     }
 }
 
@@ -2322,22 +2493,144 @@ impl DisplayNames {
 /// instead of dumping it once per error.
 impl fmt::Debug for DisplayNames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DisplayNames({} names)", self.0.len())
+        write!(f, "DisplayNames({} names, {} generated)", self.canonical.len(), self.generated.len())
     }
+}
+
+/// The names one diagnostic gives the type variables the compiler numbered
+/// (`VAR_MARK`), read off its whole text — message, context and notes —
+/// in the order they appear, so a variable has one name wherever the
+/// diagnostic mentions it. A copy of a signature variable keeps the name
+/// the signature wrote (`a°7246` is `a`; it printed as `a7246`, Q129); a
+/// second variable of that stem, and a variable inference made up (a stem
+/// in the compiler's `_` namespace), take the next unused letter `a`, `b`,
+/// …, `z`, `a1`, …. A name is used when a quoted part of the text — where
+/// types and names stand — already shows it.
+#[derive(Default)]
+pub struct VarNames(HashMap<String, String>);
+
+impl VarNames {
+    pub fn of(texts: &[&str]) -> VarNames {
+        let mut marked: Vec<(String, String)> = Vec::new();
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == crate::ast::MINT;
+        for text in texts {
+            if !text.contains(VAR_MARK) {
+                continue;
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let mut quoted = false;
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\'' {
+                    let before_word = i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+                    let after_space = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
+                    if !quoted && !before_word && !after_space {
+                        quoted = true;
+                    } else if quoted && !chars.get(i + 1).is_some_and(|n| n.is_alphanumeric() || *n == '_') {
+                        quoted = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !(c.is_ascii_alphabetic() || c == '_') {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                while j < chars.len() && is_name(chars[j]) && !(chars[j] == '\'' && quoted
+                    && !chars.get(j + 1).is_some_and(|n| is_name(*n) || *n == VAR_MARK)) {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&VAR_MARK) {
+                    let mut k = j + 1;
+                    while k < chars.len() && chars[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    let token: String = chars[i..k].iter().collect();
+                    let stem: String = chars[i..j].iter().collect();
+                    if !marked.iter().any(|(t, _)| *t == token) {
+                        marked.push((token, stem));
+                    }
+                    i = k;
+                } else {
+                    if quoted && c.is_ascii_lowercase() {
+                        used.insert(chars[i..j].iter().collect());
+                    }
+                    i = j.max(i + 1);
+                }
+            }
+        }
+        let mut names = HashMap::new();
+        let mut counter = 0usize;
+        for (token, stem) in marked {
+            let name = if !stem.is_empty() && !stem.starts_with('_') && !used.contains(&stem) {
+                stem
+            } else {
+                loop {
+                    let candidate = pretty_var_name(counter);
+                    counter += 1;
+                    if !used.contains(&candidate) { break candidate; }
+                }
+            };
+            used.insert(name.clone());
+            names.insert(token, name);
+        }
+        VarNames(names)
+    }
+
+    /// `text` with every numbered variable under its name.
+    fn apply<'t>(&self, text: &'t str) -> std::borrow::Cow<'t, str> {
+        if !text.contains(VAR_MARK) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        // Longest token first: `a°12` is not a prefix reading of `a°123`.
+        let mut tokens: Vec<(&String, &String)> = self.0.iter().collect();
+        tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        let mut out = text.to_string();
+        for (token, name) in tokens {
+            out = out.replace(token.as_str(), name);
+        }
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+/// The references the parser and import resolution write for a source
+/// name, as that name: `__local_error` (`ast::local_binder`), `<wired-in
+/// error>` (`WiredIn::reference`), `<field x>` (`ast::field_selection`).
+fn spell_written(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for (prefix, close) in crate::ast::WRITTEN_FOR_A_SOURCE_NAME {
+        while let Some(at) = out.find(prefix) {
+            let rest = &out[at + prefix.len()..];
+            let name_len = match close {
+                Some(c) => match rest.find(*c) {
+                    Some(n) => n,
+                    None => break,
+                },
+                None => rest
+                    .find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '\''))
+                    .unwrap_or(rest.len()),
+            };
+            let name = rest[..name_len].to_string();
+            let end = at + prefix.len() + name_len + close.map_or(0, char::len_utf8);
+            let mut s = out.into_owned();
+            s.replace_range(at..end, &name);
+            out = std::borrow::Cow::Owned(s);
+        }
+    }
+    out
 }
 
 /// Rewrite the canonical names in `text` to their display spelling. A
 /// candidate token is a maximal run of identifier characters and dots,
 /// extended over a trailing operator when the run ends in a dot (the
 /// canonical name of an operator: `Vec.<+>`); a sentence-final dot is not
-/// part of a name, so a miss retries without trailing dots. A generated
-/// name (`ast::minted`: an instance method `area·Shapes.Sq`, a
-/// specialization) is two tokens around its separator, each respelled on
-/// its own, and the separator is shown as the underscore such names are
-/// displayed with (`area_Sq`). Tokens absent from the table (file names,
-/// prose) are copied through unchanged. Import resolution's placeholders (`<scope
-/// error N>`, see `ast::Resolution`) are bracketed, not word-shaped, and
-/// are matched as a whole.
+/// part of a name, so a miss retries without trailing dots. Tokens absent
+/// from the table (file names, prose) are copied through unchanged. Import
+/// resolution's placeholders (`<scope error N>`, see `ast::Resolution`)
+/// are bracketed, not word-shaped, and are matched as a whole.
 pub(crate) fn spell_names(text: &str, names: &HashMap<String, String>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '.';
     let is_sym = |c: char| "!#$%&*+/<=>?@\\^|-~:.".contains(c);
@@ -2394,7 +2687,7 @@ pub(crate) fn spell_names(text: &str, names: &HashMap<String, String>) -> String
             }
         }
     }
-    crate::ast::shown(&out).into_owned()
+    out
 }
 
 impl Diagnostic {
@@ -2541,55 +2834,19 @@ fn quote_ty(s: &str) -> String {
 /// a compound type is parenthesized, a plain one is not — one rule for every
 /// message that names a class applied to a type.
 pub(crate) fn paren_ty(t: &Ty) -> String {
-    match t {
-        Ty::Arrow(..) | Ty::App(_, _) | Ty::IO(_) | Ty::LuaIO(_, _) => format!("({})", t),
-        _ => format!("{}", t),
+    struct Arg<'a>(&'a Ty);
+    impl fmt::Display for Arg<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.write_at(f, TyPos::Arg)
+        }
     }
+    Arg(t).to_string()
 }
 
 pub(crate) fn pretty_var_name(i: usize) -> String {
     let letter = (b'a' + (i % 26) as u8) as char;
     let suffix = i / 26;
     if suffix == 0 { letter.to_string() } else { format!("{}{}", letter, suffix) }
-}
-
-/// Build a substitution that renames internal unification variables (names
-/// starting with '_', e.g. `_i700`) to friendly letters `a, b, c, …`. The map
-/// is shared across all the given types so the same variable reads the same on
-/// every side of the message. User-written variable names (which don't start
-/// with '_') are left untouched, and friendly letters skip any they already use.
-fn pretty_var_subst(tys: &[&Ty]) -> Subst {
-    let mut vars: Vec<TyVar> = Vec::new();
-    for t in tys {
-        for v in t.free_vars() {
-            if !vars.contains(&v) { vars.push(v); }
-        }
-    }
-    let mut used: std::collections::HashSet<String> = vars
-        .iter()
-        .filter(|v| !v.name.starts_with('_'))
-        .map(|v| v.name.clone())
-        .collect();
-    // A skolem prints under its source name; a renamed variable must not
-    // take it, or `a -> a` could show a rigid `a` and an unrelated one alike.
-    for t in tys {
-        let mut sks = Vec::new();
-        t.collect_skolems(&mut sks);
-        for (n, _) in sks { used.insert(n); }
-    }
-    let mut map = HashMap::new();
-    let mut counter = 0usize;
-    for v in &vars {
-        if !v.name.starts_with('_') { continue; }
-        let name = loop {
-            let candidate = pretty_var_name(counter);
-            counter += 1;
-            if !used.contains(&candidate) { break candidate; }
-        };
-        used.insert(name.clone());
-        map.insert(v.clone(), Ty::Var(TyVar { name, id: v.id }));
-    }
-    Subst::from_map(map)
 }
 
 /// True when one side is `String` and the other is a list — mata-ll's most
@@ -2713,39 +2970,34 @@ impl Diagnostic {
         use fmt::Write;
         match &self.kind {
             DiagnosticKind::Mismatch(a, b) => {
-                let s = pretty_var_subst(&[a, b]);
-                write!(f, "Cannot unify '{}' with '{}'", a.apply_subst(&s), b.apply_subst(&s))?
+                write!(f, "Cannot unify '{}' with '{}'", a, b)?
             }
             DiagnosticKind::RigidMismatch(a, b) => {
-                let s = pretty_var_subst(&[a, b]);
                 write!(f, "Cannot match '{}' with '{}': a rigid type variable stands for one specific type that is not visible here, so it cannot be assumed to be any particular type",
-                    a.apply_subst(&s), b.apply_subst(&s))?
+                    a, b)?
             }
             DiagnosticKind::PolytypeMismatch { poly, other } => {
-                let s = pretty_var_subst(&[poly, other]);
                 let var = match poly {
                     Ty::Forall(v, _) => v.name.clone(),
                     _ => "a".to_string(),
                 };
                 let met = match other {
-                    Ty::Var(_) => format!("the type variable '{}'", other.apply_subst(&s)),
-                    _ => format!("'{}'", other.apply_subst(&s)),
+                    Ty::Var(_) => format!("the type variable '{}'", other),
+                    _ => format!("'{}'", other),
                 };
                 write!(f, "Cannot match the polymorphic type '{}' with {}: a parameter of type 'forall {}. …' wants a value that works at EVERY type '{}', and only an argument applied to that parameter directly (or with '$') is checked for that; reaching the parameter through another function — 'map', '.', 'flip', 'const', a list, a lambda-bound or do-bound variable — would fix '{}' at one type on the way. Apply the function directly, or with '$'",
-                    poly.apply_subst(&s), met, var, var, var)?
+                    poly, met, var, var, var)?
             }
             DiagnosticKind::MultiplicityMismatch(a, b) => {
-                let s = pretty_var_subst(&[a, b]);
                 let mut rigids = Vec::new();
                 a.collect_rigid_mults(&mut rigids);
                 b.collect_rigid_mults(&mut rigids);
                 write!(f, "Cannot match '{}' with '{}': the arrows disagree about how often the function may use its argument — '%1 ->' promises the argument is consumed exactly once, while a plain '->' makes no such promise, so the two function types are not interchangeable",
-                    a.apply_subst(&s), b.apply_subst(&s))?;
+                    a, b)?;
             }
             DiagnosticKind::OccursCheck(v, ty) => {
                 let vt = Ty::Var(v.clone());
-                let s = pretty_var_subst(&[&vt, ty]);
-                write!(f, "Infinite type: {} occurs in {}", vt.apply_subst(&s), ty.apply_subst(&s))?
+                write!(f, "Infinite type: {} occurs in {}", vt, ty)?
             }
             DiagnosticKind::UnboundVariable(name) =>
                 write!(f, "Unbound variable: {}", name)?,
@@ -2757,14 +3009,12 @@ impl Diagnostic {
             DiagnosticKind::NonExhaustive(name) =>
                 write!(f, "Non-exhaustive patterns in {}", name)?,
             DiagnosticKind::TypeSigMismatch { name, declared, inferred } => {
-                let s = pretty_var_subst(&[declared, inferred]);
                 write!(f, "Type signature for '{}' doesn't match: declared {}, inferred {}",
-                    name, declared.apply_subst(&s), inferred.apply_subst(&s))?
+                    name, declared, inferred)?
             }
             DiagnosticKind::LocalSigMismatch { name, declared, inferred, shadowed } => {
-                let s = pretty_var_subst(&[declared, inferred]);
                 write!(f, "Type signature for the local binding '{}' doesn't match: declared {}, inferred {}",
-                    name, declared.apply_subst(&s), inferred.apply_subst(&s))?;
+                    name, declared, inferred)?;
                 if let Some(v) = shadowed {
                     write!(f, " — the '{}' of this local signature is a new type variable, not the '{}' of the enclosing signature: a local signature's variables are its own (as in Haskell without ScopedTypeVariables)",
                         v, v)?;
@@ -2775,13 +3025,11 @@ impl Diagnostic {
                     name, sig, name)?
             }
             DiagnosticKind::NoInstance { class, ty } => {
-                let s = pretty_var_subst(&[ty]);
-                write!(f, "No instance for '{} {}'", class, paren_ty(&ty.apply_subst(&s)))?
+                write!(f, "No instance for '{} {}'", class, paren_ty(&ty))?
             }
             DiagnosticKind::AmbiguousType { class, ty } => {
-                let s = pretty_var_subst(&[ty]);
                 write!(f, "Ambiguous type: nothing here determines the type '{}', so no '{}' instance can be chosen for it",
-                    paren_ty(&ty.apply_subst(&s)), class)?
+                    paren_ty(&ty), class)?
             }
             DiagnosticKind::MissingContextConstraint { class, ty } => {
                 // Verbatim: the construction site already carries the
@@ -2799,9 +3047,8 @@ impl Diagnostic {
                     class, v, v, class, v, class, v)?
             }
             DiagnosticKind::ExistentialEscape { var, con, ty } => {
-                let s = pretty_var_subst(&[ty]);
                 write!(f, "Existential type variable '{}' escapes its scope: '{}' is hidden by constructor '{}' and exists only inside the pattern match that unpacks it, but here it leaks into the type '{}', which outlives the match",
-                    var, var, con, ty.apply_subst(&s))?
+                    var, var, con, ty)?
             }
             DiagnosticKind::UnknownType(name) =>
                 write!(f, "Unknown type '{}': nothing in this program or its imports defines a type with this name — it is not a builtin, and no data, newtype, type alias, or type family declaration for it is in scope", name)?,
@@ -2842,14 +3089,15 @@ impl Diagnostic {
                 write!(f, "Kind error: 'instance {} {}' is ill-kinded: the methods of class '{}' use its type variable '{}' at kind {}, but '{}' has kind {}",
                     class, target, class, class_var, expected, target, found)?,
             DiagnosticKind::Parse(msg) => {
-                // Parse errors keep their historical inline rendering:
-                // `Expected X, found Y at 3:7`.
+                // Parse errors keep their historical inline position:
+                // `Expected X, found Y at [file:]3:7` (`render` puts the
+                // source line and the notes under it).
                 write!(f, "{}", msg)?;
                 if let Some(span) = &self.span {
-                    write!(f, " at {}:{}", span.line, span.col)?;
-                }
-                for note in &self.notes {
-                    write!(f, "\n  note: {}", note)?;
+                    match &self.file {
+                        Some(file) => write!(f, " at {}:{}:{}", file, span.line, span.col)?,
+                        None => write!(f, " at {}:{}", span.line, span.col)?,
+                    }
                 }
                 return Ok(true);
             }
@@ -2859,13 +3107,12 @@ impl Diagnostic {
         Ok(false)
     }
 
-    /// `text` with the program's canonical names in their display spelling
-    /// (see `DisplayNames`).
-    fn spell(&self, text: &str) -> String {
-        match &self.names {
-            Some(names) => spell_names(text, &names.0),
-            None => crate::ast::shown(text).into_owned(),
-        }
+    /// `text` as this diagnostic shows it (see `DisplayNames`).
+    fn spell(&self, text: &str, vars: &VarNames) -> String {
+        static NO_TABLES: std::sync::OnceLock<DisplayNames> = std::sync::OnceLock::new();
+        self.names.as_ref()
+            .unwrap_or_else(|| NO_TABLES.get_or_init(DisplayNames::default))
+            .spell(text, vars)
     }
 
     /// True for the kinds whose message quotes a name the USER wrote that
@@ -2883,14 +3130,64 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.render(f, true)
+    }
+}
+
+impl Diagnostic {
+    /// What the diagnostic itself says: its rendering without the line of
+    /// source under the position, which is the program's text and not the
+    /// compiler's (the audit reads this, audit.rs).
+    pub fn without_excerpt(&self) -> String {
+        struct Bare<'a>(&'a Diagnostic);
+        impl fmt::Display for Bare<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.render(f, false)
+            }
+        }
+        Bare(self).to_string()
+    }
+
+    /// The source line under a gutter, caret under the column (when
+    /// `shown`, and the line is known).
+    fn write_excerpt(&self, f: &mut fmt::Formatter<'_>, shown: bool) -> fmt::Result {
+        if let (Some(text), Some(span), true) = (&self.excerpt, &self.span, shown) {
+            let gutter = span.line.to_string();
+            let pad = " ".repeat(gutter.len());
+            // The caret sits under the span's (1-based) column, clamped to
+            // the line's end. Columns are counted in characters; the
+            // enrichment pass replaces tabs with spaces so the count aligns.
+            let caret_offset = span.col.saturating_sub(1).min(text.chars().count());
+            write!(f, "\n  {} | {}", gutter, text)?;
+            write!(f, "\n  {} | {}^", pad, " ".repeat(caret_offset))?;
+        }
+        Ok(())
+    }
+
+    fn render(&self, f: &mut fmt::Formatter<'_>, excerpt: bool) -> fmt::Result {
         let mut message = String::new();
         if self.write_message(&mut message)? {
-            return f.write_str(&message);
+            // A syntax error: the message is in the program's own words
+            // (it quotes tokens) and is written as it stands.
+            f.write_str(&message)?;
+            self.write_excerpt(f, excerpt)?;
+            for note in &self.notes {
+                write!(f, "\n  note: {}", note)?;
+            }
+            return Ok(());
         }
+        // One naming of the numbered type variables for everything the
+        // diagnostic says (`VarNames`).
+        let vars = {
+            let mut texts: Vec<&str> = vec![&message];
+            texts.extend(self.context.as_deref());
+            texts.extend(self.notes.iter().map(String::as_str));
+            VarNames::of(&texts)
+        };
         if self.quotes_unresolved_name() {
             f.write_str(&message)?;
         } else {
-            f.write_str(&self.spell(&message))?;
+            f.write_str(&self.spell(&message, &vars))?;
         }
         // `at [file:]line:col` — the file prefix appears only when known.
         let loc = |span: &crate::ast::Span| match &self.file {
@@ -2898,7 +3195,7 @@ impl fmt::Display for Diagnostic {
             None => format!("{}:{}", span.line, span.col),
         };
         if let Some(ctx) = &self.context {
-            let ctx = self.spell(ctx);
+            let ctx = self.spell(ctx, &vars);
             if let Some(span) = &self.span {
                 write!(f, "\n  at {}, in {}", loc(span), ctx)?;
             } else {
@@ -2912,16 +3209,7 @@ impl fmt::Display for Diagnostic {
         // error construction site):
         //       12 | let x = bar baz
         //          |         ^
-        if let (Some(text), Some(span)) = (&self.excerpt, &self.span) {
-            let gutter = span.line.to_string();
-            let pad = " ".repeat(gutter.len());
-            // The caret sits under the span's (1-based) column, clamped to
-            // the line's end. Columns are counted in characters; the
-            // enrichment pass replaces tabs with spaces so the count aligns.
-            let caret_offset = span.col.saturating_sub(1).min(text.chars().count());
-            write!(f, "\n  {} | {}", gutter, text)?;
-            write!(f, "\n  {} | {}^", pad, " ".repeat(caret_offset))?;
-        }
+        self.write_excerpt(f, excerpt)?;
         if let Some(hint) = self.hint() {
             write!(f, "\n  note: {}", hint)?;
         }
@@ -2934,7 +3222,7 @@ impl fmt::Display for Diagnostic {
             }
         }
         for note in &self.notes {
-            write!(f, "\n  note: {}", self.spell(note))?;
+            write!(f, "\n  note: {}", self.spell(note, &vars))?;
         }
         Ok(())
     }
@@ -2967,10 +3255,6 @@ mod spell_names_tests {
         assert_eq!(spell("Cannot unify 'Int' with '<scope error 3>'"), "Cannot unify 'Int' with 'Config'");
         assert_eq!(spell("at A.mll:4:3, in 'Main.head'"), "at A.mll:4:3, in 'head'");
         assert_eq!(spell("'XA.helper' and 'A.helperx'"), "'XA.helper' and 'A.helperx'");
-        assert_eq!(
-            spell(&format!("in definition of '{}'", crate::ast::minted("show", "A.helper"))),
-            "in definition of 'show_helper'");
-        assert_eq!(spell("in definition of 'show_A.helper'"), "in definition of 'show_A.helper'");
         assert_eq!(spell("a < b and c > d"), "a < b and c > d");
     }
 }
