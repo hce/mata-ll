@@ -74,6 +74,7 @@ excluded_reason() {
         cases/ffi_multi_return)          echo "LuaPure FFI declarations (math.modf multi-return)";;
         cases/ffi_result_forms)          echo "FFI declarations of every call form (LuaPure/LuaIO/LuaTry/LuaCatch/LuaIOCatch/LuaIterator, :method, constant reads): host results have no GHC twin";;
         cases/ffi_nil_convention)        echo "FFI declarations (LuaPure/LuaIO/LuaTry/LuaCatch/LuaIterator over a host chunk built with load): what a value is on the host side has no GHC twin";;
+        cases/ffi_boundary_forms)        echo "FFI declarations (every call form, :method and path:method names, callbacks, over a host chunk built with load): what a type is at the Lua boundary has no GHC twin";;
         cases/ffi_constructed_values)    echo "FFI declarations";;
         cases/ffi_maybe_args)            echo "FFI declarations";;
         cases/ffi_action_values)         echo "FFI declarations";;

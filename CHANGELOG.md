@@ -44,6 +44,88 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **The FFI boundary honours every signature it accepts** (signatures
+  that compiled and crossed wrongly: values lost, crashes, Lua that did
+  not load, results that differed between LuaJIT and Lua 5.5; review ids
+  U10, U11, U12, Q25, Q37, Q64, Q65, Q68, Q69). The FFI is mata-ll's own
+  design, so there is no GHC behaviour to match; the reference is the
+  SPEC's FFI chapter, corrected here where it described a defect. What a
+  type is at the Lua boundary was decided in more than a dozen places —
+  the typechecker's whitelist, codegen's shape classification, its nil
+  predicate, two descriptor builders, the scalar table, the callback and
+  optional-parameter markers, the callback arm, the export wrapper with
+  its own fallbacks, and three untyped walkers in the runtime — and each
+  finding was two of them disagreeing. There is now one: the *boundary
+  form* of a type (`mllc/src/boundary.rs`). The typechecker rejects a
+  signature exactly when a position has no form, every use of a
+  polymorphic import is checked again at its monomorphized types, and
+  codegen renders the same form as the marshal and the decode
+  descriptor; nothing else inspects a type.
+  - **Q65** `newtype Words = Words [String]` as a result arrived as a raw
+    table typed as a list (`show: expected a list but got a raw table
+    value`) and as an argument reached the host as a cons cell. A newtype
+    is now its field in every position, at every depth, in both
+    directions — over a list, a scalar (a map key too), a `Maybe`
+    argument (an optional parameter), a function argument (a callback),
+    another newtype, and inside records.
+  - **Q68** a recursive `LuaDict` record was converted one level deep:
+    an exported `Tree` had `t.kids[1].kids == nil` and
+    `t.kids[2].kids` a raw cons cell, and a nested host table died with
+    "attempt to index a nil value". A recursive type's descriptor is now
+    registered once in a per-module table (`__mll_fd`) and refers to
+    itself by index, so the type crosses at every depth — through lists,
+    `Maybe`, maps, tuples, newtypes and other records. A host table that
+    contains itself raises `the table contains itself`; a type whose
+    expansion never returns to itself is rejected at the declaration.
+  - **Q25** `mathSin :: forall s. Number -> LuaPure "math.sin" Number`
+    compiled to a constant read of `math.sin` ("attempt to compare
+    function with number"): the quantifier hid the arrows. It is peeled
+    where the signature is collected.
+  - **Q64** `LuaIOCatch "io.stdout:write"` emitted `__mll_pcall(…,
+    io.stdout:write, …)`, which Lua does not load. A host name has one
+    reading — path, `:method`, `path:method` — under every call form.
+  - **Q37** a pure `:method` result is decoded by its declared type; this
+    was already so at this revision (fixed with the shared result path)
+    and is now pinned next to the others.
+  - **Q69** `{{'x',{}},nil,{'z',{}}}` at `[(String, [Int])]` was
+    `[("x",[])]` on Lua 5.5 and a decode error on LuaJIT. An array at an
+    element type without a nil form must be a sequence on every host: a
+    hole is `the array has no value at index 2 but holds one after it`,
+    found by checking `#` from both sides (one extra allocation-free pass
+    over the keys).
+  - **U12** `[Just 1, Nothing]` came back `[Just 1]`, a map entry holding
+    `Nothing` vanished, `Just Nothing` came back `Nothing`. A list whose
+    elements can be nil for the host now carries its length in the field
+    `n` and round-trips every element; a nil-formed map value or `Maybe`
+    payload, which no Lua table can hold, is refused by the marshaller
+    with an error naming the type and the key instead of being dropped.
+    The types stay accepted: coming in they lose nothing, and going out
+    every other value crosses.
+  - **U11** an `IO` action was accepted as an import's argument, as a
+    list element and under another action, and reached the host as a
+    closure. An action is accepted as the result of an export or of a
+    callback only.
+  - **U10** every type variable of a callback was passed raw, whatever
+    type a use picked. The threaded state is now read off the
+    DECLARATION and crosses untouched on all four of its edges (it used
+    to be marshalled by the type of the use: a `Just Nothing` state came
+    back `Nothing`, a lazy tuple state was forced whole); a callback's
+    other variables stand for the type each use picks, cross by that
+    type's form, and a use at a type without one (a function, a plain
+    `data` type) is a compile error at the use.
+  Behaviour changes for programs that compiled before: an opaque host
+  value returned by an export is the host's own object (it was deep-
+  copied, losing identity and metatable); arrays of nil-formed elements
+  gain the field `n`; a host array with a hole, a cyclic host table at a
+  recursive type, a nil-formed map value or `Maybe` payload going out now
+  raise; an action outside an export's or callback's result, and a use
+  of a callback's type variable at a type without an FFI form, are
+  compile errors. The untyped runtime walkers (`__mll_to_lua`,
+  `__lua_to_mll`, `__mll_wrap_callback`) are gone. (Self-asserting case
+  `ffi_boundary_forms` on both hosts; `ffi_nil_convention` updated where
+  it pinned the lost values; `ffi_export_recursive_and_newtype_forms`
+  and three `compile_errors` tests.)
+
 - **A class constraint at a type-family application is solved by a given
   or by nothing** (accepted programs GHC rejects, one of them an internal
   compiler error; miscompiled calls of functions hidden behind a family

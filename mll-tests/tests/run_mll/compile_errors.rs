@@ -3001,6 +3001,177 @@ main = pure ()
     }
 }
 
+// W86 (review U11): an action is accepted in ONE outward position — the
+// result of an export (or of a callback), which the boundary performs. As
+// an import's argument, as a list element and as the payload of another
+// action it used to be accepted and handed to the host as the closure
+// mata-ll runs it by.
+#[test]
+fn ffi_action_outside_a_result_is_rejected() {
+    let arg = r#"
+runIt :: IO Int -> LuaIO "host.run" String
+
+main :: IO ()
+main = pure ()
+"#;
+    let msg = expect_compile_error(arg, &[], &[
+        "FFI import 'runIt': argument 1 has type 'IO Int'",
+        "cannot cross out to Lua from mata-ll (an argument to the host)",
+        "an action is not a value a Lua host can hold",
+    ]);
+    assert!(!msg.contains("internal"), "a declaration error, not an internal one: {msg}");
+    let element = r#"
+export acts :: Int -> [IO Int]
+acts n = [pure n, pure (n + 1)]
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(element, &[], &[
+        "Export 'acts': the result has type '[IO Int]'",
+        "the type 'IO Int' (inside '[IO Int]') has no FFI marshalling",
+        "an action is not a value a Lua host can hold",
+    ]);
+    let nested = r#"
+export nested :: IO (IO Int)
+nested = pure (pure 7)
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(nested, &[], &[
+        "Export 'nested': the result has type 'IO",
+        "the type 'IO Int' (inside 'IO",
+        "an action is not a value a Lua host can hold",
+    ]);
+    let callback_arg = r#"
+each :: Int -> (IO Int -> Int) -> LuaPure "host.each" Int
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(callback_arg, &[], &[
+        "FFI import 'each': argument 2 (a callback argument) has type 'IO Int -> Int'",
+        "a Lua caller cannot supply an IO/LuaIO action",
+    ]);
+    // The positions that stay accepted: an action export, and a callback
+    // whose result is an action.
+    let accepted = r#"
+export tick :: Int -> IO Int
+tick n = pure (n + 1)
+
+export now :: IO Int
+now = pure 1
+
+walk :: Int -> (Int -> LuaIO s Int) -> LuaIO "host.walk" Int
+
+main :: IO ()
+main = pure ()
+"#;
+    if let Err(e) = compile(accepted, Path::new("."), &[]) {
+        panic!("an action as an export's result and as a callback's result must compile, got: {}", e);
+    }
+}
+
+// W86 (review U10): a type variable of an import's callback other than the
+// threaded state stands for the type each USE picks, and the value crosses
+// by that type's form — so a use at a type without one (a function, a plain
+// data type) is rejected, where it used to be handed to the host raw.
+#[test]
+fn ffi_callback_variable_use_without_a_form_is_rejected() {
+    let at_function = r#"
+each :: Int -> (b -> acc -> acc) -> acc -> LuaPure "host.each" acc
+
+main :: IO ()
+main = putStrLn (show (each 3 (\f acc -> acc + f 1) (0 :: Int)))
+"#;
+    expect_compile_error(at_function, &[], &[
+        "FFI import 'each': argument 2 (a callback argument) has type",
+        "has no FFI marshalling",
+        "in a use of the FFI import 'each'",
+        "a type variable of an FFI import stands for the type each call picks",
+    ]);
+    let at_data = r#"
+data P = P Int Int
+
+each :: Int -> (b -> acc -> acc) -> acc -> LuaPure "host.each" acc
+
+main :: IO ()
+main = putStrLn (show (each 3 (\p acc -> case p of
+                                    P a _ -> acc + a) (0 :: Int)))
+"#;
+    expect_compile_error(at_data, &[], &[
+        "FFI import 'each': argument 2 (a callback argument) has type 'P -> a -> a'",
+        "the type 'P' (inside 'P -> a -> a') has no FFI marshalling",
+        "this type has real constructors but no FFI representation",
+    ]);
+    // The same import used at types that have a form compiles, through a
+    // polymorphic caller too.
+    let accepted = r#"
+data Row = Row { rId as "id" :: Int, rTags as "tags" :: [String] } deriving (LuaDict, Show)
+
+each :: Int -> (b -> acc -> acc) -> acc -> LuaPure "host.each" acc
+
+collect :: Show b => Int -> (b -> String) -> String
+collect n f = each n (\r acc -> acc <> f r <> ";") ""
+
+main :: IO ()
+main = do
+  putStrLn (collect 2 (\r -> show (r :: Row)))
+  putStrLn (collect 2 (\r -> show (r :: Maybe Int)))
+"#;
+    if let Err(e) = compile(accepted, Path::new("."), &[]) {
+        panic!("a callback variable used at types with an FFI form must compile, got: {}", e);
+    }
+}
+
+// W86 (review Q68, Q65): a type whose expansion never returns to itself has
+// no finite boundary description and is rejected at the declaration; a map
+// key that is not a scalar (or a newtype over one) is rejected with the
+// reason; a newtype over a function handed to an export is a callback and
+// must return LuaIO like one written as a function type.
+#[test]
+fn ffi_types_without_a_finite_or_keyed_form_are_rejected() {
+    let endless = r#"
+data T a = T { tNext as "next" :: Maybe (T [a]) } deriving (LuaDict)
+
+export f :: T Int -> Int
+f t = case tNext t of
+  Nothing -> 0
+  Just _ -> 1
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(endless, &[], &[
+        "Export 'f': argument 1 has type 'T Int'",
+        "this type has no finite description at the boundary",
+    ]);
+    let key = r#"
+count :: HashMap [Int] Int -> LuaPure "host.count" Int
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(key, &[], &[
+        "FFI import 'count': argument 1 has type 'HashMap [Int] Int'",
+        "the key type must be a scalar the host can index by",
+    ]);
+    let pure_callback = r#"
+newtype Step = Step (Int -> Int)
+
+export stepped :: Step -> Int -> Int
+stepped (Step f) n = f n
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(pure_callback, &[], &[
+        "Export 'stepped': argument 1 (the callback result) has type 'Step'",
+        "the function type the newtype wraps must return `LuaIO s a`",
+    ]);
+}
+
 #[test]
 fn orphan_instance_rejected() {
     // Show and Int are both defined in the prelude, not locally.

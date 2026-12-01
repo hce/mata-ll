@@ -755,82 +755,10 @@ impl CodeGen {
                     vec![],
                 )
             }
-            TExprKind::OutgoingCallback { callee, arity, run_io } => {
-                // Type-directed callback boundary, derived from the callback's
-                // MONOMORPHIZED type so it agrees with the enclosing FFI
-                // call's edges. What the host passes for each argument crosses
-                // Lua→mata-ll and gets the same decode descriptor an FFI
-                // result of that type would; the result crosses mata-ll→Lua
-                // and gets the same marshal descriptor an FFI argument of
-                // that type would. A position that is opaque at the FFI edge
-                // (a type variable, plain ADT, userdata) is therefore opaque
-                // here too, and round-tripped state — including polymorphic
-                // state instantiated at a structured type, which the old
-                // declared-type flags silently corrupted — keeps one
-                // representation across both edges.
-                //
-                // Peel exactly `arity` arrows: the declared arity is fixed,
-                // but instantiation may have substituted a function type for
-                // the result, growing the arrow spine.
-                let mut cur: &Ty = &callee.ty;
-                let mut arg_descs: Vec<String> = Vec::new();
-                for _ in 0..*arity {
-                    if let Ty::Arrow(a, b, _) = cur {
-                        let d = if matches!(a.as_ref(), Ty::Arrow(..)) {
-                            // A host-passed Lua function nested in a callback
-                            // argument: wrap it so mata-ll can call it.
-                            "{k=\"func\"}".to_string()
-                        } else {
-                            self.ffi_decode_desc_inner(a, &mut Vec::new(), None)
-                                .map(|d| d.0)
-                                .unwrap_or_else(|| "false".into())
-                        };
-                        arg_descs.push(d);
-                        cur = b.as_ref();
-                    } else {
-                        arg_descs.push("false".into());
-                    }
-                }
-                let produced = match cur {
-                    Ty::IO(a) | Ty::LuaIO(_, a) => a.as_ref(),
-                    other => other,
-                };
-                let ret_desc = if let Some(d) =
-                    self.ffi_arg_marshal_desc(produced, &mut Vec::new())
-                {
-                    d
-                } else if Self::scalar_lua_type(produced).is_some() {
-                    // A scalar result only needs forcing for the host.
-                    "true".to_string()
-                } else {
-                    // Opaque result (type variable, plain ADT, userdata):
-                    // return it raw — the exact representation the enclosing
-                    // FFI edge passes for the same type.
-                    "false".to_string()
-                };
-                // The wrapper calls the callback with the host's `arity`
-                // arguments in one call. A declared result variable
-                // instantiated at a function type (an accumulator of type
-                // `Int -> Int`) gives the callback more parameters than
-                // that, so it is adapted to the declared arity: the host's
-                // call returns the function of the rest, as a compiled
-                // partial application would.
-                let callee_e = self.expr_ast(callee);
-                let callee_e = if count_arrows(&callee.ty) > *arity {
-                    Self::curry_adapter_ast(*arity, callee_e)
-                } else {
-                    callee_e
-                };
-                Expr::call_named(
-                    "__mll_wrap_callback_out",
-                    vec![
-                        callee_e,
-                        Expr::lit(arity.to_string()),
-                        Expr::raw(format!("{{{}}}", arg_descs.join(", "))),
-                        Expr::lit(run_io.to_string()),
-                        Expr::raw(ret_desc),
-                    ],
-                )
+            TExprKind::OutgoingCallback { callee, arity, run_io, sig, index } => {
+                // The callback's boundary form is that of its declared
+                // position in the import (see `outgoing_callback_ast`).
+                self.outgoing_callback_ast(callee, *arity, *run_io, sig, *index)
             }
             TExprKind::FfiMaybeArg { value } => {
                 // Normally consumed by ffi_args_ast inside a SpecCall argument
@@ -2259,10 +2187,10 @@ impl CodeGen {
     /// position wraps it in the action closure, run position emits it
     /// directly.
     pub(super) fn ffi_try_call_ast(&mut self, host: &HostFn, args: &[TExpr], ty: &Ty) -> Expr {
-        let res = self.ffi_result(
-            Self::ffi_guarded_payload(ty), host.tuple, Self::ffi_root_name(&host.name));
+        let form = self.import_result_form(host, crate::boundary::CallForm::Guarded, ty);
+        let res = self.ffi_result(&form, host.tuple, Self::ffi_root_name(&host.name));
         let mut targs = Self::ffi_result_args(&res);
-        targs.push(self.ffi_call_ast(&host.name, args));
+        targs.push(self.ffi_call_ast(host, args));
         Expr::call_named("__mll_try", targs)
     }
 
@@ -2652,8 +2580,9 @@ impl CodeGen {
                 // value, so there is nothing to count: a constant declared
                 // as a tuple is the host's positional table. The enclosing
                 // CAF thunk memoizes, so the decode runs once per program.
-                let res = self.ffi_result(
-                    Self::ffi_payload(&expr.ty), None, Self::ffi_root_name(lua_name));
+                let payload = crate::boundary::call_payload(crate::boundary::CallForm::Plain, &expr.ty);
+                let form = self.closed_form(lua_name, payload, crate::boundary::Dir::In);
+                let res = self.ffi_result(&form, None, Self::ffi_root_name(lua_name));
                 Self::ffi_result_ast(&res, HostValue::Read(Expr::name(lua_name.as_str())))
             }
             SpecKind::TupGet(idx) => {
@@ -2681,41 +2610,14 @@ impl CodeGen {
                 // structured element (a list, chiefly) was stored as a raw
                 // Lua value, so `show`/any consumer failed later with a
                 // baffling "raw value" error.
-                let lua_func = host.name.as_str();
-                let elem = match &expr.ty {
-                    Ty::List(elem) => elem.as_ref(),
-                    other => other,
-                };
-                let res = self.ffi_result(elem, host.tuple, Self::ffi_root_name(lua_func));
-                // __mll_iter(factory, n, desc, root, arg0, arg1, ...)
-                if let Some(method) = lua_func.strip_prefix(':') {
-                    // Method-form iterator (`LuaIterator ":gmatch" [...]`):
-                    // the factory is a method on the first argument. A
-                    // method name is not a Lua expression, so bind the
-                    // receiver once and pass the method function with the
-                    // receiver as the factory's first argument
-                    // (`__recv.m(__recv, ...)` ≡ `__recv:m(...)`).
-                    let recv = self.forced_ast(&args[0]);
-                    let mut iter_args = vec![Expr::name(format!("__recv.{}", method))];
-                    iter_args.extend(Self::ffi_result_args(&res));
-                    iter_args.push(Expr::name("__recv"));
-                    iter_args.extend(self.ffi_args_ast(&args[1..]));
-                    Expr::call(
-                        Expr::paren(Expr::Func(
-                            vec![],
-                            FuncBody::Inline(vec![
-                                Stmt::Local(vec!["__recv".into()], Some(recv)),
-                                Stmt::Return(Expr::call_named("__mll_iter", iter_args)),
-                            ]),
-                        )),
-                        vec![],
-                    )
-                } else {
-                    let mut iter_args = vec![Expr::name(lua_func)];
-                    iter_args.extend(Self::ffi_result_args(&res));
-                    iter_args.extend(self.ffi_args_ast(args));
-                    Expr::call_named("__mll_iter", iter_args)
-                }
+                let form = self.import_result_form(host, crate::boundary::CallForm::Iterator, &expr.ty);
+                let res = self.ffi_result(&form, host.tuple, Self::ffi_root_name(&host.name));
+                // __mll_iter(factory, n, desc, root, arg0, arg1, ...): the
+                // factory is the host function as every form reads its
+                // name — for a method, the method function with its
+                // receiver (bound once) as the factory's first argument.
+                let lead = Self::ffi_result_args(&res);
+                self.runtime_host_call_ast("__mll_iter", host, args, Vec::new(), lead)
             }
             // Try FFI: the host call under `__mll_try`. A LuaTry import is
             // an IO action, so in value position it is the closure that

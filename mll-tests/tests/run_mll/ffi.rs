@@ -305,9 +305,10 @@ main = do
 // indexed by NaN — so a map holding one is refused at the FFI boundary
 // with a plain error instead of being silently dropped (inside mata-ll
 // the same map is fine: the entry lands under a per-insert box, as
-// cases/nan_map_keys.mll pins against the GHC golden). Both marshalling
-// arms — the typed argument marshaller and the untyped __mll_to_lua walker
-// (the list-of-maps route) — raise the same message.
+// cases/nan_map_keys.mll pins against the GHC golden). A map on its own
+// and a map inside a list both go through the typed argument marshaller
+// (the list-of-maps route once took an untyped walker) and raise the same
+// message.
 #[test]
 fn ffi_hashmap_nan_key_refused() {
     let source = r#"
@@ -574,6 +575,114 @@ pub(crate) fn compile_ffi_module(source: &str) -> (mlua::Lua, mlua::Table) {
         .eval()
         .expect("FFI module should return a table");
     (lua, table)
+}
+
+// W86 (review Q68, Q65, U12): the EXPORT side of "one boundary form per
+// type". A recursive LuaDict record crosses at every depth in both
+// directions (it used to be converted one level deep: `t.kids[1].kids` was
+// nil going out, and a nested host table died on a nil index coming in); a
+// newtype is its field in an export's argument and result (a newtype over a
+// list used to leave as a raw cons cell); an opaque host value handed back
+// by an export is the host's own object, not a deep copy of it; a list
+// whose elements can be nil says its length in `n`.
+#[test]
+fn ffi_export_recursive_and_newtype_forms() {
+    let source = r#"
+newtype Forest = Forest [Tree]
+newtype Words = Words [String]
+newtype Handle = Handle LuaUserData
+newtype Step s = Step (Int -> LuaIO s Int)
+
+data Tree = Tree { tLabel as "label" :: String, tKids as "kids" :: Forest, tUp as "up" :: Maybe Tree }
+    deriving (LuaDict)
+
+export tree :: Int -> Tree
+tree n = Tree "root" (Forest [Tree "leaf" (Forest []) Nothing, Tree "mid" (Forest [Tree ("deep" <> show n) (Forest []) (Just (Tree "u" (Forest []) Nothing))]) Nothing]) Nothing
+
+export depth :: Tree -> Int
+depth t = case tKids t of
+    Forest ks -> 1 + foldr (\k m -> max (depth k) m) 0 ks
+
+export grown :: Tree -> Tree
+grown t = Tree (tLabel t <> "+") (Forest [t]) (Just t)
+
+export wordsOut :: Int -> Words
+wordsOut n = Words (map show [1 .. n])
+
+export wordCount :: Words -> Int
+wordCount (Words ws) = length ws
+
+export sameHandle :: Handle -> Handle
+sameHandle h = h
+
+export sameRaw :: LuaUserData -> IO LuaUserData
+sameRaw u = pure u
+
+export stepped :: Step s -> Int -> LuaIO s Int
+stepped (Step f) n = f (n + 1)
+
+export sparse :: Int -> [Maybe Int]
+sparse n = [Nothing, Just n, Nothing]
+
+export sparseLen :: [Maybe Int] -> Int
+sparseLen xs = length xs
+
+main :: IO ()
+main = pure ()
+"#;
+    let (lua, module) = compile_ffi_module(source);
+    lua.globals().set("M", module).unwrap();
+    lua.load(r#"
+        local function eq(label, got, want)
+            if got ~= want then error(label .. ": expected " .. tostring(want) .. ", got " .. tostring(got), 2) end
+        end
+        local t = M.tree(1)
+        eq("out: root", t.label, "root")
+        eq("out: second level is a plain array", getmetatable(t.kids[1].kids), nil)
+        eq("out: second level, empty list", #t.kids[1].kids, 0)
+        eq("out: third level", t.kids[2].kids[1].label, "deep1")
+        eq("out: third level, Maybe field", t.kids[2].kids[1].up.label, "u")
+        eq("out: fourth level, empty list", type(t.kids[2].kids[1].up.kids), "table")
+        eq("out: absent Maybe", t.up, nil)
+        eq("in: three levels", M.depth({label = "a", kids = {{label = "b", kids = {{label = "c", kids = {}}}}}}), 3)
+        local g = M.grown({label = "a", kids = {{label = "b", kids = {}}}})
+        eq("in and out", g.label .. "/" .. g.kids[1].kids[1].label .. "/" .. g.up.label, "a+/b/a")
+        local cyc = {label = "c", kids = {}}
+        cyc.kids[1] = cyc
+        local ok, err = pcall(M.depth, cyc)
+        eq("in: a cyclic host table is refused", ok, false)
+        if not tostring(err):find("the table contains itself", 1, true) then
+            error("in: a cyclic host table: unexpected error " .. tostring(err))
+        end
+        ok, err = pcall(M.depth, {label = "a", kids = {{label = "b", kids = {{label = 5, kids = {}}}}}})
+        eq("in: a wrong field at the third level is refused", ok, false)
+        if not tostring(err):find("declared String but the host passed the number 5 (field 'label' of record Tree", 1, true) then
+            error("in: a wrong field at the third level: unexpected error " .. tostring(err))
+        end
+
+        local ws = M.wordsOut(3)
+        eq("newtype over a list, out: a plain array", getmetatable(ws), nil)
+        eq("newtype over a list, out: length", #ws, 3)
+        eq("newtype over a list, out: element", ws[3], "3")
+        eq("newtype over a list, out: empty is a table", type(M.wordsOut(0)), "table")
+        eq("newtype over a list, in", M.wordCount({"a", "b"}), 2)
+
+        local obj = setmetatable({x = 1, inner = {1, 2}}, {__index = function() return 0 end})
+        eq("opaque: a newtype over LuaUserData is the host's object", M.sameHandle(obj), obj)
+        eq("opaque: LuaUserData from an action is the host's object", M.sameRaw(obj), obj)
+        local arr = {10, 20}
+        eq("opaque: a host array handed back is that array", M.sameRaw(arr), arr)
+        eq("newtype over a function: a callback", M.stepped(function(x) return x * 2 end, 4), 10)
+
+        local s = M.sparse(7)
+        eq("nil-formed elements: the array says its length", s.n, 3)
+        eq("nil-formed elements: interior", s[2], 7)
+        eq("nil-formed elements, in: n is the length", M.sparseLen({n = 4, 1}), 4)
+        eq("nil-formed elements, in: no n, the largest index", M.sparseLen({1, nil, 3}), 3)
+    "#)
+        .set_name("ffi_export_recursive_and_newtype_forms")
+        .exec()
+        .expect("a recursive record, a newtype and an opaque value cross an export by their one form");
 }
 
 #[test]
@@ -1410,7 +1519,10 @@ mapFromHost f = do
     pure (hmSize m)
 
 export nilForms :: Int -> ([Maybe Int], [Any], HashMap String (Maybe [Int]), (), Maybe [Int])
-nilForms n = ([Just n, Nothing, Just 3, Nothing], [AnyInt n, AnyNull, AnyString "s", AnyNull], hmFromList [("just", Just []), ("none", Nothing)], (), Nothing)
+nilForms n = ([Just n, Nothing, Just 3, Nothing], [AnyInt n, AnyNull, AnyString "s", AnyNull], hmFromList [("just", Just [])], (), Nothing)
+
+export nilEntry :: Int -> HashMap String (Maybe [Int])
+nilEntry n = hmFromList [("just", Just [n]), ("none", Nothing)]
 
 main :: IO ()
 main = pure ()
@@ -1498,15 +1610,22 @@ main = pure ()
             M.mapFromHost(function() return {empty = {}, full = {1}} end), 2)
 
         -- What IS nil on the host side: Nothing, AnyNull, (). In a slot
-        -- that exists without them (a tuple slot, an interior array
-        -- index) they are a nil there; where the slot is the value (a map
-        -- key, a trailing array index) they are absent.
+        -- that exists without them (a tuple slot, an array index — the
+        -- array of such elements says its length in `n`, so a trailing
+        -- nil is an element too) they are a nil there. Where a Lua table
+        -- has no slot for a nil (a map value) the VALUE is refused: the
+        -- entry is not dropped (review U12).
         local holes, anys, maybes, unit, nothing = (table.unpack or unpack)(M.nilForms(1), 1, 5)
-        eq("nil form: [Maybe Int]", form(holes), "{1=1,3=3}")
-        eq("nil form: [Any]", form(anys), "{1=1,3=s}")
-        eq("nil form: map of Maybe", form(maybes), "{just={}}")
+        eq("nil form: [Maybe Int]", form(holes), "{1=1,3=3,n=4}")
+        eq("nil form: [Any]", form(anys), "{1=1,3=s,n=4}")
+        eq("nil form: map of Maybe, every value present", form(maybes), "{just={}}")
         eq("nil form: ()", unit, nil)
         eq("nil form: Nothing", nothing, nil)
+        local ok, err = pcall(M.nilEntry, 1)
+        eq("nil form: a map entry holding Nothing is refused", ok, false)
+        if not tostring(err):find('the entry at key the string "none" holds a value whose Lua form is nil', 1, true) then
+            error("nil form: a map entry holding Nothing: unexpected error " .. tostring(err))
+        end
     "#;
     lua.load(driver)
         .set_name("ffi_export_empty_list_is_an_array_in_every_position")

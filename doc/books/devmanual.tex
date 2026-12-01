@@ -823,16 +823,35 @@ tuples, \texttt{LuaDict} records, \texttt{HashMap} values, and \texttt{Maybe}
 (unwrapping \texttt{Just}/\texttt{Nothing}), rebuilding fresh Lua values --- so
 any type the decoder converts on the way in is converted on the way out --- while
 leaving opaque values (\texttt{LuaUserData}, the type variable of a fold's
-threaded state) raw.  Inside
+threaded state) raw.  The two are duals by construction: what a type is at the
+boundary is decided once, by \texttt{mllc/src/boundary.rs}, which maps a type and
+a direction to its \emph{boundary form} or to the reason it has none.  The
+typechecker (\texttt{typechecker/ffi.rs}) rejects a signature exactly when a
+position has no form; codegen (\texttt{codegen/ffi.rs}) renders the same form as
+the marshal descriptor and as the decode descriptor and never inspects a type
+itself.  A newtype has its field's form at every depth; a recursive
+\texttt{LuaDict} record is a knot whose descriptor is registered once in the
+module's descriptor table (\texttt{\_\_mll\_fd}) and referred to by index, so it
+is converted at every depth; an import's declared signature travels on its host
+call nodes (\texttt{HostFn::sig}), so each use is converted --- and, for an
+import with type variables, validated after monomorphization
+(\texttt{check\_boundary\_uses}) --- by the declared positions instantiated at
+the use's types, the threaded state staying untouched whatever type it is used
+at.  Inside
 mata-ll Lua's \texttt{nil} represents the empty list, \texttt{Nothing} and
 \texttt{()} alike, so the marshaller never decides on \texttt{nil} itself: each
 nested value goes to the descriptor of its position's type, which makes an empty
 list the empty table \texttt{\{\}} at every depth (a \texttt{HashMap} value
 included) and leaves \texttt{nil} to \texttt{Nothing}, \texttt{()} and
-\texttt{AnyNull} (\texttt{ffi\_nil\_form} in \texttt{codegen/ffi.rs}).  The
+\texttt{AnyNull} (\texttt{nil\_form} in \texttt{boundary.rs}).  A list whose
+elements can be \texttt{nil} carries its length in the field \texttt{n}; a
+\texttt{nil}-formed map value or \texttt{Maybe} payload has no host form and is
+refused by the marshaller when one is handed out; and an incoming array of
+elements without a \texttt{nil} form must be a sequence --- a hole is a decode
+error naming its index, the same on every host.  The
 \texttt{export} keyword marshals a result of a structured type the same way,
-by its descriptor; a result with no descriptor (a scalar, an opaque value) goes
-through \texttt{\_\_mll\_to\_lua} (deep-forces thunks), and a host callback
+by its descriptor; a result with no descriptor (a scalar, an opaque value) is
+forced and returned as it is, and a host callback
 handed to an exported function is wrapped by
 \texttt{\_\_mll\_wrap\_callback\_in}.
 
@@ -970,7 +989,7 @@ divergence is missing from the record.
 \quad \texttt{kind.rs}            & Kind inference and checking \\
 \quad \texttt{records.rs}         & Records: what a field label means \\
 \quad \texttt{prelude.rs}         & Builtin classes, instances, primitives \\
-\quad \texttt{ffi.rs}             & Export and FFI import validation \\
+\quad \texttt{ffi.rs}             & Export and FFI import validation (declarations and uses) \\
 \quad \texttt{usage.rs}           & Linear-usage pass (\texttt{\%1} arrows) \\
 \texttt{mllc/src/types.rs}        & Internal type representation \\
 \texttt{mllc/src/tir.rs}          & Typed intermediate representation \\
@@ -979,6 +998,7 @@ divergence is missing from the record.
 \texttt{mllc/src/strict\_fields.rs} & Strict constructor fields as \texttt{seq} \\
 \texttt{mllc/src/fold.rs}         & Constant folding \\
 \texttt{mllc/src/newtype\_erase.rs} & Newtype constructor erasure \\
+\texttt{mllc/src/boundary.rs} & The FFI boundary form of a type: what crosses how, for the checker and codegen alike \\
 \texttt{mllc/src/split.rs}        & Expression splitting (Lua nesting limits) \\
 \texttt{mllc/src/dce.rs}          & Dead-code elimination \\
 \texttt{mllc/src/demand.rs}       & Demand/strictness analysis \\

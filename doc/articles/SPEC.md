@@ -696,7 +696,7 @@ The declared type is trusted for the callback's arguments; its result
 is decoded by the declared result type like every FFI result (see "FFI
 results: one rule for every call form"). A callback is accepted only as
 a direct argument of the export (see "Boundaries between standard Lua
-and MATA-LL").
+and MATA-LL"); a newtype over such a function type is that callback.
 
 `LuaFunction s` and `engage :: LuaFunction s -> a` are Prelude names
 from an earlier design of this mechanism. No boundary form produces a
@@ -782,14 +782,19 @@ distinct AST nodes internally.
 
 Arguments crossing OUT to the host are marshalled from the mata-ll
 representation by their declared type. **The argument marshaller is a complete
-structural dual of the result decoder: it descends into exactly the container
-types the decoder converts, so encode-then-decode is identity at every nesting
-depth** — for every value but one whose host form is `nil` standing where a
-Lua table has no slot for it (see "`nil` at the FFI boundary: one convention"
-below). Those containers are:
+structural dual of the result decoder: both are renderings of one description
+of the type (its boundary form, see "Boundaries between standard Lua and
+MATA-LL"), so encode-then-decode is identity at every nesting depth** for
+every value that crosses — and a value that has no host form where it stands
+(one whose host form is `nil`, as a map value or a `Maybe` payload) is
+refused by the marshaller, never dropped (see "`nil` at the FFI boundary:
+one convention" below). The containers are:
 
 - a **list** becomes a plain 1-based Lua array (its elements recursively
-  marshalled); the empty list is the empty array `{}`, never `nil`;
+  marshalled); the empty list is the empty array `{}`, never `nil`. A list
+  whose element type has a `nil` host form (`[Maybe a]`, `[Any]`, `[()]`)
+  additionally carries its length in the field `n`, Lua's `table.pack`
+  convention, so a `nil` element — a trailing one too — keeps its place;
 - a **tuple** becomes a positional table, a **`LuaDict` record** a name-keyed
   table (their lazy fields forced, nested structure converted);
 - a **`HashMap`** becomes a keyed dict — each *value* recursively
@@ -800,15 +805,22 @@ below). Those containers are:
 - a **`Maybe`** reached through this structural descent is *unwrapped* — `Just x`
   becomes the bare `x` (recursively marshalled, so `Just [1,2,3]` is a real
   array and `Just "s"` a native string), `Nothing` becomes `nil` (an absent
-  field), matching `__mll_to_lua`;
+  field);
 - an **`Any`** is *untagged* — the dynamic ADT's scalar payload is handed over
   bare (`AnyNull` becomes `nil`); the decoder tags a host scalar back the same
-  way, so an `Any` round-trips through the host unchanged.
+  way, so an `Any` round-trips through the host unchanged;
+- a **newtype** is its field: `newtype Words = Words [String]` is a Lua
+  array, in every position and at every depth;
+- a **recursive type** (a `LuaDict` record that contains itself through a
+  list, a `Maybe`, a map, a newtype or another record) is converted at
+  every depth.
 
-An **opaque** argument — `LuaUserData`, a newtype over it, or the polymorphic
-type variable of a fold's threaded state (at which any mata-ll value may stand)
-— is left raw with only a shallow force (the decoder likewise leaves these
-untouched), so a value the host holds without inspecting round-trips unchanged.
+An **opaque** argument — `LuaUserData`, a `LuaDict` string enum (a Lua
+string on both sides), or the polymorphic type variable of a fold's threaded
+state (at which any mata-ll value may stand) — is left raw with only a
+shallow force (the decoder likewise leaves these untouched), so a value the
+host holds without inspecting round-trips unchanged, and a host object
+handed back out is the host's own object, not a copy.
 A converted container is rebuilt into a **fresh** Lua value, never mutating the
 mata-ll value, so a value passed to a host and then reused in mata-ll code is
 not corrupted. Because an FFI call is strict in its arguments, forcing what the
@@ -848,12 +860,14 @@ things, and nothing else decides anything:
 |---|---|---|
 | `Int`, `String`, `ByteString`, `Bool`, `()` | the value | the value, unchecked at the top level of a result (a `()` is whatever came back, conventionally nothing) |
 | `Number` | a Lua number of either subtype | the double; `nil` or a non-number raises |
-| an opaque type (`LuaUserData`, a type variable, a newtype over one) | any value | the value, untouched |
+| an opaque type (`LuaUserData`, a `LuaDict` string enum, the threaded state variable) | any value | the value, untouched |
+| a newtype | what its field's type says | the value decoded as the field's type |
 | `Maybe a` | `nil` / a value | `Nothing` / `Just` the value decoded as `a` |
-| `[a]` | a Lua array (`nil` is the empty one) | the list, each element decoded as `a` |
+| `[a]` | a Lua array (`nil` is the empty one): a sequence, every index from 1 to its length holding a value | the list, each element decoded as `a`; a hole raises, naming its index |
+| `[a]` where `a` has a `nil` host form (`Maybe b`, `Any`, `()`) | a Lua array whose length is its field `n` if it has one, its largest index otherwise | the list, a `nil` in it decoded as `a` |
 | `(a, b, …)` as the result of a call | the call's first n return values | the tuple, each element decoded |
 | `(a, b, …)` anywhere else — a list element, a `Maybe` payload, a record field, a map value, a constant | a positional table | the tuple, each element decoded |
-| a `LuaDict` record | a table holding the declared keys | the record, each field decoded |
+| a `LuaDict` record | a table holding the declared keys | the record, each field decoded — at every depth of a recursive record; a host table that contains itself raises |
 | `HashMap k v` | a keyed table | the map, keys checked against `k`, values decoded as `v` |
 | `Any` | a string, number, boolean or `nil` | the tagged dynamic value |
 
@@ -874,6 +888,7 @@ each receives the result `T` by the rule above:
 | `LuaIOCatch "f" (Either String T)` | `pcall(f, args…)`, each time the action runs | as `LuaCatch` |
 | `LuaIterator "f" [T]` | `f(args…)` returns the step function; each call of it is one element | one `T` per step; a step whose first value is `nil` ends the list |
 | any of the above with `":m"` | the same call spelled `arg0:m(rest…)` | as the form |
+| any of the above with `"path:m"` | the same call spelled `path:m(args…)`: the method `m` of the object read at `path` | as the form |
 | a constant (`LuaPure "path" T` with no arguments) | none: `path` is read, and a read has exactly one value | `T`; a tuple is therefore a positional table |
 | a host callback `(a -> … -> LuaIO s T)` handed to an exported function | the host's function, called by mata-ll | `T` |
 
@@ -919,7 +934,7 @@ exported function's argument, a host callback's result (inward).
 | Declared type | The mata-ll value | On the host side | A host `nil` coming in |
 |---|---|---|---|
 | `Maybe a` | `Nothing` | `nil` | `Nothing` |
-| `Maybe a` | `Just x` | the host form of `x` — which is `nil` when `x`'s is (`Just Nothing`, `Just ()`, `Just AnyNull`) | — |
+| `Maybe a` | `Just x` | the host form of `x`; a `Just` whose payload's host form is `nil` (`Just Nothing`, `Just ()`, `Just AnyNull`) has none and is refused going out | — |
 | `()` | `()` | `nil` | `()` |
 | `Any` | `AnyNull` | `nil` | `AnyNull` |
 | `[a]` | `[]` | the empty array `{}`; a list is always a table | read as `[]` (a host may leave an empty array out) |
@@ -935,11 +950,19 @@ exported function's argument, a host callback's result (inward).
 function). Two host conventions read a `nil` before the type is asked:
 a `nil` first value of a `LuaTry` call is its failure, and a `nil` first
 value of a `LuaIterator` step ends the list (see "FFI results" above).
-And a host array is read by Lua's own rule for a sequence: where the
-element type has no `nil` form, the array's length is `#`, so a `nil`
-the host left between two elements is not a sequence and is either
-refused as that element or ends the list there, as the interpreter's
-`#` has it.
+
+**A host array is read by one rule on every host.** Where the element
+type has no `nil` form the array is a Lua sequence: every index from 1
+to its length holds a value and no index beyond it does. A table with a
+hole — `{1, nil, 3}`, or a value at index 4 and none at 3 — is not a
+sequence and is refused: `the array has no value at index 2 but holds
+one after it`, naming the first hole, the same index under every
+interpreter (`#` alone stops at whichever border the interpreter finds;
+the decoder checks the length it gives from both sides: no element up to
+it is `nil`, and no integer key lies beyond it — one pass over the keys
+that allocates nothing). Where the element type has a `nil` form a `nil`
+is an element: the array's length is its field `n` when it has one (the
+form the marshaller writes), and its largest integer index otherwise.
 
 So an empty list is `{}` wherever it stands — on its own, as an element
 (`[[]]` is `{{}}`), under a `Just` (`Just []` is `{}`), in a tuple slot,
@@ -948,8 +971,11 @@ in a record field, and as a map value: `hmFromList [("full", [1, 1]),
 back with both entries.
 
 **Where a value whose host form is `nil` stands.** A Lua table holds no
-`nil`, so such a value survives where its place exists without it and
-is absent where the place IS the value:
+`nil`, so such a value needs a place that exists without it. Where there
+is one the value crosses exactly; where there is none the value has no
+host form, and the marshaller refuses it — it raises, naming the type —
+rather than hand the host something that would come back as another
+value:
 
 | Position | On the host side | Through the host and back |
 |---|---|---|
@@ -957,20 +983,23 @@ is absent where the place IS the value:
 | a result, a constant | `nil` | exact |
 | a tuple slot | no value at its index | exact: slots are read by index |
 | a record field | no such key | exact: a missing key reads as `nil` |
-| a list element before the last non-`nil` one | no value at its index | exact: the array's length is its largest index |
-| a trailing list element | nothing: the array is shorter | LOST — `[Just 1, Nothing]` is `{1}` and comes back `[Just 1]`; `[(), ()]` is `{}` and comes back `[]` |
-| a map value | no such key | LOST — the entry is gone: `hmFromList [("k", Nothing)]` is `{}` |
-| a `Maybe` payload | `nil` | LOST — `Just Nothing` comes back `Nothing` |
+| a list element, a trailing one included | no value at its index; the array's `n` counts it | exact: `[Just 1, Nothing]` is `{1, n = 2}` and comes back `[Just 1, Nothing]`; `[(), ()]` is `{n = 2}` |
+| a map value | — | REFUSED going out: `hmFromList [("k", Nothing)]` raises `a value of type HashMap String (Maybe Int) cannot cross to Lua: the entry at key the string "k" holds a value whose Lua form is nil`. A map of that type whose values are all present crosses |
+| a `Maybe` payload | — | REFUSED going out: `Just Nothing` (and `Just ()`, `Just AnyNull`) raises; `Nothing` and `Just (Just x)` cross |
 
-The three LOST rows are what a Lua table cannot carry; a type whose
-values must survive there needs a host form that is not `nil` (a list
-`[a]` instead of `Maybe a` as a map value, a `LuaDict` record with a
-`Maybe` field instead of a bare `Maybe` element).
+The two refused rows are what a Lua table cannot carry. The TYPE is
+accepted in both directions — coming in, every host value has exactly one
+reading (a host table never holds a `nil`, so a map of `Maybe` values
+arrives with every value a `Just`; a host `nil` at `Maybe (Maybe a)` is
+`Nothing`), and going out every value but the unrepresentable one
+crosses. A type whose values must all survive there needs a host form
+that is not `nil`: a list `[a]` instead of `Maybe a` as a map value, a
+`LuaDict` record with a `Maybe` field instead of a nested `Maybe`. A host
+that reads a `nil`-formed list with `#` or `ipairs` sees it end at the
+first `nil`, as any Lua array with a `nil` in it does; `n` is where its
+length is.
 
-Two kinds of value do not take part: an opaque value crosses as it is,
-and a recursive record or newtype is opaque from its second level on
-(see "Boundaries between standard Lua and MATA-LL"), so a list inside
-it is not converted there.
+An opaque value takes no part in any of this: it crosses as it is.
 
 ## Passing mata-ll callbacks to FFI functions
 
@@ -991,27 +1020,32 @@ as the next state (e.g. a SQL driver folding over result rows):
                -> acc
                -> LuaIO "db.fold" acc
 
-The compiler wraps each function-typed FFI argument so the Lua host can
-call it with positional arguments. The wrapper:
+The compiler wraps each function-typed FFI argument (a function type, or
+a newtype over one) so the Lua host can call it with positional
+arguments. The wrapper:
 
 - applies the mata-ll callback to all of the host's arguments at once
   (mata-ll functions are n-ary, not curried);
-- marshals each argument across the boundary when its type is a list or
-  nested function, and otherwise passes it raw;
+- decodes each argument the host passes by the callback's declared
+  argument type, as an FFI result of that type is decoded;
 - runs the returned action for an effectful callback (whose result is
   `LuaIO s acc`), or takes the value directly for a pure one (result
   `acc`);
-- returns the result to the host, marshalling it unless it is the
+- returns the result to the host, marshalled by the callback's declared
+  result type as an FFI argument of that type is — unless it is the
   opaque threaded state.
 
 ### The threaded state is opaque
 
 The accumulator (`acc`) is a polymorphic type variable, so the Lua host
-cannot inspect it. The wrapper therefore passes it through *raw* in both
-directions rather than marshalling it. This is what lets **any** mata-ll
-value — including tuples and ADTs — be used as the state and round-trip
-intact: marshalling would flatten a tuple `(a, b)` to a Lua array and
-rebuild it as the cons list `a : b : []`, corrupting it.
+cannot inspect it. It therefore crosses *raw* — forced to a value, and
+otherwise untouched — in all four positions it stands in: the import's
+initial-state argument, the callback's accumulator argument, the
+callback's result and the import's result. Which positions those are is
+read off the DECLARATION, not off the type a use instantiates `acc` at,
+so the state is the same mata-ll value on the host side whatever its
+type: a tuple with an unevaluated component, a `Just Nothing`, a
+function, a plain `data` value all come back as they went.
 
 ### Soundness is type-checked
 
@@ -1022,6 +1056,24 @@ initial-state argument, and the FFI's return type. Effectful callbacks
 must use `LuaIO s acc` (not `IO acc`). A callback with no type variables
 (e.g. `String -> String` for `string.gsub`) threads no opaque state and
 is accepted without these constraints. See `experiments/ffi_fold.mll`.
+
+### A callback's other type variables are chosen by each use
+
+A callback of a stateful import may mention a type variable that is not
+the state:
+
+    forEach :: Db -> String -> (row -> acc -> acc) -> acc -> LuaPure ":fold" acc
+
+`row` stands for the type each USE of `forEach` picks, and a value
+crosses by that type's boundary form: used with a `LuaDict` record the
+host's table is decoded and checked as that record, used with `Maybe
+Int` a host `nil` is `Nothing`. The declaration cannot know the type, so
+every use is checked when its types are known: a use that picks a type
+with no boundary form (a function, a plain `data` type, an action) is a
+compile error naming the import, the position and the type. Only a
+variable a callback mentions may be left to the uses; a variable that
+appears in no callback is rejected at the declaration, like a
+polymorphic export.
 
 ## Runtime representation
 
@@ -1120,6 +1172,16 @@ the type.
 A `Maybe` argument translates to an optional Lua parameter: `Nothing`
 causes the argument to be omitted, relying on Lua's treatment of
 missing arguments as nil.
+
+A host name is spelled one of three ways, and each means the same call
+under every form (`LuaPure`, `LuaIO`, `LuaTry`, `LuaCatch`, `LuaIOCatch`,
+`LuaIterator`): a path (`"string.rep"`: the function read there),
+`":method"` (a method of the call's first argument) and `"path:method"`
+(`"io.stdout:write"`: a method of the object read at `path`).
+
+A quantifier written on an import (`sin :: forall s. Number -> LuaPure
+"math.sin" Number`) binds what an unwritten one binds: the declaration
+is the one without it.
 
 ## The intrinsic keyword
 
@@ -1324,16 +1386,36 @@ recursively, is:
   - a `LuaDict` record iff every declared field is allowed — it crosses
     as a name-keyed table;
   - a NEWTYPE iff its single underlying field is allowed — a newtype is
-    transparent (the value IS its field, with no wrapper), so it
-    inherits the field's representation; this is how
+    transparent (the value IS its field, with no wrapper), so it has the
+    field's representation in every position, at every depth and in
+    both directions: a newtype over a list is a Lua array, over a
+    `Maybe` argument an optional parameter, over a function a callback,
+    over a scalar a map key; this is how
     `newtype FileHandle = FileHandle LuaUserData` and the whole `LIO`
-    file API cross. A recursive newtype/record re-entry crosses opaquely;
+    file API cross;
+  - a RECURSIVE `LuaDict` record or newtype — one that contains itself
+    through a list, a `Maybe`, a map, a tuple, a newtype or another
+    record — crosses at every depth. A host table that contains ITSELF
+    is not a value of such a type: decoding it raises (`the table
+    contains itself`), where a table merely reached twice is decoded
+    twice. A type whose expansion never returns to itself (`data T a = T
+    { next :: Maybe (T [a]) }`, a newtype that is its own field) has no
+    finite description and is rejected;
   - `Either String a` as the result of a `LuaTry`/`LuaIOCatch` import
     only — there the `pcall` wrapper BUILDS and interprets the
     `Left`/`Right` tags, so this is a designed shape and only the inner
     `a` is checked;
   - `IO a` / `LuaIO s a` as an export RESULT (an action export) iff `a`
-    is exportable.
+    is exportable — and as a callback's result. An action in any other
+    position, in either direction, is rejected: as an import's argument,
+    as a list element, as the payload of another action it would be
+    handed to the host as the closure mata-ll runs it by.
+
+There is ONE statement of this set in the compiler (the boundary form of
+a type, `boundary.rs`): the typechecker accepts a signature exactly when
+every position has a form, and the code generator converts each position
+by that same form — the same in every position the type can stand in,
+under every call form, and on every host.
 
 A plain user or prelude `data` type with real constructors — whatever
 their number and their fields, including `Either` (outside a
@@ -1364,13 +1446,16 @@ direction — is anything else: a plain `data` ADT with no designed shape
 a polymorphic value), a class-constrained type (a dictionary cannot
 cross), a region-scoped `ST`/`STArray` handle, an `IORef` cell (it
 holds a mata-ll value, possibly unevaluated), an `IO`/`LuaIO`
-action in ARGUMENT position (a Lua caller cannot supply an action; only
-a top-level callback returning `LuaIO` may carry an effect inward), and
-a function in any non-top-level-argument position. The one designed
-exception to the type-variable rule is the threaded STATE of a
-polymorphic outgoing-callback FFI (the fold pattern): a single shared
-variable that round-trips through Lua opaquely, whose soundness is
-enforced separately.
+action anywhere but as the result of an export or of a callback (a Lua
+caller cannot supply an action and a Lua host cannot run one), a
+`HashMap` whose key is not a scalar (or a newtype over one), and
+a function in any non-top-level-argument position. The designed
+exceptions to the type-variable rule are the two kinds of variable an
+import with a callback may carry (see "Passing mata-ll callbacks to FFI
+functions"): the threaded STATE of the fold pattern, a single shared
+variable that round-trips through Lua opaquely, and a callback's other
+variables, which each use of the import instantiates and which are
+checked at every use.
 
 When MATA-LL is intended to run standalone, the compiler appends an
 entry-point stub to the emitted `.lua` file itself (a single
@@ -2464,8 +2549,9 @@ export is marshalled to Lua as its forced value, by the same
 type-directed conversion a function result uses. An export whose
 signature uses a type the marshaller cannot move — a polymorphic or
 class-constrained type, an ST/STArray handle, an IORef cell, an IO/LuaIO
-action in argument position, or a function anywhere but a direct
-top-level `(A -> LuaIO s R)` argument — is rejected at compile time
+action anywhere but as the export's own result, or a function anywhere
+but a direct top-level `(A -> LuaIO s R)` argument — is rejected at
+compile time
 (see "Boundaries between standard Lua and MATA-LL" for the full
 contract).
 

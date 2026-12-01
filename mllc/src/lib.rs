@@ -31,6 +31,7 @@
 //! should display.
 
 pub mod ast;
+pub mod boundary;
 pub mod codegen;
 pub mod dce;
 pub mod demand;
@@ -625,6 +626,16 @@ fn compile_impl(
         .collect();
     if !deferred.is_empty() {
         return Err(CompileError::Type(enrich(deferred, &loader)));
+    }
+
+    // Every use of a polymorphic FFI import, at the types monomorphization
+    // gave it (see typechecker::check_boundary_uses): a call that
+    // instantiates an import's type variable at a type with no FFI form is
+    // rejected here — over the functions that survived DCE, so a generic
+    // original every use of which was specialized is not reported.
+    let boundary_faults = typechecker::check_boundary_uses(&mono_module);
+    if !boundary_faults.is_empty() {
+        return Err(CompileError::Type(enrich(boundary_faults, &loader)));
     }
 
     // A module with neither `main` nor any `export` declaration compiles to a

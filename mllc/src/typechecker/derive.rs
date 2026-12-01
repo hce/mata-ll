@@ -516,6 +516,8 @@ impl Checker {
                     }
                 }
                 self.luadict_types.insert(type_name.to_string());
+                let keys: Vec<String> = fields.iter().map(|f| self.field_key(f)).collect();
+                self.luadict_record_keys.insert(type_name.to_string(), keys);
             }
             ConstructorFields::Named(_) => {
                 reject(self,

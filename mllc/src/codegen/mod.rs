@@ -70,7 +70,6 @@
 use crate::demand::DemandInfo;
 use crate::embed::{self, EmbedMode};
 use crate::tir::*;
-use crate::types::Ty;
 
 mod action;
 mod analysis;
@@ -160,9 +159,6 @@ impl LocalDecl {
         }
     }
 }
-
-/// LuaDict data types keyed by type name: `(type_vars, [(field_name, field_ty)])`.
-type LuaDictTypeFields = std::collections::HashMap<String, (Vec<String>, Vec<(String, Ty)>)>;
 
 /// Tracks constructor info for code generation.
 /// Interned big-integer literals: the distinct decimal strings (each with its
@@ -258,10 +254,16 @@ struct CodeGen {
     /// LuaDict field accessors: sanitized accessor name -> the raw field name
     /// used as the Lua table key. Presence here means "index by key, not index".
     luadict_field_key: std::collections::HashMap<String, String>,
-    /// LuaDict data types keyed by *type* name: (type_vars, [(field_name,
-    /// field_ty)]). Used to build type-directed decoders for values that cross
-    /// the Lua FFI boundary (see ffi_decode_desc_inner).
-    luadict_type_fields: LuaDictTypeFields,
+    /// The named types as the FFI boundary reads them (boundary.rs) — the
+    /// table the typechecker validated every boundary signature against,
+    /// taken from the module: the form of each crossing value is computed
+    /// from it by the function that accepted the signature.
+    boundary: std::rc::Rc<crate::boundary::BoundaryTypes>,
+    /// The module's FFI descriptor table: the descriptors of RECURSIVE
+    /// types, as (key, Lua text), in index order (see `marshal_desc` /
+    /// `decode_desc` in ffi.rs). Interior mutability for the reason
+    /// `big_lits` has it: the renderers are `&self`.
+    ffi_knots: std::cell::RefCell<Vec<(String, String)>>,
     /// LuaDict *enum* constructors (an all-nullary sum type deriving LuaDict):
     /// TIR constructor name -> the Lua string tag it becomes at runtime (the
     /// `as "tag"` rename when present, the constructor name otherwise). Presence
@@ -475,7 +477,8 @@ impl CodeGen {
             record_accessors: std::collections::HashMap::new(),
             luadict_con_fields: std::collections::HashMap::new(),
             luadict_field_key: std::collections::HashMap::new(),
-            luadict_type_fields: std::collections::HashMap::new(),
+            boundary: Default::default(),
+            ffi_knots: std::cell::RefCell::new(Vec::new()),
             luadict_enum_tag: std::collections::HashMap::new(),
             luadict_tag_index_types: std::collections::HashSet::new(),
             fn_table: std::collections::HashMap::new(),
@@ -882,6 +885,11 @@ pub(crate) fn generate(
     // body. The prelude scan is fed `big_lit_defs` too so `__int_from_decimal`
     // stays selected even when every inline occurrence was replaced by an index.
     let big_lit_defs = cg.big_lit_defs();
+    // The FFI descriptors of recursive types (see `ffi_desc_defs`):
+    // assignments into the prelude's `__mll_fd` table, on the prelude side
+    // of the boundary like the biglit table, and part of the prelude scan
+    // input like it.
+    let ffi_desc_defs = cg.ffi_desc_defs();
     // WHNF refutation glue: rebinding the prelude-local `__force` AFTER the
     // prelude block retargets every caller at once — the prelude functions
     // close over the VARIABLE, not its value — so the checked twin's raw-thunk
@@ -897,7 +905,7 @@ pub(crate) fn generate(
     } else {
         ""
     };
-    let prelude = ondemand_prelude(&format!("{whnf_glue}{big_lit_defs}{body}"))?;
+    let prelude = ondemand_prelude(&format!("{whnf_glue}{big_lit_defs}{ffi_desc_defs}{body}"))?;
     // The embedded-source block goes at the very top of the file: extraction
     // takes the earliest marker, so the genuine block must precede anything
     // user-derived, and placing it before the prelude also keeps the prelude
@@ -914,6 +922,7 @@ pub(crate) fn generate(
     // that user code begins at the provenance header, so the table sits on
     // the prelude side of the boundary.
     out.push_str(&big_lit_defs);
+    out.push_str(&ffi_desc_defs);
     let user_code_start = out.len();
     let body_start = out.len();
     out.push_str(&body);

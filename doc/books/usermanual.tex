@@ -1638,7 +1638,14 @@ is structural and recursive, at every depth:
 \begin{itemize}
   \item A list \texttt{[a]} becomes a plain 1-based Lua array, each
     element marshalled by its type.  The empty list is the empty table
-    \texttt{\{\}}, never \texttt{nil}.
+    \texttt{\{\}}, never \texttt{nil}.  A list whose elements can be
+    \texttt{nil} on the Lua side (\texttt{[Maybe a]}, \texttt{[Any]},
+    \texttt{[()]}) also carries its length in the field \texttt{n}, so
+    every element keeps its place.
+  \item A newtype is its field: \texttt{newtype Words = Words [String]}
+    is a Lua array, in every position.
+  \item A recursive \texttt{LuaDict} record (a tree whose nodes hold a
+    list of trees) is converted at every depth.
   \item A \texttt{LuaDict} record becomes a name-keyed Lua table; a tuple
     becomes a positional table.
   \item A \texttt{HashMap k v} becomes a keyed Lua table (a
@@ -1655,7 +1662,8 @@ is structural and recursive, at every depth:
     the threaded state of a fold-style callback (a type variable, at
     which any mata-ll value may stand; see \emph{Passing Callbacks to
     Lua}) --- pass through unchanged, so a value the host only stores
-    and hands back round-trips intact.
+    and hands back round-trips intact, and a host object handed back to
+    the host is that same object.
 \end{itemize}
 
 A plain \texttt{data} type that does not derive \texttt{LuaDict} has no
@@ -1708,6 +1716,14 @@ depth.
   \item A \texttt{Maybe} reached through this descent inverts the
     unwrapping on the way out: a present value decodes to \texttt{Just}
     (its payload recursively decoded), \texttt{nil} to \texttt{Nothing}.
+  \item A list is read from a Lua \emph{sequence}.  An array with a hole
+    (\texttt{\{1, nil, 3\}}) is refused with an error naming the hole's
+    index, on every Lua implementation --- unless the element type can be
+    \texttt{nil} (\texttt{[Maybe Int]}), where a \texttt{nil} is an
+    element and the array's length is its field \texttt{n} if it has
+    one, its largest index otherwise.
+  \item A recursive record is read at every depth; a host table that
+    contains itself is refused.
   \item Opaque values --- \texttt{LuaUserData}, a newtype over it, and a
     fold-style callback's threaded state --- pass
     through untouched, so a mata-ll value the host merely held and
@@ -1752,20 +1768,27 @@ foldRowsIO :: String
 The compiler wraps each function-typed argument so the Lua host can
 call it with positional arguments.  The wrapper applies the mata-ll
 callback to all of the host's arguments at once (mata-ll functions are
-n-ary, not curried); marshals an argument across the boundary when its
-type is a list or a nested function, and otherwise passes it raw; runs
+n-ary, not curried); decodes each argument the host passes by the
+callback's declared argument type; runs
 the returned action for an effectful callback (result \texttt{LuaIO s
 acc}), or takes the value directly for a pure one (result
-\texttt{acc}); and returns the result to the host, marshalling it
-unless it is the opaque threaded state.
+\texttt{acc}); and returns the result to the host, marshalled by its
+declared type unless it is the opaque threaded state.
 
 The threaded state (\texttt{acc}) is a polymorphic type variable, so
-the host cannot inspect it --- and the wrapper passes it through
-\emph{raw} in both directions rather than marshalling it.  This is
-what lets \emph{any} mata-ll value, including tuples and ADTs, be used
-as the state and round-trip intact: marshalling would flatten a tuple
-\texttt{(a, b)} to a Lua array and rebuild it as the cons list
-\texttt{a : b : []}, corrupting it.
+the host cannot inspect it --- and it crosses \emph{raw} in all four
+positions it stands in, whatever type a call uses it at.  This is
+what lets \emph{any} mata-ll value --- a tuple with an unevaluated
+component, a \texttt{Just Nothing}, a function, a plain \texttt{data}
+value --- be used as the state and come back as it went.
+
+A callback may mention another type variable besides the state (the
+\texttt{row} of \texttt{(row -> acc -> acc)}).  It stands for the type
+each call of the import picks, and the value crosses by that type's
+conversion: used at a \texttt{LuaDict} record the host's table is
+decoded and checked as that record.  Every call is checked, and one
+that picks a type with no Lua form (a function, a plain \texttt{data}
+type) is a compile error.
 
 The compiler type-checks this soundness: when a callback threads a
 polymorphic state, it must be \emph{one shared type variable} across
@@ -1966,14 +1989,17 @@ field, a tuple slot, a value of a \texttt{HashMap} --- so a host can
 \texttt{ipairs} a list without a nil check; the declared type is what
 distinguishes it from \texttt{Nothing}, which crosses as \texttt{nil}
 (as do \texttt{()} and \texttt{AnyNull}, and nothing else).  Because
-\texttt{nil} cannot nest, \texttt{Just Nothing} flattens to
-\texttt{nil} and \texttt{Just (Just x)} to \texttt{x} at the boundary.
-And because a Lua table holds no \texttt{nil}, such a value is absent
-where the table has no slot for it: a trailing \texttt{Nothing} of a
-list shortens the array (\texttt{[Just 1, Nothing]} is \texttt{\{1\}}),
-and a map entry whose value is \texttt{Nothing} has no key.  Inside a
-tuple, in a record field and between two present list elements its
-place is kept.
+\texttt{nil} cannot nest, \texttt{Just (Just x)} is \texttt{x} at the
+boundary and \texttt{Just Nothing} has no Lua form at all: handing one
+out raises an error rather than turning it into \texttt{Nothing}.
+A Lua table holds no \texttt{nil} either, so a map entry whose value is
+\texttt{Nothing} (or \texttt{()}, \texttt{AnyNull}) is refused the same
+way when the map is handed out; leave such entries out of the map.  In
+a list such a value keeps its place, at the end too: the array of a
+list whose elements can be \texttt{nil} carries its length in the field
+\texttt{n} (\texttt{[Just 1, Nothing]} is \texttt{\{1, n = 2\}}).  Inside a
+tuple and in a record field its place is kept as well.  No value is
+dropped silently.
 \end{note}
 
 An export need not be a function.  A plain value --- a scalar, tuple,
@@ -2015,8 +2041,9 @@ compile time, with the offending sub-type named in the error:
 \item an \texttt{IORef} cell --- it holds a mata-ll value, possibly an
   unevaluated thunk; read the value with \texttt{readIORef} and pass
   that;
-\item an \texttt{IO} or \texttt{LuaIO} action in \emph{argument}
-  position --- a Lua caller has no action to hand in;
+\item an \texttt{IO} or \texttt{LuaIO} action anywhere but as the
+  export's own result --- a Lua caller has no action to hand in, and a
+  Lua host cannot run one it is handed (in a list, say);
 \item a function type anywhere except as a direct top-level argument
   of the export itself.  That one position is a \emph{callback}, and
   it must return \texttt{LuaIO s r} --- Lua functions are untrusted

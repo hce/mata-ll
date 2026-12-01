@@ -607,15 +607,20 @@ FFI shape:
     To carry structured data, use a `LuaDict` record (a name-keyed
     table); for a dynamic scalar, use `Any`; or encode the value as a
     scalar or a list. A NEWTYPE over a marshallable type crosses
-    transparently (the value IS its field), so it is accepted — this is
+    transparently (the value IS its field, in every position and at
+    every depth: a newtype over a list is a Lua array, over a function
+    argument a callback), so it is accepted — this is
     what keeps `newtype FileHandle = FileHandle LuaUserData` and the
     whole `LIO` file API crossing;
   - a bare polymorphic type variable (`export id :: a -> a`) — Lua has
     no representation for a polymorphic value, so give it a concrete type
-    (GHC's FFI rejects polymorphic foreign exports too). The one designed
-    exception is the threaded STATE of a polymorphic outgoing-callback
-    FFI (the fold pattern), which round-trips opaquely and is checked
-    separately;
+    (GHC's FFI rejects polymorphic foreign exports too). The designed
+    exceptions are the variables of an import that takes a callback
+    (the fold pattern): the threaded STATE, which round-trips opaquely
+    and is checked separately, and a callback's other variables, which
+    stand for the type each use picks — every use is then checked, and
+    one at a type with no FFI shape is the compile error, reported at
+    the use;
   - a class-constrained type (`export f :: Num a => a -> a`) — a
     typeclass dictionary cannot cross the boundary;
   - a region-scoped `ST`/`STArray` handle — it must not outlive
@@ -623,9 +628,15 @@ FFI shape:
   - an `IORef` cell — it holds a mata-ll value, possibly an unevaluated
     thunk, which has no meaning to a Lua host; read the value with
     `readIORef` and pass that;
-  - an `IO`/`LuaIO` action in ARGUMENT position — a Lua caller has no
-    action to hand in; only a *top-level callback* (a function returning
-    `LuaIO`) may carry an effect inward;
+  - an `IO`/`LuaIO` action anywhere but as the RESULT of an export or
+    of a callback — a Lua caller has no action to hand in, and a Lua
+    host cannot run one handed out (an action as an import's argument,
+    in a list, or as the payload of another action would reach the host
+    as the closure mata-ll runs it by);
+  - a `HashMap` whose key is not a scalar (or a newtype over one), and a
+    type whose expansion never returns to itself (`data T a = T { next
+    :: Maybe (T [a]) }`); a recursive `LuaDict` record or newtype whose
+    recursion does return to the same type crosses at every depth;
   - a function (callback) anywhere but as a DIRECT top-level argument of
     the export — nested inside a tuple/list/`Maybe`/record, in result
     position, or as a callback's own argument (a
@@ -636,10 +647,11 @@ FFI shape:
     silently miscompiled.
 
 The error names the binder, the offending sub-type, the position
-(argument N or the result), and the crossing direction. This is a
-tightening: it turns what used to compile into a silently-wrong
-`__mll_to_lua`/opaque conversion at the boundary — a raw tagged table
-the host cannot interpret — into a clear rejection.
+(argument N or the result), and the crossing direction. What is accepted
+is converted by the description that accepted it: the typechecker and
+the code generator ask one function what a type is at the boundary
+(SPEC, "Boundaries"), so no accepted signature crosses in a form the
+check did not see.
 
 ## A `Nothing`, `()` or `AnyNull` has no place of its own in a Lua table
 
@@ -647,24 +659,52 @@ On the host side `nil` is the form of exactly three values: `Nothing`,
 `()` and `AnyNull`. Everything else is never `nil` — an empty list is
 the empty array `{}` and an empty `HashMap` the empty table `{}`, in
 every position, so a map entry whose value is `[]` keeps its key. But a
-Lua table holds no `nil`, so one of those three is absent wherever the
-table has no slot that exists without it:
+Lua table holds no `nil`, so one of those three needs a place that
+exists without it:
 
-- as a **trailing list element**: `[Just 1, Nothing]` reaches the host
-  as `{1}` and an echoing host hands back `[Just 1]`; `[(), ()]` is
-  `{}`. A `nil` between two present elements keeps its index, in both
-  directions;
-- as a **map value**: `hmFromList [("k", Nothing)]` reaches the host as
-  `{}`, and comes back empty;
-- as a **`Maybe` payload**: `Just Nothing` (and `Just ()`) is `nil` and
-  comes back `Nothing`.
+- as a **list element** it has one: the array of a list whose elements
+  can be `nil` carries its length in the field `n` (`[Just 1, Nothing]`
+  reaches the host as `{1, n = 2}`), and an echoing host hands back the
+  same list, trailing `Nothing` included. A host that walks such an
+  array with `#` or `ipairs` stops at the first `nil`, as with any Lua
+  array holding one; a host that builds one may set `n`, and without it
+  the list ends at the array's largest index;
+- as a **map value** it has none: handing out a map with such an entry
+  (`hmFromList [("k", Nothing)]`) RAISES at the boundary, naming the
+  type and the key. A map of `Maybe` values all of which are `Just`
+  crosses, and coming in from the host every value is a `Just`;
+- as a **`Maybe` payload** it has none: handing out `Just Nothing` (or
+  `Just ()`, `Just AnyNull`) RAISES; `Nothing` and `Just (Just x)`
+  cross, and a host `nil` coming in is `Nothing`.
 
 A tuple slot, a record field and a call's argument or result keep such
 a value's place. Where the entry itself matters, give the value a host
 form that is not `nil`: a list instead of a `Maybe` as a map value, a
-`LuaDict` record with a `Maybe` field instead of a bare `Maybe`
-element. The SPEC's "`nil` at the FFI boundary: one convention" has the
-full table.
+`LuaDict` record with a `Maybe` field instead of a nested `Maybe`. No
+value is dropped silently in either direction. The SPEC's "`nil` at the
+FFI boundary: one convention" has the full table.
+
+## A host array with a hole is not a list
+
+A host array received at a list type whose elements have no `nil` form
+(`[Int]`, `[(String, [Int])]`, `[LuaUserData]`) must be a Lua sequence.
+`{1, nil, 3}` is refused with an error naming the first hole's index —
+on every host: LuaJIT and Lua 5.5 disagree about `#` of such a table,
+and the decoder does not rely on it alone. Declare the element type as
+a `Maybe` if an element may be absent. Reading an array costs one extra
+pass over its keys for this check.
+
+## A recursive host table must be finite
+
+A recursive `LuaDict` record (a tree whose nodes hold a list of trees)
+is converted at every depth in both directions. A host table that
+contains ITSELF is not a value of such a type and is refused when it is
+decoded (`the table contains itself`); the same table reached twice on
+different branches is fine and is decoded twice (the two copies are
+separate mata-ll values). In the other direction a mata-ll value that
+is infinite — a cyclic record built with a lazy self-reference, like an
+infinite list — cannot cross the strict boundary: marshalling it does
+not terminate.
 
 ## Type families reduce, but non-injectively and with a termination bound
 

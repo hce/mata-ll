@@ -199,6 +199,10 @@ mll_test!(number_map_keys, "number_map_keys.mll");
 mll_test!(number_host_boundary, "number_host_boundary.mll");
 mll_test!(ffi_result_forms, "ffi_result_forms.mll");
 mll_test!(ffi_nil_convention, "ffi_nil_convention.mll");
+// W86 (review U10-U12, Q25, Q37, Q64, Q65, Q68, Q69): one boundary form per
+// type — newtypes, recursive types, path:method names, holes, nil forms and
+// the threaded state, import side on both hosts.
+mll_test!(ffi_boundary_forms, "ffi_boundary_forms.mll");
 // G1: locals shadow dict-passing globals in the dictionary rewrite passes
 // (clause/lambda/let/case/where binders); a function named `f` no longer
 // collides with Prelude parameters of the same name.

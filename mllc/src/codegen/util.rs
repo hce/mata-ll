@@ -1,8 +1,6 @@
 //! Type- and TIR-shape helpers shared across the codegen module.
 //!
-//! Type side: `decompose_app` splits a type-application spine into head and
-//! arguments, `con_name` reads a nullary type constructor, `subst_tyvars`
-//! specialises field types, `count_arrows` counts top-level arrows (the
+//! Type side: `count_arrows` counts top-level arrows (the
 //! arity of the N-ary calling convention). TIR side: `expr_references_name`
 //! finds uses of a name, `count_name_occurrences` weighs how often an
 //! inlined body would re-emit a substituted argument (the inliner's
@@ -13,55 +11,6 @@
 
 use crate::tir::*;
 use crate::types::Ty;
-
-/// Decompose a type-application spine into its head constructor name and its
-/// arguments in source order: `HashMap k v` → (Some("HashMap"), [k, v]),
-/// `Maybe a` → (Some("Maybe"), [a]), `Foo` → (Some("Foo"), []). Non-Con heads
-/// (type variables, functions, …) yield `(None, [])`.
-pub(super) fn decompose_app(ty: &Ty) -> (Option<&str>, Vec<&Ty>) {
-    let mut args: Vec<&Ty> = Vec::new();
-    let mut cur = ty;
-    loop {
-        match cur {
-            Ty::App(f, a) => {
-                args.push(a.as_ref());
-                cur = f.as_ref();
-            }
-            Ty::Con(name) => {
-                args.reverse();
-                return (Some(name.as_str()), args);
-            }
-            _ => return (None, Vec::new()),
-        }
-    }
-}
-
-/// The name of a nullary type constructor (`Con`), else None. Used to read a
-/// HashMap's declared key type for the FFI-boundary key-type check.
-pub(super) fn con_name(ty: &Ty) -> Option<&str> {
-    match ty {
-        Ty::Con(name) => Some(name.as_str()),
-        _ => None,
-    }
-}
-
-/// Substitute type variables (by name) throughout `ty`. Used to specialise a
-/// LuaDict record's field types against the concrete arguments of the record
-/// type at an FFI-result position.
-pub(super) fn subst_tyvars(ty: &Ty, map: &std::collections::HashMap<String, Ty>) -> Ty {
-    match ty {
-        Ty::Var(v) => map.get(&v.name).cloned().unwrap_or_else(|| ty.clone()),
-        Ty::App(f, a) => Ty::App(
-            Box::new(subst_tyvars(f, map)),
-            Box::new(subst_tyvars(a, map)),
-        ),
-        Ty::List(i) => Ty::List(Box::new(subst_tyvars(i, map))),
-        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| subst_tyvars(e, map)).collect()),
-        Ty::IO(i) => Ty::IO(Box::new(subst_tyvars(i, map))),
-        Ty::LuaIO(s, i) => Ty::LuaIO(s.clone(), Box::new(subst_tyvars(i, map))),
-        other => other.clone(),
-    }
-}
 
 /// Would evaluating `expr` eagerly (at module-load time) read another
 /// top-level binding's value? A top-level value binding with no params/where

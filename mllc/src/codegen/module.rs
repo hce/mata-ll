@@ -39,7 +39,7 @@ pub(super) const ENTRY_POINT_COMMENT: &str =
 /// check (codegen::contract_tests).
 pub(super) const RUNTIME_VALUE_SEEDS: &[&str] = &[
             "__force", "__thunk", "__mll_seq", "__mll_cons", "__mll_lazy_cons", "__mll_head",
-            "__mll_tail", "__mll_tail_lazy", "__mll_to_lua", "__lua_to_mll", "__mll_wrap_callback", "__mll_run", "__mll_run_tail", "__mll_run_st",
+            "__mll_tail", "__mll_tail_lazy", "__mll_run", "__mll_run_tail", "__mll_run_st",
             "__mll_ffi_decode",
             "not_", "engage", "liftIO", "show", "error_", "fail_IO", "fail_LuaIO",
             "pure", "return_", "Just",
@@ -163,13 +163,6 @@ impl CodeGen {
                         );
                     }
                     self.luadict_con_fields.insert(con.name.clone(), keys);
-                    // Keyed by *type* name (as referenced in FFI result types),
-                    // with field types retained for the FFI-boundary decoder.
-                    self.luadict_type_fields.insert(
-                        def.name.clone(),
-                        (def.type_vars.clone(),
-                         fields.iter().map(|f| (f.effective_key().to_string(), f.ty.clone())).collect()),
-                    );
                 }
     }
 
@@ -231,6 +224,7 @@ impl CodeGen {
         }
         self.newtypes = module.newtypes.clone();
         self.newtype_types = module.newtype_types.clone();
+        self.boundary = module.boundary.clone();
 
         // Record field accessors: inline as direct table indexing instead of
         // emitting local functions (saves Lua local variable slots)
@@ -582,27 +576,46 @@ impl CodeGen {
                 // The key the Lua host knows the export by: the name the
                 // declaration has in its own module, not its canonical one.
                 let host = module.source_names.get(name).unwrap_or(name);
-                // Extract argument and result types from the function type
-                let (arg_tys, res_ty) = if let Some(ty) = export_types.get(name) {
-                    let mut args = Vec::new();
-                    let mut t = ty;
-                    while let Ty::Arrow(a, b, _) = t {
-                        args.push(a.as_ref().clone());
-                        t = b.as_ref();
+                // The export's boundary: the form of every argument and
+                // of the result, from the function's type — the question
+                // the typechecker asked of the same type when it accepted
+                // the declaration (`validate_export_types`).
+                let Some(ty) = export_types.get(name).cloned() else {
+                    if self.internal_error.is_none() {
+                        self.internal_error = Some(format!(
+                            "internal compiler error: the export '{}' has no function to take its type from",
+                            name
+                        ));
                     }
-                    (args, Some(t.clone()))
-                } else {
-                    (Vec::new(), None)
+                    continue;
                 };
-
+                let (arg_tys, payload, is_action) = {
+                    let (a, p, act) = crate::boundary::export_positions(&ty);
+                    (a.into_iter().cloned().collect::<Vec<Ty>>(), p.clone(), act)
+                };
                 let n_args = arg_tys.len();
+                let res_form = self.closed_form(host, &payload, crate::boundary::Dir::Out);
+                // The result crosses mata-ll→Lua by its form's marshal
+                // descriptor — the one an import argument of the type gets,
+                // so e.g. an empty list is a fresh {} and a `Nothing` nil
+                // wherever they stand. A form without a descriptor (a
+                // scalar, a (), an opaque host value) is the value itself,
+                // forced: the host must never see a thunk, and an opaque
+                // value handed back is the host's own object, not a copy.
+                let res_return = |slf: &Self| match slf.marshal_desc(&res_form) {
+                    Some(desc) => Stmt::Return(Expr::call_named(
+                        "__mll_arg_marshal",
+                        vec![Expr::name("__result"), Expr::raw(desc)],
+                    )),
+                    None => Stmt::Return(Expr::force(Expr::name("__result"))),
+                };
 
                 // The export's TYPE decides its emitted form:
                 //   * arrow type            → a calling wrapper (below).
                 //   * IO / LuaIO action     → a calling wrapper that PERFORMS
                 //                             the action when the host calls it.
                 //   * anything else (a pure value: scalar, tuple, record/
-                //     LuaDict, ADT, Maybe, finite list, …) → the FORCED VALUE
+                //     LuaDict, Maybe, finite list, …) → the FORCED VALUE
                 //     marshalled directly, with NO call — `exports.foo = 123`,
                 //     a record as a keyed table, a tuple as a positional table.
                 //
@@ -610,45 +623,18 @@ impl CodeGen {
                 // wrapper emits `__force(fn_ref)(args)`, and for a value
                 // `__force(fn_ref)` is the value itself (e.g. the number 123),
                 // so calling it raises "attempt to call a number/table value".
-                // We branch on the actual type after recognising IO/LuaIO — a
-                // nullary pure value and a nullary IO action are both "0 args"
-                // but marshal differently. A value reuses the EXACT same
-                // result-marshalling contract a function's *return value* uses
-                // (`__mll_arg_marshal` + type descriptor, or the deep-force
-                // `__mll_to_lua` fallback for descriptor-less types), so a value
-                // export supports precisely the types a function result does.
-                // As with a function result, a lazy/infinite structure cannot
-                // cross the strict Lua boundary — that is the inherent one-way
-                // boundary property, not a case to detect or reject.
-                let is_action = matches!(
-                    res_ty.as_ref(),
-                    Some(Ty::IO(_)) | Some(Ty::LuaIO(_, _))
-                );
-                if n_args == 0 && res_ty.is_some() && !is_action {
+                // A value reuses the EXACT result-marshalling contract a
+                // function's *return value* uses, so a value export supports
+                // precisely the types a function result does. As with a
+                // function result, a lazy/infinite structure cannot cross the
+                // strict Lua boundary — that is the inherent one-way boundary
+                // property, not a case to detect or reject.
+                if n_args == 0 && !is_action {
                     let fn_ref = self.lua_ref(&sname);
-                    let res_marshal = res_ty.as_ref()
-                        .and_then(|t| self.ffi_arg_marshal_desc(t, &mut Vec::new()));
-                    let mut body = vec![Stmt::Local(
-                        vec!["__result".into()],
-                        Some(Expr::force(Expr::name(fn_ref))),
-                    )];
-                    match res_marshal {
-                        Some(desc) => {
-                            // Same contract as a function result: the descriptor
-                            // decides what a nil representation means — an empty
-                            // list becomes a fresh {}, Nothing stays nil.
-                            body.push(Stmt::Return(Expr::call_named(
-                                "__mll_arg_marshal",
-                                vec![Expr::name("__result"), Expr::raw(desc)],
-                            )));
-                        }
-                        None => {
-                            body.push(Stmt::Return(Expr::call_named(
-                                "__mll_to_lua",
-                                vec![Expr::name("__result")],
-                            )));
-                        }
-                    }
+                    let body = vec![
+                        Stmt::Local(vec!["__result".into()], Some(Expr::force(Expr::name(fn_ref)))),
+                        res_return(self),
+                    ];
                     entries.push((
                         sanitize_name(host),
                         Expr::call(
@@ -660,93 +646,72 @@ impl CodeGen {
                 }
 
                 let params: Vec<String> = (0..n_args).map(|i| format!("a{}", i + 1)).collect();
-                let wrapper_params: Vec<String> =
-                    if n_args > 0 { params.clone() } else { vec!["...".into()] };
-
                 let mut body = Vec::new();
 
-                // Type-directed argument conversion: every host-supplied
-                // argument crosses the Lua→mata-ll boundary here and is
-                // decoded by its declared type with the same descriptors an
-                // FFI result uses — a `Maybe` gets its tagged wrapper, a
-                // list becomes a cons list at every depth, structure nested
-                // inside tuples/records/maps is decoded in place, and shape
-                // mismatches fail with a localized error instead of
-                // corrupting silently.
-                for (i, ty) in arg_tys.iter().enumerate() {
+                // Every host-supplied argument crosses the Lua→mata-ll
+                // boundary here and is decoded by the descriptor of its
+                // form — the one an FFI result of the type gets: a `Maybe`
+                // gets its tagged wrapper, a list becomes a cons list at
+                // every depth, structure nested inside tuples/records/maps
+                // is decoded in place, and shape mismatches fail with a
+                // localized error instead of corrupting silently.
+                for (i, aty) in arg_tys.iter().enumerate() {
                     let arg = params[i].clone();
-                    if matches!(ty, Ty::Arrow(..)) {
-                        // A host callback: mata-ll code will call it, so its
-                        // arguments cross mata-ll→Lua (marshalled by their
-                        // declared types) and its result crosses Lua→mata-ll
-                        // (decoded by the declared result type).
-                        let (cb_args, cb_ret) = ty.peel_arrows();
-                        let out_descs: Vec<String> = cb_args.iter()
-                            .map(|t| {
-                                if matches!(t, Ty::Arrow(..)) {
-                                    // A nested mata-ll function handed to the
-                                    // host callback: wrap it for positional
-                                    // Lua calls (deep-force convention).
-                                    "false".to_string()
-                                } else {
-                                    self.ffi_arg_marshal_desc(t, &mut Vec::new())
-                                        .unwrap_or_else(|| "false".into())
-                                }
-                            })
-                            .collect();
-                        // The callback is a host function mata-ll calls:
-                        // its result is received by the decision every
-                        // host call's result is (`ffi_result`), counted by
-                        // the callback's declared result type — an
-                        // export's signature is monomorphic, so the type
-                        // here IS the declaration.
-                        let produced = Self::ffi_payload(cb_ret);
-                        let root = format!(
-                            "in the result of a callback passed to the exported function '{}'",
-                            host
-                        );
-                        let [ret_n, ret_desc, root] = self
-                            .ffi_result(produced, HostFn::tuple_arity(produced), root)
-                            .runtime_args();
-                        body.push(Stmt::Raw(format!(
-                            "if type({arg}) == \"function\" then {arg} = __mll_wrap_callback_in({arg}, {}, {{{}}}, {}, {}, {}) end",
-                            cb_args.len(), out_descs.join(", "), ret_n, ret_desc, root)));
-                    } else if let Some((desc, _)) =
-                        self.ffi_decode_desc_inner(ty, &mut Vec::new(), None)
-                    {
-                        let root = format!(
-                            "in argument {} of the exported function '{}'",
-                            i + 1, host
-                        );
-                        body.push(Stmt::Assign(
-                            arg.clone(),
-                            Expr::call_named(
-                                "__mll_ffi_decode",
-                                vec![
-                                    Expr::raw(desc),
-                                    Expr::name(arg),
-                                    Expr::raw(format!("{:?}", root)),
-                                    Expr::raw("\"argument\""),
-                                ],
-                            ),
-                        ));
+                    let env = self.boundary.clone();
+                    let form = match crate::boundary::Cx::closed(&env).export_arg(aty) {
+                        Ok(f) => f,
+                        Err(_) => crate::boundary::ArgForm::Value(self.boundary_ice(host, aty)),
+                    };
+                    match form {
+                        crate::boundary::ArgForm::Callback(cb) => {
+                            // A host callback: mata-ll code will call it, so
+                            // its arguments cross mata-ll→Lua (marshalled by
+                            // their forms) and its result crosses Lua→mata-ll,
+                            // received by the decision every host call's
+                            // result is (`ffi_result`), counted by the
+                            // callback's declared result type.
+                            let out_descs: Vec<String> = cb.args.iter()
+                                .map(|f| self.marshal_desc(f).unwrap_or_else(|| "false".into()))
+                                .collect();
+                            let root = format!(
+                                "in the result of a callback passed to the exported function '{}'",
+                                host
+                            );
+                            let [ret_n, ret_desc, root] = self
+                                .ffi_result(&cb.ret, cb.ret_tuple, root)
+                                .runtime_args();
+                            body.push(Stmt::Raw(format!(
+                                "if type({arg}) == \"function\" then {arg} = __mll_wrap_callback_in({arg}, {}, {{{}}}, {}, {}, {}) end",
+                                cb.args.len(), out_descs.join(", "), ret_n, ret_desc, root)));
+                        }
+                        crate::boundary::ArgForm::Value(form) | crate::boundary::ArgForm::Optional(form) => {
+                            if let Some((desc, _)) = self.decode_desc(&form, None) {
+                                let root = format!(
+                                    "in argument {} of the exported function '{}'",
+                                    i + 1, host
+                                );
+                                body.push(Stmt::Assign(
+                                    arg.clone(),
+                                    Expr::call_named(
+                                        "__mll_ffi_decode",
+                                        vec![
+                                            Expr::raw(desc),
+                                            Expr::name(arg),
+                                            Expr::raw(format!("{:?}", root)),
+                                            Expr::raw("\"argument\""),
+                                        ],
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
 
-                if n_args == 0 {
-                    // Fallback for exports without type info
-                    body.push(Stmt::Raw("local args = {n = select('#', ...), ...}".into()));
-                    body.push(Stmt::Raw(
-                        "for i = 1, args.n do args[i] = __lua_to_mll(args[i]) end".into(),
-                    ));
-                }
-
                 let fn_ref = self.lua_ref(&sname);
-                let call_args: Vec<Expr> = if n_args > 0 {
-                    params.iter().map(|p| Expr::name(p.clone())).collect()
-                } else {
-                    vec![Expr::raw("__unpack(args, 1, args.n)")]
-                };
+                let call_args: Vec<Expr> = params.iter().map(|p| Expr::name(p.clone())).collect();
+                // The export's function is called with exactly its declared
+                // arguments — none for an action export without parameters,
+                // whose wrapper takes and ignores whatever the host passes.
                 body.push(Stmt::Local(
                     vec!["__result".into()],
                     Some(Expr::call(Expr::force(Expr::name(fn_ref)), call_args)),
@@ -758,50 +723,16 @@ impl CodeGen {
                 // pending box (a body ending in `pure e` hands back its result
                 // boxed, and the marshalling below must see the value). The
                 // type decides, not the value's Lua type: a pure result is
-                // never run. Without type information (the vararg fallback)
-                // the result is run as an action, as before: the runner calls a
-                // closure and passes any other value through.
-                if is_action || res_ty.is_none() {
+                // never run.
+                if is_action {
                     body.push(Stmt::Assign(
                         "__result".into(),
                         Expr::call_named("__mll_run", vec![Expr::name("__result")]),
                     ));
                 }
-                // Type-directed result conversion (mata-ll→Lua): the same
-                // marshal descriptors an FFI argument of this type would get,
-                // so e.g. interior Nothings in a [Maybe a] keep their
-                // positions. Types without a descriptor (scalars, plain ADTs,
-                // opaque values) keep the legacy deep-force conversion.
-                let res_marshal = res_ty.as_ref().and_then(|t| {
-                    let produced = match t {
-                        Ty::IO(a) | Ty::LuaIO(_, a) => a.as_ref(),
-                        other => other,
-                    };
-                    self.ffi_arg_marshal_desc(produced, &mut Vec::new())
-                });
-                match res_marshal {
-                    Some(desc) => {
-                        // The descriptor decides what a nil representation means
-                        // at the boundary: an empty list becomes a fresh {} (the
-                        // same conversion the FFI *argument* edge performs, so
-                        // hosts can ipairs a list result without a nil check),
-                        // Nothing stays nil, and a nil-guarded record/hashmap
-                        // stays nil. There must be NO blanket top-level nil
-                        // short-circuit here — it would collapse an empty list
-                        // result to nil while the same list one level deeper
-                        // (a `Just []`, a record field) marshals to {}.
-                        body.push(Stmt::Return(Expr::call_named(
-                            "__mll_arg_marshal",
-                            vec![Expr::name("__result"), Expr::raw(desc)],
-                        )));
-                    }
-                    None => {
-                        body.push(Stmt::Return(Expr::call_named(
-                            "__mll_to_lua",
-                            vec![Expr::name("__result")],
-                        )));
-                    }
-                }
+                body.push(res_return(self));
+                let wrapper_params: Vec<String> =
+                    if n_args > 0 { params.clone() } else { vec!["...".into()] };
                 entries.push((
                     sanitize_name(host),
                     Expr::Func(wrapper_params, FuncBody::Block(Block(body))),

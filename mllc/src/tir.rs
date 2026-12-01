@@ -40,6 +40,12 @@ pub struct TModule {
     /// Codegen's result-WHNF gate consults this; keying it on the
     /// constructor list silently mis-claimed WHNF for such newtypes.
     pub newtype_types: Vec<String>,
+    /// The named types as the FFI boundary reads them (boundary.rs): what
+    /// each newtype wraps, the keys and field types of each `LuaDict`
+    /// record, which types are string enums. Built once by the typechecker,
+    /// which validates every boundary signature against it; codegen renders
+    /// the conversions from the same table.
+    pub boundary: std::rc::Rc<crate::boundary::BoundaryTypes>,
     /// TIR pass-order witnesses: each pass records itself here and
     /// debug_asserts its prerequisite ran (the dependency order
     /// compile_impl's pipeline comment states — mono, fold, split, dce; the
@@ -361,8 +367,8 @@ impl TExpr {
                 updates: updates.into_iter().map(|(n, i, e)| (n, i, f(e))).collect(),
                 num_fields,
             },
-            TExprKind::OutgoingCallback { callee, arity, run_io } => {
-                TExprKind::OutgoingCallback { callee: Box::new(f(*callee)), arity, run_io }
+            TExprKind::OutgoingCallback { callee, arity, run_io, sig, index } => {
+                TExprKind::OutgoingCallback { callee: Box::new(f(*callee)), arity, run_io, sig, index }
             }
             TExprKind::FfiMaybeArg { value } => {
                 TExprKind::FfiMaybeArg { value: Box::new(f(*value)) }
@@ -735,10 +741,15 @@ impl TClause {
 /// from the monomorphized type of a use: a declared type VARIABLE
 /// instantiated at a tuple (the threaded state of a fold-style host
 /// function) is one value the host holds and hands back, not n of them.
+///
+/// `sig` is the import's declared signature (boundary.rs): the boundary
+/// form of every argument and of the result is computed from it at each
+/// use, instantiated at the use's types.
 #[derive(Debug, Clone)]
 pub struct HostFn {
     pub name: String,
     pub tuple: Option<usize>,
+    pub sig: std::rc::Rc<crate::boundary::ImportSig>,
 }
 
 impl HostFn {
@@ -746,8 +757,8 @@ impl HostFn {
     /// `payload` — the declared result with its effect and convention
     /// wrappers already peeled by the caller (`IO`, the `Either String _`
     /// of a guarded form, the list of an iterator).
-    pub fn declared(name: &str, payload: &Ty) -> Self {
-        HostFn { name: name.to_string(), tuple: Self::tuple_arity(payload) }
+    pub fn declared(name: &str, sig: std::rc::Rc<crate::boundary::ImportSig>) -> Self {
+        HostFn { name: name.to_string(), tuple: Self::tuple_arity(&sig.payload), sig }
     }
 
     /// How many return values of one host call a declared result consumes
@@ -757,10 +768,7 @@ impl HostFn {
     /// form, a host callback handed to an exported function — asks here,
     /// with the DECLARED type of what the call hands back.
     pub fn tuple_arity(payload: &Ty) -> Option<usize> {
-        match payload {
-            Ty::Tuple(elems) => Some(elems.len()),
-            _ => None,
-        }
+        crate::boundary::tuple_arity(payload)
     }
 }
 
@@ -1006,29 +1014,34 @@ pub enum TExprKind {
     /// An mata-ll callback passed *out* to a Lua FFI function. Lowers to an
     /// n-ary Lua function that uncurries `callee`, marshals each argument and
     /// the result, and (for effectful callbacks) runs the returned action.
-    /// The marshalling itself is TYPE-DIRECTED and derived at codegen time
-    /// from `callee.ty` — which monomorphization has by then instantiated —
-    /// so both boundary directions of a callback (host→callback arguments,
-    /// callback→host result) use exactly the same descriptors as the
-    /// enclosing FFI call's edges. Deriving it earlier (from the declared
-    /// signature, pre-mono) made the two edges disagree for polymorphic
-    /// state instantiated at a structured type: the FFI edge marshalled a
-    /// `[a]`-instantiated accumulator while the callback edge passed it raw.
+    /// The marshalling is the boundary form of the callback's DECLARED
+    /// position (`sig`, `index`), instantiated at `callee.ty` — which
+    /// monomorphization has by then fixed — so both edges of the callback
+    /// (host→callback arguments, callback→host result) and the enclosing
+    /// call's own edges are converted by one description: the threaded
+    /// state, which the declaration names, is untouched on all four, and
+    /// every other position crosses by the type of the use.
     OutgoingCallback {
         callee: Box<TExpr>,
         /// Number of positional arguments the Lua host will pass.
         arity: usize,
         /// The callback returns an action that must be run for its effect.
         run_io: bool,
+        /// The import the callback is an argument of, and which argument:
+        /// the callback's boundary form is that declared position's
+        /// (boundary.rs), instantiated at `callee.ty`.
+        sig: std::rc::Rc<crate::boundary::ImportSig>,
+        index: usize,
     },
     /// An FFI argument whose *declared* type in the FFI signature is `Maybe a`
-    /// — an optional Lua parameter. At the boundary `Just x` unwraps to `x`
+    /// (or a newtype over one) — an optional Lua parameter. At the boundary `Just x` unwraps to `x`
     /// and `Nothing` becomes nil; codegen additionally drops the trailing run
     /// of nil optionals so the Lua callee sees them as genuinely omitted
     /// (arg-count-sensitive hosts like `math.random` distinguish nil from
-    /// absent). The flag is decided from the FFI declaration, not the value's
-    /// monomorphized type, so a polymorphic parameter instantiated at `Maybe`
-    /// is never affected. Only ever appears directly inside a SpecCall arg
+    /// absent). The flag is decided from the FFI declaration
+    /// (`boundary::Cx::import_arg` answering `Optional`), not the value's
+    /// monomorphized type: a type variable instantiated at `Maybe` is a
+    /// value argument. Only ever appears directly inside a SpecCall arg
     /// list built by `generate_ffi_function`.
     FfiMaybeArg {
         value: Box<TExpr>,

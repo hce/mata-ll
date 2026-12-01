@@ -19,10 +19,12 @@
 --   in/callback   a host value received as a mata-ll callback's argument
 --   in/constant   a host value read by name; in/iterator, one per step
 --   echo          out as an argument, back as the result, unchanged by the
---                 host: the identity wherever the label does not say `lost`
--- The `lost` cells pin what a Lua table cannot carry: a value whose host
--- form is nil has no slot as a trailing list element, as a map value or as
--- a Maybe payload. The host is a chunk compiled with the standard `load`;
+--                 host: the identity in every cell
+-- No value is lost on the way (review U12): a value whose host form is nil
+-- keeps its place as a list element, trailing ones included (the array
+-- says its length in `n`), and where a Lua table has no slot for a nil —
+-- a map value, a Maybe payload — the value is `refused` by the marshaller
+-- instead of dropped. The host is a chunk compiled with the standard `load`;
 -- its functions are called as methods of the table it returns. Not
 -- GHC-twinnable (FFI declarations), so the case asserts its own output on
 -- both hosts.
@@ -243,16 +245,21 @@ main = do
     check "out/arg map value: only []" (formMap host (hmFromList [("empty", [])])) "{empty={}}"
     check "out/arg map value: a computed []" (formMap host (hmFromList [("none", filter (\k -> k > one) [one])])) "{none={}}"
     check "out/arg map value: [[]] and [] under Int keys" (formDeep host (hmFromList [(1, [[]]), (2, [])])) "{1={1={}},2={}}"
-    check "out/arg map value: Just [] present, Nothing lost" (formMapMaybe host (hmFromList [("just", Just []), ("none", Nothing)])) "{just={}}"
+    check "out/arg map value: Just [] present" (formMapMaybe host (hmFromList [("just", Just [])])) "{just={}}"
+    nilEntry <- try (putStrLn (formMapMaybe host (hmFromList [("just", Just []), ("none", Nothing)])))
+    check "out/arg map value: a Nothing entry is refused" (mentions "the entry at key the string \"none\" holds a value whose Lua form is nil" "refused" nilEntry) "refused"
     check "out/arg map value: empty map" (formMaps host (hmFromList [("empty", hmFromList []), ("full", hmFromList [("k", one)])])) "{empty={},full={k=1}}"
     check "out/arg top-level: empty map" (formEmptyMap host (hmFromList [])) "{}"
     check "out/arg list element: maps" (formRows host [hmFromList [("empty", [])], hmFromList []]) "{1={empty={}},2={}}"
     check "out/arg every arm at once" (formAll host (everything one)) everythingForm
-    check "out/arg nil form: interior and trailing Nothing" (formHoles host [Just one, Nothing, Just 3, Nothing]) "{1=1,3=3}"
-    check "out/arg nil form: interior and trailing AnyNull" (formAnys host [AnyInt one, AnyNull, AnyString "s", AnyNull]) "{1=1,3=s}"
-    check "out/arg nil form: [(),()]" (formUnits host [(), ()]) "{}"
-    check "out/arg nil form: map of ()" (formUnitMap host (hmFromList [("a", ())])) "{}"
-    check "out/arg nil form: (Just Nothing,Just (Just 1))" (formNestedMaybe host (Just Nothing, Just (Just one))) "{2=1}"
+    check "out/arg nil form: interior and trailing Nothing" (formHoles host [Just one, Nothing, Just 3, Nothing]) "{1=1,3=3,n=4}"
+    check "out/arg nil form: interior and trailing AnyNull" (formAnys host [AnyInt one, AnyNull, AnyString "s", AnyNull]) "{1=1,3=s,n=4}"
+    check "out/arg nil form: [(),()]" (formUnits host [(), ()]) "{n=2}"
+    unitEntry <- try (putStrLn (formUnitMap host (hmFromList [("a", ())])))
+    check "out/arg nil form: a map entry holding () is refused" (mentions "a value of type HashMap String () cannot cross to Lua" "refused" unitEntry) "refused"
+    check "out/arg nil form: (Nothing,Just (Just 1))" (formNestedMaybe host (Nothing, Just (Just one))) "{2=1}"
+    justNothing <- try (putStrLn (formNestedMaybe host (Just Nothing, Just (Just one))))
+    check "out/arg nil form: Just Nothing is refused" (mentions "a value of type Maybe (Maybe Int) cannot cross to Lua" "refused" justNothing) "refused"
     check "out/arg nil form: ()" (argsUnit host ()) "1:nil"
 
     check "out/optional Just []" (argsOptional host (Just [])) "1:{}"
@@ -322,9 +329,14 @@ main = do
     check "echo map value [] under LuaIO" (showMap viaEchoIO) "[(\"empty\",[]),(\"full\",[1,1])]"
     check "echo optional Just []" (show (echoOptional host (Just []))) "Just []"
     check "echo optional Nothing" (show (echoOptional host Nothing)) "Nothing"
-    check "echo interior Nothing, trailing lost" (show (echoHoles host [Just one, Nothing, Just 3, Nothing])) "[Just 1,Nothing,Just 3]"
-    check "echo interior AnyNull, trailing lost" (show (map showAny (echoAnys host [AnyInt one, AnyNull, AnyString "s", AnyNull]))) "[\"i:1\",\"null\",\"s:s\"]"
-    check "echo [(),()] lost" (show (length (echoUnits host [(), ()]))) "0"
-    check "echo map value () lost" (show (hmSize (echoUnitMap host (hmFromList [("a", ())])))) "0"
-    check "echo map value Nothing lost" (show (hmToList (echoMapMaybe host (hmFromList [("just", Just []), ("none", Nothing)])))) "[(\"just\",Just [])]"
-    check "echo Just Nothing lost" (show (echoNestedMaybe host [(Just Nothing, Just (Just one))])) "[(Nothing,Just (Just 1))]"
+    check "echo interior and trailing Nothing" (show (echoHoles host [Just one, Nothing, Just 3, Nothing])) "[Just 1,Nothing,Just 3,Nothing]"
+    check "echo interior and trailing AnyNull" (show (map showAny (echoAnys host [AnyInt one, AnyNull, AnyString "s", AnyNull]))) "[\"i:1\",\"null\",\"s:s\",\"null\"]"
+    check "echo [(),()]" (show (length (echoUnits host [(), ()]))) "2"
+    echoUnitEntry <- try (putStrLn (show (hmSize (echoUnitMap host (hmFromList [("a", ())])))))
+    check "echo map value () is refused" (mentions "a value of type HashMap String () cannot cross to Lua" "refused" echoUnitEntry) "refused"
+    check "echo map value Just []" (show (hmToList (echoMapMaybe host (hmFromList [("just", Just [])])))) "[(\"just\",Just [])]"
+    echoNilEntry <- try (putStrLn (show (hmToList (echoMapMaybe host (hmFromList [("just", Just []), ("none", Nothing)])))))
+    check "echo map value Nothing is refused" (mentions "the entry at key the string \"none\" holds a value whose Lua form is nil" "refused" echoNilEntry) "refused"
+    check "echo (Nothing,Just (Just 1))" (show (echoNestedMaybe host [(Nothing, Just (Just one))])) "[(Nothing,Just (Just 1))]"
+    echoJustNothing <- try (putStrLn (show (echoNestedMaybe host [(Just Nothing, Just (Just one))])))
+    check "echo Just Nothing is refused" (mentions "a value of type Maybe (Maybe Int) cannot cross to Lua" "refused" echoJustNothing) "refused"

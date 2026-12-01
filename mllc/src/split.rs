@@ -411,10 +411,10 @@ fn flatten_expr(e: TExpr, binds: &mut Vec<TLocalDef>, cx: &mut Cx) -> TExpr {
         // A callback lowered out to Lua: recurse into the callee in its own
         // scope but do not hoist it (it carries closure/marshalling structure).
         TExprKind::OutgoingCallback {
-            callee, arity, run_io,
+            callee, arity, run_io, sig, index,
         } => TExprKind::OutgoingCallback {
             callee: Box::new(flatten_scope(*callee, cx)),
-            arity, run_io,
+            arity, run_io, sig, index,
         },
         // An optional FFI argument: recurse but never hoist the wrapper itself
         // — it must stay directly inside its SpecCall argument list.

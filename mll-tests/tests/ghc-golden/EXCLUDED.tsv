@@ -84,6 +84,7 @@ cases/exitvalue_prelude	ExitValue/exit (Lua process control)
 cases/export_module	'export' keyword (Lua module export)
 cases/ffi	FFI declarations
 cases/ffi_action_values	FFI declarations
+cases/ffi_boundary_forms	FFI declarations (every call form, :method and path:method names, callbacks, over a host chunk built with load): what a type is at the Lua boundary has no GHC twin
 cases/ffi_constructed_values	FFI declarations
 cases/ffi_maybe_args	FFI declarations
 cases/ffi_multi_return	LuaPure FFI declarations (math.modf multi-return)

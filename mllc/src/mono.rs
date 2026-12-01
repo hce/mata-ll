@@ -987,6 +987,7 @@ impl Monomorphizer {
             record_accessors: module.record_accessors,
             newtypes: module.newtypes,
             newtype_types: module.newtype_types,
+            boundary: module.boundary,
             passes_run: vec!["mono"],
         }
     }

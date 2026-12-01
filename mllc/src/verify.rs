@@ -278,6 +278,7 @@ mod tests {
             record_accessors: vec![],
             newtypes: vec![],
             newtype_types: vec![],
+            boundary: Default::default(),
             passes_run: vec!["mono"],
         }
     }

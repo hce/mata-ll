@@ -509,7 +509,10 @@ implementations), `kind.rs` (kind inference/checking), `records.rs`
 (what a field label means in construction, patterns, selectors and
 update), `prelude.rs` (registration of the builtin classes, instances
 and primitive schemes), `ffi.rs` (validation of export and FFI import
-signatures), and `usage.rs` (linear-usage checking for `%1` arrows).
+signatures and of every use of a polymorphic import, against the
+boundary form `mllc/src/boundary.rs` computes — the description codegen
+converts by; see the FFI entry under code generation), and `usage.rs`
+(linear-usage checking for `%1` arrows).
 
 ### Representation (`types.rs`)
 - `Ty` (`types.rs`) — types: variables, constructors, applications, etc.
@@ -1337,7 +1340,7 @@ constant folding (§7) can then recognize them.
     host's `__int_to_machine` IS that conversion (its `Int` is a
     double); `read` at `Number` converts integer syntax through it too
     and applies the sign afterwards (`"-0"` → `-0.0`);
-  - the FFI boundary: `ffi_decode_desc_inner` gives a `Number` leaf the
+  - the FFI boundary: `decode_desc` gives a `Number` leaf the
     `num` descriptor (checked and normalized by `__mll_ffi_decode`, and
     written back into a validation-only record/tuple so the host's table
     holds the double); a BARE `Number` result is `(call) * 1.0` inline
@@ -1886,7 +1889,8 @@ Responsibilities beyond the obvious translation:
   **A host result has one path, shared by every call form** (SPEC "FFI
   results: one rule for every call form"). The typechecker records with
   each import the declared result count of ONE call (`HostFn::tuple` in
-  tir.rs, computed by `HostFn::declared` over `ffi_call_payload`: the
+  tir.rs, computed by `HostFn::declared` over the payload
+  `boundary::call_payload` gives: the
   result under its `IO`, the `a` of a guarded form's `Either String a`,
   the element of an iterator's list) — `Some(n)` for a top-level n-tuple,
   which is Lua's multiple return values. It is taken from the declaration
@@ -1894,10 +1898,10 @@ Responsibilities beyond the obvious translation:
   threaded state) is one opaque value. The six host-call `SpecKind`s
   (`Host`, `Io`, `Try`, `Pcall`, `IoPcall`, `Iter`) all carry that
   `HostFn`; there is no separate tuple-returning kind. In codegen,
-  `ffi_result(payload, tuple, root)` (codegen/ffi.rs) is the only place a
-  result's shape is decided: take n values or one, then the payload
-  type's decode descriptor (`ffi_decode_desc_inner`; `None` for a scalar
-  or opaque value). The decision has two renderings and no third:
+  `ffi_result(form, tuple, root)` (codegen/ffi.rs) is the only place a
+  result's shape is decided: take n values or one, then the decode
+  descriptor of the payload's boundary form (`decode_desc`; `None` for a
+  scalar or opaque value). The decision has two renderings and no third:
   - inline, where the compiled code holds the host value
     (`ffi_result_inline`, as an expression `ffi_result_ast` or an action
     closure `ffi_result_action_ast`): `LuaPure` and `LuaIO` in value and
@@ -1919,37 +1923,112 @@ Responsibilities beyond the obvious translation:
   method-spelled tuple result emitting `:find(…)` with no receiver, and
   the guarded wrappers keeping one return value were three arms that had
   each re-derived this decision and missed a case.
+  **What crosses how is decided once, in `boundary.rs`.** A type's
+  *boundary form* (`boundary::Form`) is the one description of it at the
+  Lua boundary: a scalar, `()`, a raw value (`LuaUserData`, a `LuaDict`
+  string enum), the threaded state, a list (with `packed` when its
+  element can be `nil` for the host), a tuple, a `Maybe` (with
+  `nil_payload`), a map (with `nil_value`), a record, `Any`, and for a
+  recursive named type a `Knot` whose body refers back to it with
+  `Back`. `Cx::form(ty, dir)` computes it or returns the `Reject` (the
+  culprit sub-type, the direction, and a `Why`); the position functions
+  around it (`import_arg`, `import_result`, `export_arg`,
+  `export_result`) decide what a direct argument IS — a callback, an
+  optional parameter, a value — on the declared type with the newtypes
+  at its top peeled (`Cx::peel`), and hand back an `ArgForm` or a
+  `Fault`. A newtype is its field's form under its own name; `nil_form`
+  says which types can be `nil` on the host side (`()`, `Maybe`, `Any`,
+  the state, a newtype over one). The named types come from one table,
+  `BoundaryTypes` (each newtype's field, each `LuaDict` record's keys
+  and field types, the string enums), built once by the typechecker
+  (`Checker::boundary_types`, before the first boundary signature is
+  read) and carried on `TModule::boundary`.
+  Three parties ask that one function and nothing else inspects a type
+  for the boundary:
+  - the DECLARATION check (typechecker/ffi.rs: `validate_export_types`,
+    `validate_ffi_import_types`) reports each `Fault` as the diagnostic
+    — binder, position, type, direction, and a `note:` chosen by the
+    `Why` (`export_ffi_note`);
+  - the USE check (`check_boundary_uses`, run in `compile_impl` after
+    DCE, like mono's reachability-deferred diagnoses) walks every host
+    call that survived and asks again with the import's declared
+    positions instantiated at the call's monomorphized types
+    (`ImportSig::arg_at_use` / `result_at_use`): an import's callback
+    may mention type variables other than the state, each use picks
+    their types, and a use at a type without a form is rejected here;
+  - CODEGEN (codegen/ffi.rs) asks a third time and renders the `Form`
+    as descriptor text: `marshal_desc` (outward, read by
+    `__mll_arg_marshal`) and `decode_desc` / `decode_child` (inward,
+    read by `__mll_ffi_decode`) are two printings of one structure, so
+    the directions cannot descend into different containers. A missing
+    form at this stage is `boundary_ice`, an internal error.
+  The declaration travels with the call: every host-call `SpecKind`
+  carries `HostFn::sig`, an `Rc<boundary::ImportSig>` (declared argument
+  types, the declared payload of one call, the state variable, the
+  deferred variables), and an `OutgoingCallback` node carries the same
+  `sig` and its argument index. The form of a position at a use is the
+  DECLARED position under the substitution read off the use's type
+  (`ImportSig::instantiation`, which leaves the state out) — which is
+  what keeps the threaded state `Kind::State` (no descriptor on any of
+  its four edges; it is forced and otherwise untouched) whatever type a
+  use instantiates it at, and what makes the host's arity the
+  declaration's. An explicit quantifier on an import is peeled where the
+  signature is collected (`collect_signatures`), so the generated
+  wrapper sees its arrows.
+  **Recursive types.** A descriptor that contains itself cannot be
+  written inline, so a `Knot` is registered once per direction in the
+  module's descriptor table (`CodeGen::ffi_knots`; the index is reserved
+  before the body is rendered) and emitted as `__mll_fd[N] = {…}`
+  between the prelude and the body (`ffi_desc_defs`, next to the biglit
+  table and part of the prelude scan input). Every occurrence — outside
+  and inside the type — is `{k="ref",i=N}`; the runtime resolves it when
+  a value is converted. The decoder's `ref` arm is also where a cyclic
+  HOST table is caught: it keeps the tables the current decode is inside
+  of (`path`, allocated on the first recursive record) and raises when
+  it meets one again.
+  **Host names.** `HostName::parse` (codegen/ffi.rs) is the one reading
+  of a declared host name — a path, `:method` (a method of argument 0),
+  `path:method` — and both spellings of a call go through it: the call
+  the compiled code makes itself (`ffi_call_ast`) and the callee handed
+  to a runtime helper (`host_callee_ast`, used by `runtime_host_call_ast`
+  for `__mll_pcall` and `__mll_iter`: a method is `__recv.m` with
+  `__recv` bound once and passed first).
   **`nil` has one convention, decided by the declared type** (SPEC "`nil`
   at the FFI boundary: one convention"). Inside mata-ll `nil` is the
   empty list, `Nothing` and `()` at once, so nothing at the boundary may
-  decide on `x == nil`; the type's descriptor decides. `ffi_nil_form(ty)`
-  (codegen/ffi.rs, exhaustive over `FfiShape`) is the statement of which
-  types have `nil` as a host form: `Maybe`, `Any`, `()` — and no other:
-  a list is `{}` when empty, a map `{}` when empty. The runtime's two
-  halves follow it:
+  decide on `x == nil`; the type's descriptor decides. The runtime's two
+  halves follow the form's flags:
   - `__mll_arg_marshal` (outward: import arguments, optional arguments,
     export results/values/action results, the result of a mata-ll
     callback, the arguments of a host callback) hands EVERY nested value
     to the descriptor of its position — list element, tuple slot, record
     field, `Maybe` payload, map value — whether or not the value is
     `nil`-represented, so only the `maybe` and `any` arms (and a
-    descriptor-less `()`) ever produce a `nil`. The map arm unboxes the
-    store's `__mll_hm_nilv` sentinel (a nil-represented value stored
-    under a scalar key) and then asks the value descriptor like every
-    other arm; it used to test `x ~= nil` first, which sent an empty-list
-    value out as `t[k] = nil` — no key.
+    descriptor-less `()`) ever produce a `nil`. A list descriptor with
+    `h=true` (`packed`) writes the array's length into `n`, so a `nil`
+    element keeps its place at the end too. A `maybe`/`just` or
+    `hashmap` descriptor with `x="<type>"` (`nil_payload`, `nil_value`)
+    refuses a `Just` whose payload, or an entry whose value, came out
+    `nil`: such a value has no host form there, and the error names the
+    type (and the key).
   - `__mll_ffi_decode` (inward) reads a host `nil` as `Nothing`/`AnyNull`
     at those types, as `[]` at a list, and refuses it at a map, a tuple,
-    a checkable record and a checked scalar. A list descriptor carries
-    `h=true` when `ffi_nil_form` holds of its element type: such an array
-    can have holes, and the decoder then takes its length from the
-    largest integer key instead of `#`. That flag used to be the
-    runtime's own test for a `maybe` element, which missed `Any`: an
-    interior `AnyNull` truncated the list on the way back in.
-  The untyped walker `__mll_to_lua` serves only descriptor-less types (a
-  scalar, a `()`, an opaque value); it has no type to ask, so a `nil`
-  stays `nil` there. Pinned by `cases/ffi_nil_convention` (both hosts)
-  and `ffi_export_empty_list_is_an_array_in_every_position`.
+    a checkable record and a checked scalar. A list with `h=true` takes
+    its length from the array's `n` field, or its largest integer key
+    when it has none. Every other list must be a sequence: `#` gives a
+    border, each element read is tested against `nil`, and one
+    allocation-free pass over the keys looks for an integer key past the
+    border; either finding is `__mll_ffi_hole`, which names the first
+    hole by a walk from index 1 — the same index on LuaJIT and PUC Lua,
+    which disagree about `#` of such a table.
+  There is no untyped conversion left: an export result or callback
+  result without a descriptor (a scalar, a `()`, an opaque value) is
+  forced and returned as it is, so a host object handed back is the
+  host's object. Pinned by `cases/ffi_boundary_forms` and
+  `cases/ffi_nil_convention` (both hosts),
+  `ffi_export_recursive_and_newtype_forms`,
+  `ffi_export_empty_list_is_an_array_in_every_position` and the
+  `compile_errors` tests named `ffi_*`.
 - **IO:** an action-typed expression in a value position compiles to an
   action value and performs nothing; a runner (`__mll_run`,
   `__mll_run_tail`) performs it. A single-clause IO function is emitted as

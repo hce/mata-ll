@@ -4036,7 +4036,7 @@ impl Checker {
 
     /// Generate a TIR function for an FFI declaration.
     /// The function body calls the named Lua function directly.
-    pub(super) fn generate_ffi_function(&mut self, name: &str, lua_name: &str, ffi_kind: FfiKind, ty: &Ty) -> TFunction {
+    pub(super) fn generate_ffi_function(&mut self, name: &str, lua_name: &str, ffi_kind: FfiKind, ty: &Ty, sig: std::rc::Rc<crate::boundary::ImportSig>) -> TFunction {
         // Count argument types from the function type
         let mut arg_types = Vec::new();
         let mut current = ty.clone();
@@ -4096,30 +4096,42 @@ impl Checker {
         // SPEC "Optional parameters"): it is marked with FfiMaybeArg so codegen
         // unwraps `Just x` to `x`, passes `Nothing` as nil, and truly omits the
         // trailing run of nil optionals from the call. The mark is decided
-        // here, from the declared signature, so a *polymorphic* FFI parameter
-        // later instantiated at `Maybe` keeps its raw-value behavior. The
+        // here, from the declared signature: a type variable that a use
+        // instantiates at `Maybe` is a value argument, a structural Maybe
+        // (`Just x` the bare x, `Nothing` an explicit nil). The
         // receiver of a method-call FFI (arg 0 of a `:method` name) is never
         // optional — there is no call without a receiver.
+        //
+        // What an argument IS — a callback, an optional parameter, a value —
+        // is the answer of `boundary::Cx::import_arg` for its declared
+        // type, the function that validated the declaration and that
+        // codegen converts the argument by: a newtype is its field at the
+        // boundary, so a newtype over a function is the callback and a
+        // newtype over a `Maybe` the optional parameter. An argument the
+        // declaration check rejected (reported there) is left a plain
+        // value.
         let is_method_call = lua_name.starts_with(':');
+        let env = self.boundary.clone();
+        let cx = crate::boundary::Cx::declaration(&env, &sig);
         let call_args: Vec<TExpr> = params.iter().enumerate()
             .map(|(i, (n, t))| {
                 let var = TExpr::new(TExprKind::Var(n.clone()), t.clone());
-                if matches!(t, Ty::Arrow(..)) {
-                    let (arity, run_io) = outgoing_cb_flags(t);
-                    TExpr::new(
+                match cx.import_arg(t, &Subst::empty(), is_method_call && i == 0) {
+                    Ok(crate::boundary::ArgForm::Callback(cb)) => TExpr::new(
                         TExprKind::OutgoingCallback {
                             callee: Box::new(var),
-                            arity, run_io,
+                            arity: cb.args.len(),
+                            run_io: cb.run_io,
+                            sig: sig.clone(),
+                            index: i,
                         },
                         t.clone(),
-                    )
-                } else if is_maybe_ty(t) && !(is_method_call && i == 0) {
-                    TExpr::new(
+                    ),
+                    Ok(crate::boundary::ArgForm::Optional(_)) => TExpr::new(
                         TExprKind::FfiMaybeArg { value: Box::new(var) },
                         t.clone(),
-                    )
-                } else {
-                    var
+                    ),
+                    Ok(crate::boundary::ArgForm::Value(_)) | Err(_) => var,
                 }
             })
             .collect();
@@ -4130,7 +4142,7 @@ impl Checker {
         // how many of the call's return values the result consumes: a
         // top-level tuple is Lua's multi-value return, under EVERY form.
         // Decided once, here, from the declaration (see `HostFn`).
-        let host = HostFn::declared(lua_name, super::ffi::ffi_call_payload(ffi_kind, &ret_ty));
+        let host = HostFn::declared(lua_name, sig);
 
         let specialized = match ffi_kind {
             FfiKind::Iterator => SpecKind::Iter(host),
@@ -4238,18 +4250,27 @@ impl Checker {
     /// allowed without further checks.
     pub(super) fn validate_ffi_callbacks(&mut self, name: &str, ty: &Ty) {
         let ctx = || format!("FFI declaration of '{}'", name);
+        let (arg_tys, ret) = ty.peel_arrows();
+        // A callback is an argument that is a function at the boundary: a
+        // function type, or a newtype over one (a newtype is its field
+        // there — `boundary::Cx::peel`, the peel that makes the argument a
+        // callback everywhere else).
+        let env = self.boundary.clone();
+        let callbacks: Vec<Ty> = arg_tys.iter()
+            .map(|t| crate::boundary::Cx::closed(&env).peel(t))
+            .filter(|t| matches!(t, Ty::Arrow(..)))
+            .collect();
         let mut err = |msg: String| {
             self.errors.push(Diagnostic::in_context(DiagnosticKind::Other(msg), ctx()));
         };
 
-        let (arg_tys, ret) = ty.peel_arrows();
         // The FFI's value-return type (peel an IO/LuaIO effect wrapper).
         let ffi_value_ret = match ret {
             Ty::IO(inner) | Ty::LuaIO(_, inner) => inner.as_ref(),
             other => other,
         };
 
-        for cb in arg_tys.iter().filter(|t| matches!(t, Ty::Arrow(..))) {
+        for cb in &callbacks {
             if callback_value_vars(cb).is_empty() {
                 continue; // concrete callback: no opaque state to keep sound
             }

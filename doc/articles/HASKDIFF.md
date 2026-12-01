@@ -1764,14 +1764,25 @@ the checker does not see:
 - **FFI exports must use marshallable types — like GHC.** mata-ll rejects
   an `export` whose signature crosses the Lua boundary with a type that
   has no marshalling: a polymorphic type variable, a class-constrained
-  type, a region-scoped `ST` handle, or an `IO`/`LuaIO` action in
-  argument position (see CAVEATS). This mirrors GHC, whose `foreign
+  type, a region-scoped `ST` handle, or an `IO`/`LuaIO` action anywhere
+  but as the export's own result (see CAVEATS). This mirrors GHC, whose `foreign
   export` likewise admits only marshallable (FFI/`Storable`) types and
   rejects polymorphic or class-constrained foreign signatures; the
   concrete allowed set differs (mata-ll marshals lists, tuples, `Maybe`,
-  maps and `LuaDict` records structurally, where GHC would require `Storable`
+  maps, newtypes and — at every depth — recursive `LuaDict` records
+  structurally, where GHC would require `Storable`
   wrappers), but the principle — no polymorphism, no dictionaries, no
-  unrepresentable handles across the boundary — is the same.
+  unrepresentable handles across the boundary — is the same. Two
+  mata-ll-only points on the IMPORT side, where GHC's `foreign import`
+  admits a type variable only under `Ptr`/`FunPtr`/`StablePtr`: an
+  import that takes a callback may thread ONE opaque state variable
+  through the host (the fold pattern; the value crosses untouched), and
+  a callback's other type variables stand for the type each use picks,
+  the value crossing by that type's form — every use is checked, and a
+  use at a type with no form is rejected there. And where a value has
+  no host form in its position (a `Nothing` as a map value, `Just
+  Nothing`), mata-ll refuses the value at run time when it is handed
+  out; it does not drop it (SPEC, "`nil` at the FFI boundary").
 - **Unannotated `let`/`where` that is never forced charges zero uses
   (accept direction, operationally sound).** GHC's typing rule for an
   unannotated `let`/`where` charges its right-hand side unconditionally,

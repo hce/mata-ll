@@ -9,7 +9,7 @@ local __thunk_mt = {}
 local __mll_getmt = getmetatable
 local __cons_mt = {}
 -- Tags a `Just` wrapper (see the Maybe constructor below); declared here so the
--- generic `show`/`__mll_to_lua` can identify it as an upvalue.
+-- generic `show` and the FFI marshallers can identify it as an upvalue.
 local __just_mt = {}
 -- Boxes a nil-REPRESENTED value (Nothing, [], ()) stored under a scalar
 -- HashMap key: `t[k] = nil` is Lua's delete, so writing the raw value would
@@ -20,8 +20,8 @@ local __just_mt = {}
 -- the host boundary.
 local __mll_hm_nilv = {}
 -- Tags a SCALAR-key HashMap handle (the structural-key flavor carries
--- __mll_hme_mt instead). Declared this early so the generic __mll_to_lua
--- walker can recognize a map handle — a handle's field names would
+-- __mll_hme_mt instead). Declared this early so the FFI marshaller
+-- can recognize a map handle — a handle's field names would
 -- otherwise be mistaken for a LuaDict record's.
 local __mll_hm_mt = {}
 -- Its structural-key sibling (see the HashMap runtime below).
@@ -363,7 +363,25 @@ end
 -- arithmetic on nil) deep in user code. Records/tuples with `rb=false` are
 -- validation-only: the host's own table is returned, keeping its metatable
 -- and undeclared fields.
-local function __mll_ffi_decode(desc, v, root, dir)
+-- The module's FFI descriptor table: the descriptors of RECURSIVE types
+-- (a tree whose nodes hold a list of trees). Such a descriptor contains
+-- itself, so it cannot be written inline at its use: the compiler assigns
+-- it here once (`__mll_fd[N] = {...}`, after this prelude) and every
+-- occurrence — at a boundary position and inside the descriptor itself — is
+-- the reference {k="ref",i=N}, resolved when a value is converted.
+local __mll_fd = {}
+-- Raise the error for a host array that is not a sequence: a nil stands
+-- before a later element. Names the first such index, found here by a walk
+-- from 1 — the same index on every host, where `#` may stop at any border.
+local function __mll_ffi_hole(desc, v, root, dir)
+    local i = 1
+    while v[i] ~= nil do i = i + 1 end
+    __mll_ffi_mismatch(desc, v, root,
+        "the array has no value at index " .. i .. " but holds one after it; " ..
+        "a hole is not an element of this list (declare the element type as a Maybe " ..
+        "if an element may be absent)", dir)
+end
+local function __mll_ffi_decode(desc, v, root, dir, path)
     if not desc then return v end
     -- A thunk is a value only mata-ll itself can create (__thunk_mt is a local
     -- upvalue the host cannot reach), so meeting one here means a mata-ll
@@ -374,7 +392,25 @@ local function __mll_ffi_decode(desc, v, root, dir)
     -- errors and destroy the laziness the program may rely on.
     if getmetatable(v) == __thunk_mt then return v end
     local k = desc.k
-    if k == "num" then
+    if k == "ref" then
+        -- A recursive type: decode by its registered descriptor. `path`
+        -- holds the host tables this decode is inside of, so a host table
+        -- that contains itself is reported instead of descended forever
+        -- (a value of a recursive type is finite; a table met again on
+        -- another branch is not a cycle and decodes twice).
+        if type(v) == "table" then
+            path = path or {}
+            if path[v] then
+                __mll_ffi_mismatch(desc, v, root,
+                    "the table contains itself; a cyclic host table is not a value of a recursive type", dir)
+            end
+            path[v] = true
+            local r = __mll_ffi_decode(__mll_fd[desc.i], v, root, dir, path)
+            path[v] = nil
+            return r
+        end
+        return __mll_ffi_decode(__mll_fd[desc.i], v, root, dir, path)
+    elseif k == "num" then
         -- A `Number` leaf (inside a structure, a LuaTry/LuaCatch payload, an
         -- exported function's argument, an iterator element). A Number is
         -- an IEEE double on every host, and a host hands numbers over in
@@ -404,18 +440,49 @@ local function __mll_ffi_decode(desc, v, root, dir)
         local n = #v
         if desc.h then
             -- `h`: the element type is one whose host form can be nil (a
-            -- Maybe's Nothing, an Any's AnyNull, a () — the compiler's
-            -- ffi_nil_form, the same set the marshaller writes as nil), so
-            -- the array may have holes, and `#` is not defined past a hole:
-            -- scan for the maximal integer key so interior nils keep their
-            -- positions instead of truncating the list at the first hole.
-            -- (A TRAILING nil has no key in a Lua table at all and cannot
-            -- be recovered — the inherent nil limitation, same as the
-            -- argument direction.)
-            for key in pairs(v) do
-                if type(key) == "number" and key > n and key % 1 == 0 then
-                    n = key
+            -- Maybe's Nothing, an Any's AnyNull, a ()), so a nil is an
+            -- ELEMENT here and `#` — undefined past a nil — is not the
+            -- length. The array says its own length in the field `n`
+            -- (Lua's table.pack convention; the marshaller writes it, so a
+            -- list handed out and back keeps every element, a trailing nil
+            -- included). A host table without one ends at its largest
+            -- integer key: nothing in it says more.
+            local pn = v.n
+            if type(pn) == "number" then
+                if pn < 0 or pn % 1 ~= 0 then
+                    __mll_ffi_mismatch(desc, v, root,
+                        "its length field n is " .. tostring(pn) .. ", which is not a count", dir)
                 end
+                n = pn
+            else
+                for key in pairs(v) do
+                    if type(key) == "number" and key > n and key % 1 == 0 then
+                        n = key
+                    end
+                end
+                if n == 0 and next(v) ~= nil then
+                    __mll_ffi_mismatch(desc, v, root,
+                        "the table has no array part, only non-sequential keys, so it is not a Lua array", dir)
+                end
+            end
+            local r = nil
+            for i = n, 1, -1 do
+                local e = v[i]
+                if desc.e then e = __mll_ffi_decode(desc.e, e, root, dir, path) end
+                r = __mll_cons(e, r)
+            end
+            return r
+        end
+        -- Every other element type has no nil form, so the array is a Lua
+        -- sequence: indices 1..n all hold a value and no index past n does.
+        -- `#` returns SOME border when the table has a hole — which one
+        -- differs between interpreters — so the length it gives is checked
+        -- from both sides: no element up to n is nil (tested as each is
+        -- read), and no integer key lies beyond n (one allocation-free
+        -- pass over the keys). Either finding is the same error.
+        for key in pairs(v) do
+            if type(key) == "number" and key > n and key % 1 == 0 then
+                __mll_ffi_hole(desc, v, root, dir)
             end
         end
         if n == 0 and next(v) ~= nil then
@@ -423,9 +490,11 @@ local function __mll_ffi_decode(desc, v, root, dir)
                 "the table has no array part, only non-sequential keys, so it is not a Lua array", dir)
         end
         local r = nil
+        local de = desc.e
         for i = n, 1, -1 do
             local e = v[i]
-            if desc.e then e = __mll_ffi_decode(desc.e, e, root, dir) end
+            if e == nil then __mll_ffi_hole(desc, v, root, dir) end
+            if de then e = __mll_ffi_decode(de, e, root, dir, path) end
             r = __mll_cons(e, r)
         end
         return r
@@ -436,7 +505,7 @@ local function __mll_ffi_decode(desc, v, root, dir)
         -- __just_mt directly (the Just constructor is defined later in the
         -- prelude than this decoder).
         if v == nil then return nil end
-        if desc.e then v = __mll_ffi_decode(desc.e, v, root, dir) end
+        if desc.e then v = __mll_ffi_decode(desc.e, v, root, dir, path) end
         return setmetatable({v}, __just_mt)
     elseif k == "hashmap" then
         if type(v) ~= "table" then
@@ -456,7 +525,7 @@ local function __mll_ffi_decode(desc, v, root, dir)
                 __mll_ffi_mismatch(desc, key, root,
                     "the map is declared with numeric keys but this key is a " .. kt, dir)
             end
-            if desc.v then val = __mll_ffi_decode(desc.v, val, root, dir) end
+            if desc.v then val = __mll_ffi_decode(desc.v, val, root, dir, path) end
             -- pairs() never yields a nil host value, but decoding can
             -- produce one (a payload whose mata-ll representation is nil);
             -- store it boxed or the entry would vanish.
@@ -479,7 +548,7 @@ local function __mll_ffi_decode(desc, v, root, dir)
             local r = {}
             for i = 1, #desc.es do
                 local e = v[i]
-                if desc.es[i] then e = __mll_ffi_decode(desc.es[i], e, root, dir) end
+                if desc.es[i] then e = __mll_ffi_decode(desc.es[i], e, root, dir, path) end
                 r[i] = e
             end
             return r
@@ -491,7 +560,7 @@ local function __mll_ffi_decode(desc, v, root, dir)
         for i = 1, #desc.es do
             local d = desc.es[i]
             if d then
-                local r = __mll_ffi_decode(d, v[i], root, dir)
+                local r = __mll_ffi_decode(d, v[i], root, dir, path)
                 if d.k == "num" then v[i] = r end
             end
         end
@@ -506,7 +575,7 @@ local function __mll_ffi_decode(desc, v, root, dir)
             for i = 1, #desc.fs do
                 local f = desc.fs[i]
                 local val = v[f.n]
-                if f.d then val = __mll_ffi_decode(f.d, val, root, dir) end
+                if f.d then val = __mll_ffi_decode(f.d, val, root, dir, path) end
                 r[f.n] = val
             end
             return r
@@ -520,7 +589,7 @@ local function __mll_ffi_decode(desc, v, root, dir)
         for i = 1, #desc.fs do
             local f = desc.fs[i]
             if f.d then
-                local r = __mll_ffi_decode(f.d, v[f.n], root, dir)
+                local r = __mll_ffi_decode(f.d, v[f.n], root, dir, path)
                 if f.d.k == "num" then v[f.n] = r end
             end
         end
@@ -585,11 +654,21 @@ local function __mll_ffi_ret(n, desc, root, ...)
     return v
 end
 
+-- Raise the marshaller's error for a `Just` whose payload is nil for the
+-- host (see the `maybe` arm of __mll_arg_marshal).
+local function __mll_ffi_just_nil(ty)
+    error("FFI: a value of type " .. ty .. " cannot cross to Lua: it is a `Just` whose payload's " ..
+        "Lua form is nil (a Nothing, a () or an AnyNull), so it would arrive as nil — the same " ..
+        "as `Nothing` — and come back as `Nothing`. Drop a layer (`Maybe a` for `Maybe (Maybe a)`; " ..
+        "`Any` already carries nil as AnyNull), or wrap the payload in a LuaDict record", 3)
+end
+
 -- Type-directed marshalling of an mata-ll value crossing the FFI boundary in
 -- the ARGUMENT direction — the dual of __mll_ffi_decode. `d` is the descriptor
--- built from the declared FFI argument type by ffi_arg_marshal_desc; it names
--- exactly the structure the host reads, so opaque values (a polymorphic
--- argument, a fold's threaded state, a plain ADT) carry no descriptor, are
+-- the compiler renders from the declared type's boundary form (marshal_desc
+-- in codegen/ffi.rs); it names
+-- exactly the structure the host reads, so opaque values (a host object,
+-- a fold's threaded state) carry no descriptor, are
 -- shallow-forced by the caller, and never reach here — they pass through
 -- untouched. FFI calls are strict in their arguments, so forcing here evaluates
 -- nothing the call does not already demand.
@@ -602,25 +681,28 @@ end
 -- rewritten.)
 --
 -- THE NIL CONVENTION (SPEC "nil at the FFI boundary"; the compiler's half is
--- `ffi_nil_form` in codegen/ffi.rs). Inside mata-ll Lua's nil represents
+-- `nil_form` in boundary.rs). Inside mata-ll Lua's nil represents
 -- three different values — the empty list, Nothing and () — and only the
 -- declared type tells them apart. So every position hands its value to the
 -- descriptor of that position's type, nil or not, and the descriptor
 -- answers; no arm decides on `x == nil` in the descriptor's place (the map
 -- arm once did, and a `[]` value took its key with it). The answers:
---   host nil      Nothing (the `maybe` arm, `Just Nothing` flattening to
---                 it), AnyNull (the `any` arm), and () (no descriptor: the
---                 forced value, which is nil)
+--   host nil      Nothing (the `maybe` arm), AnyNull (the `any` arm), and
+--                 () (no descriptor: the forced value, which is nil)
 --   never nil     a list (`[]` is a fresh {}), a HashMap (empty is {}), a
 --                 tuple, a record, a String, a number, a Bool
--- A value whose host form is nil keeps its place where the place exists
--- without it (an argument, a tuple slot, a record field, an interior list
--- index) and is lost where the place IS the value: a map key is absent, a
--- trailing list element shortens the array.
+-- A value whose host form is nil keeps its place wherever it is accepted:
+-- an argument, a tuple slot, a record field, and a list element (the array
+-- then carries its length in `n`). Where a Lua table has no place for a nil
+-- — a map value, a Maybe's payload — such a type is refused at the
+-- declaration, so no value reaches this function to be lost there.
 --
+--   {k="ref",i=N}      a recursive type: the descriptor is __mll_fd[N].
 --   {k="list",e=..}    a cons list becomes a fresh 1-based Lua array; each
 --                      element is forced and (if e is a descriptor, not false)
 --                      recursively marshalled. Empty list (nil) -> {}.
+--                      h=true: an element can be nil for the host, and the
+--                      array says its length in the field n.
 --   {k="tuple",n=N,es} a fresh positional table; each of the N fields is forced
 --                      (es[i] a nested descriptor, or false to just force).
 --   {k="record",fs=..} a fresh name-keyed table; each declared field is forced
@@ -630,13 +712,13 @@ end
 --                      unboxed first — is marshalled by v (or forced when v
 --                      is false), so a `[]` value is a present key holding
 --                      {}. Keys are scalars already usable as Lua keys and
---                      are kept as-is, matching the result decoder and
---                      __mll_to_lua. Empty map -> {}.
+--                      are kept as-is, matching the result decoder.
+--                      Empty map -> {}.
 --   {k="maybe",e=..}   a STRUCTURAL Maybe (record field, list element, tuple
 --                      field, map value): UNWRAP it for the host — `Just x`
 --                      becomes the bare `x` recursively marshalled by e (or
 --                      forced when e is false), `Nothing` (nil) becomes nil.
---                      Matches __mll_to_lua and inverts the result decoder.
+--                      Inverts the result decoder.
 --   {k="just",e=..}    an OPTIONAL positional argument's payload: KEEP the `Just`
 --                      wrapper (its unwrap happens later in __mll_opt/
 --                      __mll_opt_tail), rebuilding a fresh wrapper around the
@@ -647,11 +729,12 @@ end
 --                      [2] is nil), the inverse of the decoder's `any` tagging.
 local function __mll_arg_marshal(v, d)
     v = __force(v)
+    -- A recursive type: marshal by its registered descriptor.
+    if d.k == "ref" then d = __mll_fd[d.i] end
     if d.k == "list" then
-        -- Walk the (possibly lazy) cons spine into a fresh array, exactly the
-        -- conversion __mll_to_lua performs, but marshalling each element by the
-        -- element descriptor so an opaque element type is passed raw rather than
-        -- mangled (which a blanket __mll_to_lua would not distinguish).
+        -- Walk the (possibly lazy) cons spine into a fresh array, marshalling
+        -- each element by the element descriptor (false: an element that
+        -- crosses as it is, forced).
         local arr = {}
         local i = 0
         local cur = v
@@ -662,14 +745,15 @@ local function __mll_arg_marshal(v, d)
             if d.e then h = __mll_arg_marshal(h, d.e) end
             -- Use an EXPLICIT index, never `#arr + 1`: an element that marshals
             -- to nil (a `Nothing` in a `[Maybe a]`) must keep its position, not
-            -- vanish and let the following element compact into its slot. (A
-            -- Lua array cannot carry a length past its last non-nil element, so
-            -- a *trailing* Nothing is still lost — an inherent nil limitation —
-            -- but interior positions are now preserved, no shifting.)
+            -- vanish and let the following element compact into its slot.
             i = i + 1
             arr[i] = h
             cur = __mll_tail(cur)
         end
+        -- `h`: an element's host form can be nil, so the array says its
+        -- length itself (see the decoder's list arm): a trailing nil
+        -- element is then as much an element as an interior one.
+        if d.h then arr.n = i end
         return arr
     elseif d.k == "tuple" then
         local t = {}
@@ -717,16 +801,32 @@ local function __mll_arg_marshal(v, d)
             -- above) leaves the key absent.
             if rawequal(x, __mll_hm_nilv) then x = nil end
             if d.v then x = __mll_arg_marshal(x, d.v) end
+            -- `x`: the value type has a nil host form. An entry whose value
+            -- IS nil for the host has no place in a Lua table; it is refused
+            -- rather than dropped (the map would come back one entry short).
+            if x == nil and d.x then
+                error("FFI: a value of type " .. d.x .. " cannot cross to Lua: the entry at key " ..
+                    __mll_ffi_describe(k) .. " holds a value whose Lua form is nil (a Nothing, a () " ..
+                    "or an AnyNull), and a Lua table holds no nil — the entry would be lost. " ..
+                    "Leave such entries out of the map, or give the value a Lua form that is never nil " ..
+                    "(a list, or a LuaDict record with a Maybe field)", 2)
+            end
             t[k] = x
         end
         return t
     elseif d.k == "maybe" then
         -- Structural Maybe: unwrap to the bare payload the host reads. A nested
-        -- Maybe payload recurses (so `Just Nothing` flattens to nil, matching
-        -- __mll_to_lua); Nothing (nil) or an already-bare value stays as-is.
+        -- Maybe payload recurses; Nothing (nil) or an already-bare value stays
+        -- as-is. (A payload whose own host form can be nil is refused at the
+        -- declaration in this direction, so `Just x` is never nil here.)
         if getmetatable(v) == __just_mt then
             local p = __force(v[1])
-            if d.e then return __mll_arg_marshal(p, d.e) else return p end
+            if d.e then p = __mll_arg_marshal(p, d.e) end
+            -- `x`: the payload type has a nil host form. A `Just` whose
+            -- payload IS nil for the host would arrive as Nothing's nil; it
+            -- is refused rather than turned into another value.
+            if p == nil and d.x then __mll_ffi_just_nil(d.x) end
+            return p
         end
         return v
     elseif d.k == "just" then
@@ -736,6 +836,7 @@ local function __mll_arg_marshal(v, d)
         if getmetatable(v) == __just_mt then
             local p = __force(v[1])
             if d.e then p = __mll_arg_marshal(p, d.e) end
+            if p == nil and d.x then __mll_ffi_just_nil(d.x) end
             return setmetatable({p}, __just_mt)
         end
         return v
@@ -751,134 +852,31 @@ local function __mll_arg_marshal(v, d)
     return v
 end
 
--- Deep-force an MLL value for export to Lua: the UNTYPED walker, for a
--- position whose type has no marshal descriptor — a scalar, a (), an opaque
--- value (ffi_arg_marshal_desc returns None). Converts lazy cons lists to
--- plain Lua arrays, forces thunks, recurses into tuples.
---
--- It has no type to ask, so it cannot apply the nil convention's first
--- line: a nil here is the empty list, Nothing and () at once, and stays
--- nil. That is sound only because every position of a list, Maybe, tuple,
--- record, HashMap or Any type carries a descriptor and goes through
--- __mll_arg_marshal instead; what still arrives here structured is a value
--- the compiler classifies as opaque (a newtype over a list is one), whose
--- empty list this walker hands over as nil.
-local function __mll_to_lua(x)
-    x = __force(x)
-    if type(x) ~= "table" then return x end
-    -- Just wrapper: hand Lua the bare payload (Nothing is already nil). Lua's nil
-    -- cannot represent nesting, so `Just Nothing` flattens to nil and `Just (Just
-    -- v)` flattens to v at the boundary — this unwrap keeps the common single
-    -- level `Just v -> v` interop, which is all Lua can faithfully carry.
-    if getmetatable(x) == __just_mt then return __mll_to_lua(x[1]) end
-    -- HashMap handle: hand Lua the keyed store (rerooted to this
-    -- version). A stored-nil sentinel stays an absent key: untyped, it
-    -- cannot be told whether the value is a `[]` (which the typed hashmap
-    -- arm hands over as {}) or a Nothing. A structural-key
-    -- map has no faithful Lua-side representation (its store is keyed by
-    -- an internal encoding), and the typechecker's FFI rules exclude it,
-    -- so reaching one here is an internal error.
-    if getmetatable(x) == __mll_hm_mt then
-        local result = {}
-        -- Snapshot before converting: __mll_to_lua forces values, and a
-        -- forced value may reroot this family's shared store.
-        local ks, vs = __mll_hm_snapshot(__mll_hm_reroot(x))
-        for i = 1, #ks do
-            local v = vs[i]
-            if type(ks[i]) == "table" then
-                error("a HashMap holding a NaN key cannot cross the FFI boundary: a Lua table cannot be indexed by NaN", 2)
-            end
-            if not rawequal(v, __mll_hm_nilv) then
-                result[ks[i]] = __mll_to_lua(v)
-            end
-        end
-        return result
-    end
-    if getmetatable(x) == __mll_hme_mt then
-        error("internal: a structural-key HashMap reached the untyped FFI boundary", 2)
-    end
-    -- Cons list: identified by __cons_mt metatable
-    if getmetatable(x) == __cons_mt then
-        local result = {}
-        local cur = x
-        while cur ~= nil do
-            cur = __force(cur)
-            if getmetatable(cur) ~= __cons_mt then break end
-            result[#result + 1] = __mll_to_lua(__force(cur[1]))
-            cur = __mll_tail(cur)
-        end
-        return result
-    end
-    -- LuaDict record: a name-keyed table (no positional [1]). Preserve its
-    -- string keys so exported functions and callbacks hand Lua a real
-    -- dictionary. (Positional ADTs and tuples always fill [1]; cons lists were
-    -- handled above; so a keyless [1] can only be a LuaDict or empty table.)
-    -- A tuple with a LEADING nil element ({nil, 2} — an erased Nothing)
-    -- has no [1] but DOES have a positive integer key: it is positional,
-    -- not a LuaDict. Scan for the maximal integer key first; the dict
-    -- branch below only sees tables with none.
-    local maxk = 0
-    for k in pairs(x) do
-        if type(k) == "number" and k > maxk then maxk = k end
-    end
-    if maxk == 0 then
-        local result = {}
-        for k, v in pairs(x) do result[k] = __mll_to_lua(v) end
-        return result
-    end
-    -- Tuple or ADT: force each element (walk to the maximal key so an
-    -- interior nil element does not truncate the array)
-    local result = {}
-    for i = 1, maxk do result[i] = __mll_to_lua(x[i]) end
-    return result
-end
-
 -- Forward declarations for mutual recursion. Every runtime symbol is a
 -- local of the emitted chunk: the runtime is a guest in the host's Lua
 -- state and leaks nothing into _G (a strict-globals host would refuse the
 -- module otherwise); the assignments below fill these declarations.
-local __lua_to_mll, __mll_wrap_callback, __mll_wrap_callback_out, __mll_wrap_callback_in
+local __mll_wrap_callback_out, __mll_wrap_callback_in
 -- __mll_run is defined further down (with the runner protocol it documents)
 -- but the effectful callback wrapper above it runs actions through it.
 local __mll_run
 
--- Convert a Lua value to MLL representation at the FFI boundary.
--- Lua arrays become cons lists, functions become wrapped callbacks.
-__lua_to_mll = function(x)
-    if type(x) == "function" then return __mll_wrap_callback(x) end
-    if type(x) ~= "table" then return x end
-    if getmetatable(x) == __cons_mt then return x end
-    local n = #x
-    local result = nil
-    for i = n, 1, -1 do result = __mll_cons(__lua_to_mll(x[i]), result) end
-    return result
-end
-
--- Wrap a Lua callback so it deep-forces all arguments before forwarding.
--- Used at the FFI boundary: Lua functions don't understand MLL thunks.
-__mll_wrap_callback = function(f)
-    return function(...)
-        local args = {n = select('#', ...), ...}
-        for i = 1, args.n do args[i] = __mll_to_lua(args[i]) end
-        return __lua_to_mll(f(__unpack(args, 1, args.n)))
-    end
-end
-
 -- Wrap an mata-ll callback `f` so a Lua host can call it with `n` positional
 -- arguments (an outgoing callback: mata-ll function, Lua caller). mata-ll
 -- functions are n-ary, so the n arguments are applied in a single call. The
--- conversions are TYPE-DIRECTED, from the callback's monomorphized type, so
--- both edges of an FFI call agree on the representation of every value:
+-- conversions are the ones the callback's declared boundary form names
+-- (codegen `outgoing_callback_ast`), so both edges of an FFI call agree on
+-- the representation of every value:
 --   descs[i]   what the host passes for argument i crosses Lua→mata-ll and is
 --              decoded exactly like an FFI result ({k=...} decode descriptor);
---              {k="func"} wraps a host-passed Lua function; false passes the
---              raw value through (a scalar or an opaque value — a plain ADT,
---              userdata — which the enclosing FFI edge also passes raw).
+--              false passes the raw value through (a scalar, an opaque host
+--              value, the threaded state).
 --   run_io     the callback returns an action that must be run for its effect.
 --   ret        the result crosses mata-ll→Lua: an argument-marshal descriptor
---              (see __mll_arg_marshal), true to deep-force (a scalar), or
---              false to return the raw value (opaque state round-trips
---              untouched, exactly as the enclosing FFI edge passed it in).
+--              (see __mll_arg_marshal), or true for a value that only needs
+--              forcing (a scalar, an opaque value, the threaded state — which
+--              the host holds and hands back, exactly as the enclosing FFI
+--              edge passed it in).
 __mll_wrap_callback_out = function(f, n, descs, run_io, ret)
     return function(...)
         -- mata-ll functions are n-ary (all arguments at once), so collect the
@@ -887,13 +885,7 @@ __mll_wrap_callback_out = function(f, n, descs, run_io, ret)
         for i = 1, n do
             local d = descs[i]
             if d then
-                local v = args[i]
-                if d.k == "func" then
-                    if type(v) == "function" then v = __mll_wrap_callback(v) end
-                else
-                    v = __mll_ffi_decode(d, v, "in an argument of a mata-ll callback", "argument")
-                end
-                args[i] = v
+                args[i] = __mll_ffi_decode(d, args[i], "in an argument of a mata-ll callback", "argument")
             end
         end
         local r = __force(f)(__unpack(args, 1, n))
@@ -901,9 +893,8 @@ __mll_wrap_callback_out = function(f, n, descs, run_io, ret)
         -- terminal `pure e` in the callback body returns its result boxed,
         -- not forced/called).
         if run_io then r = __mll_run(r) end
-        if ret == true then return __mll_to_lua(r) end
-        if ret then return __mll_arg_marshal(r, ret) end
-        return r
+        if ret == true then return __force(r) end
+        return __mll_arg_marshal(r, ret)
     end
 end
 
@@ -2248,7 +2239,7 @@ local function __mll_hashstr(s) s = __force(s); local h = 5381 for i = 1, #s do 
 -- force values while walking take the snapshot discipline below for the
 -- same reason.
 -- (__mll_hm_mt / __mll_hme_mt are declared at the top of the runtime:
--- __mll_to_lua and the FFI marshallers close over them.)
+-- the FFI marshallers close over them.)
 -- The shared canonical empty map (hmEmpty is one value program-wide). It
 -- is FROZEN: writes copy instead of mutating/flipping it, so no diff
 -- chain ever runs through it and every build from empty gets its own

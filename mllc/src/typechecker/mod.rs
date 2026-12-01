@@ -13,6 +13,7 @@ mod prelude;
 mod usage;
 
 pub(crate) use ffi::callback_value_vars;
+pub use ffi::check_boundary_uses;
 
 /// Fuel for type-alias expansion while resolving one top-level type (reset at
 /// each depth-0 `ast_type_to_ty`). Charged by the size of every expanded alias
@@ -657,12 +658,22 @@ pub struct Checker {
     /// Type names that derive `LuaDict` (validated in `derive_luadict`): their
     /// constructor emits a name-keyed Lua table rather than a positional one.
     luadict_types: HashSet<String>,
+    /// The Lua keys of each `LuaDict` RECORD type's fields, in declaration
+    /// order (the `as "key"` rename or the field's source name), recorded
+    /// where the deriving is validated. A `LuaDict` type without an entry
+    /// is a string enum. Read by `boundary_types`.
+    luadict_record_keys: HashMap<String, Vec<String>>,
+    /// The named types as the FFI boundary reads them (boundary.rs), built
+    /// by `boundary_types` once every declaration and deriving is
+    /// registered: the table every boundary signature is validated against
+    /// and, carried on the module, the one codegen converts by.
+    pub(super) boundary: std::rc::Rc<crate::boundary::BoundaryTypes>,
     /// Type names declared with `newtype` (registered by `register_newtype`).
     /// A newtype is transparent — codegen represents the value AS its single
     /// underlying field with no wrapper — so it is FFI-marshallable exactly when
     /// that field is, unlike a `data` type of identical shape (which would only
-    /// cross as an internal tagged table). The FFI boundary check
-    /// (`ffi_marshallable`) needs this to tell the two apart precisely, since a
+    /// cross as an internal tagged table). The FFI boundary's type table
+    /// (`boundary_types`) needs this to tell the two apart precisely, since a
     /// newtype and a single-constructor-single-field `data` are otherwise
     /// indistinguishable in `constructors`.
     newtype_types: HashSet<String>,
@@ -906,6 +917,8 @@ impl Checker {
             con_record_fields: HashMap::new(),
             type_cons: HashMap::new(),
             luadict_types: HashSet::new(),
+            luadict_record_keys: HashMap::new(),
+            boundary: Default::default(),
             newtype_types: HashSet::new(),
             newtype_shapes: HashMap::new(),
             type_families: HashMap::new(),
@@ -2789,6 +2802,10 @@ impl Checker {
 
         let mut data_defs = Vec::new();
         let mut functions = Vec::new();
+        // Every data type, newtype and deriving is registered by now: fix
+        // the boundary's view of the named types before the first boundary
+        // signature is read.
+        self.boundary = std::rc::Rc::new(self.boundary_types());
         self.generate_ffi_functions(&sigs, &ffi_info, &defined_fns, &mut functions);
         self.reject_bodyless_signatures(&sigs, &ffi_info, &defined_fns);
 
@@ -2815,7 +2832,7 @@ impl Checker {
         // complete checked module — user code and every derived instance
         // alike — so no later stage has to know that a constructor can be
         // strict (see strict_fields.rs).
-        crate::strict_fields::lower(TModule { data_defs, dropped_data_defs: vec![], functions, instance_fns, has_main, exports, source_names, record_accessors, newtypes, newtype_types, passes_run: vec![] })
+        crate::strict_fields::lower(TModule { data_defs, dropped_data_defs: vec![], functions, instance_fns, has_main, exports, source_names, record_accessors, newtypes, newtype_types, boundary: self.boundary.clone(), passes_run: vec![] })
     }
 
     /// Register type families and aliases and lower the families to `Ty`
@@ -3098,7 +3115,21 @@ impl Checker {
                             FnContext { declared, ..FnContext::default() });
                     }
                 }
-                sigs.insert(name.clone(), self.ast_type_to_ty(ty));
+                let mut resolved = self.ast_type_to_ty(ty);
+                // A quantifier written on an FFI import binds what an
+                // unwritten one binds (`forall s. Number -> LuaPure "math.sin"
+                // Number` is `Number -> LuaPure "math.sin" Number`): an
+                // import's variables are generalized where its scheme is
+                // registered, as an ordinary signature's are. Left on the
+                // type, the quantifier hid the arrows from everything that
+                // reads the import's arity — the generated wrapper took no
+                // arguments and was emitted as a constant read (Q25).
+                if ffi_info.contains_key(name) {
+                    while let Ty::Forall(_, inner) = resolved {
+                        resolved = *inner;
+                    }
+                }
+                sigs.insert(name.clone(), resolved);
             }
         }
         (sigs, ffi_info)
@@ -3489,11 +3520,22 @@ impl Checker {
             if !defined_fns.contains(name)
                 && let Some(ty) = sigs.get(name) {
                     self.validate_ffi_callbacks(name, ty);
-                    // Reject any import argument/result whose type has no defined
-                    // FFI marshalling (the import mirror of validate_export_types:
-                    // a plain `data` ADT would leak as an internal tagged table).
-                    self.validate_ffi_import_types(name, *ffi_kind, ty);
-                    let ffi_fn = self.generate_ffi_function(name, lua_name, *ffi_kind, ty);
+                    // The import's declared signature as the boundary reads
+                    // it: validated here (an argument or result whose type
+                    // has no boundary form is rejected), and carried on the
+                    // generated host call, where codegen converts by it.
+                    let (arg_tys, res) = ty.peel_arrows();
+                    let arg_tys: Vec<Ty> = arg_tys.into_iter().cloned().collect();
+                    let sig = std::rc::Rc::new(crate::boundary::ImportSig::declare(
+                        name,
+                        lua_name,
+                        &self.boundary,
+                        &arg_tys,
+                        crate::boundary::call_payload(crate::boundary::CallForm::Plain, res),
+                        ffi::ffi_call_payload(*ffi_kind, res),
+                    ));
+                    self.validate_ffi_import_types(name, *ffi_kind, &sig, res);
+                    let ffi_fn = self.generate_ffi_function(name, lua_name, *ffi_kind, ty, sig);
                     functions.push(ffi_fn);
                     // Register in env
                     let scheme = self.generalize(&self.env, ty);
@@ -3724,27 +3766,6 @@ fn extract_ffi_info(ty: &Type) -> Option<(String, FfiKind)> {
         Type::Forall { inner, .. } => extract_ffi_info(inner),
         _ => None,
     }
-}
-
-/// Is `ty` a saturated `Maybe a`? Used to spot optional FFI parameters in a
-/// declared FFI signature (SPEC "Optional parameters").
-fn is_maybe_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::Con(c) if c == "Maybe"))
-}
-
-/// Compute the OutgoingCallback shape for a callback parameter type.
-/// Returns (arity, run_io). WHAT to convert at each boundary position is not
-/// decided here: it is derived at codegen time from the callback's
-/// monomorphized type, so a polymorphic accumulator instantiated at a
-/// structured type is converted identically at the FFI edge and the callback
-/// edge (see TExprKind::OutgoingCallback). The host's arity and the
-/// IO-ness are fixed by the declared type, so they are read off it;
-/// instantiation can only give the callback itself MORE parameters (a
-/// result variable at a function type), which codegen adapts to this arity.
-fn outgoing_cb_flags(cb_ty: &Ty) -> (usize, bool) {
-    let (args, ret) = cb_ty.peel_arrows();
-    let run_io = matches!(ret, Ty::IO(_) | Ty::LuaIO(_, _));
-    (args.len(), run_io)
 }
 
 /// Node count of an AST `Type`, but stops counting at `cap` (returns `cap`
