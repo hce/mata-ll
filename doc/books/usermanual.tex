@@ -869,7 +869,9 @@ evaluated, and one that several guards use is evaluated once.
 \subsection{A Case that Matches Nothing}
 
 A case that leaves a constructor out is rejected when the program is
-compiled, and so are the equations of a top-level function or a method.  The
+compiled, and so are the equations of a function --- a top-level function,
+a method, and a local function of a \texttt{where} or \texttt{let} group
+alike.  The
 error lists the missing patterns as GHC's \texttt{-Wincomplete-patterns}
 warning does --- \texttt{missing patterns for Nothing}, \texttt{C2, C3, C4,
 C5, ...} for a type with more constructors missing than four, \texttt{[\_,

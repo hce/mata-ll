@@ -527,6 +527,7 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_local_signatures, "cases", "local_signatures.mll"),
         (ghc_oracle_local_fn_equations, "cases", "local_fn_equations.mll"),
         (ghc_oracle_local_guard_fallthrough, "cases", "local_guard_fallthrough.mll"),
+        (ghc_oracle_local_function_coverage, "cases", "local_function_coverage.mll"),
         (ghc_oracle_where_fn_in_pattern_guard, "cases", "where_fn_in_pattern_guard.mll"),
         (ghc_oracle_gadt_pattern_guards, "cases", "gadt_pattern_guards.mll"),
         (ghc_oracle_coverage_written_matches, "cases", "coverage_written_matches.mll"),

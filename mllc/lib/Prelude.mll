@@ -1283,6 +1283,7 @@ foldr1 f t = case foldr (\x xs -> x : xs) [] t of
   where
     go [x] = x
     go (x : xs) = f x (go xs)
+    go [] = error "Prelude.foldr1: empty list"
 
 foldl1 :: Foldable t => (a -> a -> a) -> t a -> a
 foldl1 f t = case foldr (\x xs -> x : xs) [] t of

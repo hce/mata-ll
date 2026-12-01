@@ -6227,15 +6227,35 @@ fn exports_keep_their_declared_names_and_must_be_unique() {
 }
 
 /// A pattern parameter on a local (let/do-let) function binding is
-/// ACCEPTED (A14): it desugars exactly like a pattern lambda, with GHC's
-/// partial-function fallback for a refutable pattern. This used to be a
-/// clean rejection ("cannot take a pattern as a parameter"); behavior is
-/// pinned by let_pattern_params.mll and do_pattern_bind_failure.mll — this
-/// test keeps the old reject shape compiling as the accept-side control.
+/// ACCEPTED (A14), a refutable one included: the binding is a function
+/// definition like a top-level one. This used to be a clean rejection
+/// ("cannot take a pattern as a parameter"); behavior is pinned by
+/// let_pattern_params.mll and do_pattern_bind_failure.mll — this test
+/// keeps the old reject shape compiling as the accept-side control.
+///
+/// What a local function may not do since the user's decision D10
+/// (2026-12-01) is leave a constructor out, any more than a top-level
+/// function may: the shape this test compiled until then, a single
+/// equation over `Just`, is the compile error GHC warns about, and the
+/// accept-side control is that definition completed. (Before D10 the
+/// incomplete definition compiled and `f Nothing` raised "Non-exhaustive
+/// patterns in function f" at run time.)
 #[test]
 fn local_binding_pattern_parameter_is_supported() {
-    compile("main :: IO ()\nmain = do\n    let f (Just x) = x\n    putStrLn (f (Just \"a\"))\n", Path::new("."), &[])
-        .expect("pattern parameters on local bindings are supported (A14)");
+    compile(
+        "main :: IO ()\nmain = do\n    let f (Just x) = x\n        f Nothing = \"none\"\n    putStrLn (f (Just \"a\"))\n",
+        Path::new("."),
+        &[],
+    )
+    .expect("pattern parameters on local bindings are supported (A14)");
+    expect_error_at(
+        "main :: IO ()\nmain = do\n    let f (Just x) = x\n    putStrLn (f (Just \"a\"))\n",
+        &[(3, 9)],
+        &[
+            "Non-exhaustive patterns in 'f': missing patterns for Nothing\n",
+            "in the do-block let-binding 'f' (definition of 'main')",
+        ],
+    );
 }
 
 /// A freely named newtype constructor (`newtype Rad = MkRad Double`) is
@@ -12922,4 +12942,377 @@ fn the_audit_finds_the_marks_of_generated_names() {
     assert_eq!(mllc::audit::generated_names("in definition of 'k\u{b7}Maybe a'"), vec!["k\u{b7}Maybe"]);
     assert_eq!(mllc::audit::generated_names("No instance for 'C (R a\u{b0}3751)'"), vec!["a\u{b0}3751"]);
     assert_eq!(mllc::audit::generated_names("Unbound variable: <wired-in error>"), vec!["<wired-in error>"]);
+}
+
+// ---------------------------------------------------------------------------
+// W89b — every function definition is under the one coverage check, whatever
+// binds it (user decision D10, 2026-12-01): a local function of a `where`,
+// `let` or do-`let` group is judged like a top-level one — rejected for a
+// constructor it leaves out, warned about for a literal gap, accepted when
+// only its guards may fail — at any depth, with a signature or without.
+//
+// As in the W88 tables, every list below is GHC 9.14's for the same program
+// (`-Wincomplete-patterns`, "In an equation for 'go'"), taken by script and
+// compared string by string.
+// ---------------------------------------------------------------------------
+
+/// The kinds of local group and the places one can stand in: `where`,
+/// `let`, do-`let`, a guard's and a comprehension's `let`, inside a case
+/// alternative's `where`, a lambda, an instance method, a class default,
+/// a local function inside a local function; several columns, nested
+/// constructors, lists, an operator definition, bang and as-patterns, a
+/// local signature.
+#[test]
+fn local_function_missing_patterns_are_ghcs() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"f :: Maybe Int -> Bool -> Int
+f m b = go m b
+  where
+    go (Just x) True = x
+    go Nothing False = 0
+"#,
+            &[("go", "(Just _) False, Nothing True")],
+        ),
+        (
+            r#"f :: Maybe Int -> Int
+f m = let go (Just x) = x in go m
+
+g :: Maybe Int -> IO Int
+g m = do
+  let go (Just x) = x
+  pure (go m)
+"#,
+            &[("go", "Nothing"), ("go", "Nothing")],
+        ),
+        // A local function inside a local function; `outer` is complete.
+        (
+            r#"data T = A | B | C | D | E | F
+
+f :: T -> Either Int T -> Int
+f t e = outer t
+  where
+    outer A = 1
+    outer x =
+      let inner (Left 0) B = 2
+          inner (Right A) _ = 3
+      in inner e x
+"#,
+            &[("inner", "(Left p) _ where p is not one of {0}, (Left 0) A, (Left 0) C, (Left 0) D, ...")],
+        ),
+        (
+            r#"class K a where
+  k :: a -> IO Int
+
+instance K Bool where
+  k b = do
+    let pick True = 1
+    pure (pick b)
+
+class D a where
+  d :: a -> [Int] -> Int
+  d _ xs = h xs
+    where
+      h (x : _ : _) = x
+
+instance D Bool
+"#,
+            &[("pick", "False"), ("h", "[], [_]")],
+        ),
+        // No signature: the columns' types are the inferred ones, and a
+        // column of variables needs none (`go`'s accumulator, the string
+        // of `pick`'s pair).
+        (
+            r#"f :: [Int] -> Int
+f xs = go 0 xs + pick (xs, "s") + len2 [xs]
+  where
+    go acc (y : ys) = go (acc + y) ys
+    pick ([], s) = 0
+    len2 [a, b] = 2
+"#,
+            &[("go", "_ []"), ("pick", "((_:_), _)"), ("len2", "[], [_], (_:_:_:_)")],
+        ),
+        (
+            r#"f :: Maybe Int -> Maybe Int -> Int
+f a b = a <+> b
+  where
+    Just x <+> Just y = x + y
+    Nothing <+> Nothing = 0
+"#,
+            &[("<+>", "(Just _) Nothing, Nothing (Just _)")],
+        ),
+        (
+            r#"f :: Maybe Int -> [Bool] -> Int
+f m bs = case m of
+    Just n -> w n
+      where w 0 = let q True = 1 in q (n > 0)
+            w _ = 2
+    Nothing
+      | let r [] = 1, r bs > 0 -> 1
+      | otherwise -> sum [ t b | b <- bs, let t False = 0 ]
+
+g :: Maybe Bool -> Int
+g = \m -> let z (Just True) = 1 in z m
+"#,
+            &[("q", "False"), ("r", "(_:_)"), ("t", "True"), ("z", "Nothing, Just False")],
+        ),
+        (
+            r#"data T = A | B | C | D | E | F | G
+
+f :: T -> T -> Int
+f a b = go a b
+  where
+    go A A = 1
+    go !x y@B = 2
+"#,
+            &[("go", "B A, B C, B D, B E, ...")],
+        ),
+        (
+            r#"f :: Int -> Int
+f n = go (Left n)
+  where
+    go :: Either Int (Maybe Bool) -> Int
+    go (Left k) = k
+    go (Right (Just True)) = 1
+"#,
+            &[("go", "Right Nothing, Right (Just False)")],
+        ),
+        // A GADT's index, from the local signature and through a field.
+        (
+            r#"data G a where
+  GI :: G Int
+  GB :: G Bool
+  GA :: a -> G a
+
+f :: G Int -> Int
+f g = go g
+  where
+    go :: G Int -> Int
+    go GI = 1
+
+h :: Maybe (G Bool) -> Int
+h m = j m
+  where
+    j :: Maybe (G Bool) -> Int
+    j (Just GB) = 1
+    j Nothing = 0
+"#,
+            &[("go", "GA _"), ("j", "Just (GA _)")],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// The error stands at the local function's first equation, and its
+/// context line names the binding by the kind of group the program wrote
+/// it in and the definition it belongs to.
+#[test]
+fn local_function_coverage_error_is_located_in_its_binding() {
+    expect_error_at(
+        "f :: Maybe Int -> Int\nf m = go m\n  where\n    go (Just x) = x\n\nmain :: IO ()\nmain = print (f (Just 1))\n",
+        &[(4, 5)],
+        &[
+            "Non-exhaustive patterns in 'go': missing patterns for Nothing\n",
+            "in the where-binding 'go' (definition of 'f')",
+        ],
+    );
+    expect_error_at(
+        "f :: Maybe Int -> Int\nf m = let go (Just x) = x in go m\n\nmain :: IO ()\nmain = print (f (Just 1))\n",
+        &[(2, 11)],
+        &[
+            "Non-exhaustive patterns in 'go': missing patterns for Nothing\n",
+            "in the let-binding 'go' (definition of 'f')",
+        ],
+    );
+    expect_error_at(
+        "class K a where\n  k :: a -> IO Int\n\ninstance K Bool where\n  k b = do\n    let pick True = 1\n    pure (pick b)\n\nmain :: IO ()\nmain = k True >>= print\n",
+        &[(6, 9)],
+        &[
+            "Non-exhaustive patterns in 'pick': missing patterns for False\n",
+            "in the do-block let-binding 'pick' (the instance method 'k' of 'K Bool')",
+        ],
+    );
+    // Two incomplete local functions of one definition are two errors,
+    // and a complete sibling is none.
+    let msg = expect_error_at(
+        "f :: Maybe Int -> Bool -> Int\nf m b = a m + c b + d b\n  where\n    a (Just x) = x\n    c True = 1\n    c False = 0\n    d False = 2\n\nmain :: IO ()\nmain = print (f (Just 1) True)\n",
+        &[(4, 5), (7, 5)],
+        &["'a': missing patterns for Nothing\n", "'d': missing patterns for True\n"],
+    );
+    assert_eq!(msg.matches("missing patterns for").count(), 2, "{msg}");
+}
+
+/// The parser collapses the equations of a local function from the first
+/// guarded one that is not the last into one equation over fresh
+/// variables; the checker reads the patterns those equations wrote
+/// (`Pattern::Lowered`), with plain guards and with pattern guards. A
+/// guarded equation covers what its patterns match (the rule for every
+/// match; GHC also lists what a guard may refuse: `C _, (B Nothing) _, (A
+/// _) p where p is not one of {2}` for `go`, `C, A` for `fall`).
+#[test]
+fn local_function_with_guards_is_judged_by_its_written_patterns() {
+    let decls = r#"data T = A Int | B (Maybe Int) | C
+
+f :: T -> Int
+f t = go t 1
+  where
+    go (A n) _ | n > 0 = n
+    go (B (Just n)) k | n > k = n
+                      | otherwise = k
+    go (A _) 2 = 0
+
+g :: T -> Int
+g t = let h (A n) | Just m <- Just n = m
+          h C = 0
+      in h t
+
+data U = P | Q | R
+
+fall :: U -> Int
+fall u = w u
+  where
+    w P | False = 0
+    w Q = 1
+
+one :: Maybe Int -> Int
+one m = v m
+  where
+    v (Just x) | Just y <- Just x = y
+"#;
+    expect_missing_patterns(decls, &[
+        ("go", "C _, (B Nothing) _"),
+        ("h", "B _"),
+        ("w", "R"),
+        ("v", "Nothing"),
+    ]);
+}
+
+/// What a local function is NOT rejected for, as a top-level one is not:
+/// a number or string literal no equation lists is a warning with GHC's
+/// list (a string named as one value: HASKDIFF, "Incomplete matches"),
+/// and guards that may all fail are the author's business. Both fail at
+/// run time with "Non-exhaustive patterns in function <name>" — the
+/// cases function_match_failure.mll and do_pattern_bind_failure.mll pin
+/// the text.
+#[test]
+fn local_function_literal_gaps_warn_and_failing_guards_pass() {
+    let src = r#"f :: Int -> String -> Int
+f n s = go n + h s + j (n, Nothing) + (let q (Just 3) = 1; q Nothing = 0; q (Just 4) = 2 in q (Just n))
+  where
+    go 0 = 1
+    go 1 = 2
+    h "a" = 1
+    j :: (Int, Maybe a) -> Int
+    j (0, Nothing) = 0
+    j (_, Just _) = 1
+
+main :: IO ()
+main = do
+  let d 1.5 = 1
+  print (d 1.5)
+"#;
+    let result = compile(src, Path::new("."), &[]).expect("literal gaps of a local function are accepted");
+    let rendered: Vec<String> = result.warnings.iter().map(|w| format!("{}", w)).collect();
+    // (position of the function's first equation, GHC's list)
+    let expected = [
+        ("'go'", "4:5", "p where p is not one of {0, 1}\n"),
+        ("'h'", "6:5", "p where p is not one of {\"a\"}\n"),
+        ("'j'", "8:5", "(p, Nothing) where p is not one of {0}\n"),
+        ("'q'", "2:44", "Just p where p is not one of {3, 4}\n"),
+        ("'d'", "13:7", "p where p is not one of {1.5}\n"),
+    ];
+    assert_eq!(rendered.len(), expected.len(), "one warning per local function with a literal gap: {rendered:?}");
+    for (name, at, list) in expected {
+        assert!(
+            rendered.iter().any(|w| {
+                w.contains(&format!("literal patterns in {name} have no catch-all: nothing matches {list}"))
+                    && w.contains(at)
+            }),
+            "a warning for {name} at {at} listing {list:?} in: {rendered:?}",
+        );
+    }
+    assert!(
+        rendered.iter().any(|w| w.contains("in the where-binding 'go' (definition of 'f')")),
+        "the warning's context names the local binding: {rendered:?}",
+    );
+
+    let quiet = r#"f :: Int -> Maybe Int -> Int
+f n m = sign n + pos m
+  where
+    sign k | k < 0 = -1
+           | k > 0 = 1
+    pos (Just x) | x > 0 = x
+    pos Nothing | n > 0 = n
+
+main :: IO ()
+main = print (f 1 Nothing)
+"#;
+    let result = compile(quiet, Path::new("."), &[]).expect("guards that may all fail are accepted");
+    assert!(result.warnings.is_empty(), "no diagnostic for guards: {:?}",
+        result.warnings.iter().map(|w| format!("{}", w)).collect::<Vec<_>>());
+}
+
+/// Complete local functions compile whatever is known of their types: a
+/// function polymorphic in a column it only binds, an index-refined GADT
+/// whose other constructors cannot arrive at the declared index, a
+/// collapsed guard group whose equations cover the type between them.
+#[test]
+fn complete_local_functions_are_accepted() {
+    let src = r#"data G a where
+  GI :: G Int
+  GB :: G Bool
+
+data V n where
+  VZ :: V ()
+  VS :: Int -> V n -> V (Maybe n)
+
+data T = A | B | C
+
+f :: G Int -> V (Maybe ()) -> T -> Int
+f g v t = go g + hd v + po 1 [True] + po "s" [] + cl t
+  where
+    go :: G Int -> Int
+    go GI = 1
+    hd :: V (Maybe n) -> Int
+    hd (VS x _) = x
+    po _ [] = 0
+    po k (_ : xs) = po k xs
+    cl A | False = 0
+    cl B = 1
+    cl x | Just y <- Just x = 2
+
+main :: IO ()
+main = print (f GI (VS 3 VZ) C)
+"#;
+    let result = compile(src, Path::new("."), &[]).expect("complete local functions compile");
+    assert!(result.warnings.is_empty(), "{:?}",
+        result.warnings.iter().map(|w| format!("{}", w)).collect::<Vec<_>>());
+}
+
+/// What is no function definition stays outside the check, as documented
+/// (CAVEATS, "Non-exhaustive patterns are rejected at compile time"): a
+/// lambda over a pattern, a pattern binding of a `let` or `where` group
+/// (GHC's -Wincomplete-uni-patterns), a do-bind pattern (`fail`) and a
+/// comprehension generator (a filter).
+#[test]
+fn matches_that_are_no_function_definition_stay_unchecked() {
+    let src = r#"f :: Maybe Int -> Int
+f = \(Just x) -> x
+
+g :: Maybe Int -> Int
+g m = let Just k = m in k + w
+  where
+    Just w = m
+
+h :: [Maybe Int] -> [Int]
+h ms = [ x | Just x <- ms ]
+
+main :: IO ()
+main = do
+  Just v <- pure (Just 1)
+  print (f (Just v) + g (Just 2) + sum (h [Nothing, Just 3]))
+"#;
+    compile(src, Path::new("."), &[]).expect("lambdas, pattern bindings, do-binds and generators are not under the check");
 }

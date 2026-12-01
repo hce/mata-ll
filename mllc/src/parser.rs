@@ -3839,7 +3839,7 @@ impl Parser {
             // tail, so it carries the head operands of all of them.
             let operand_cons =
                 tail.iter_mut().flat_map(|eq| std::mem::take(&mut eq.operand_cons)).collect();
-            let rows = tail
+            let rows: Vec<MatchRow> = tail
                 .into_iter()
                 .map(|eq| MatchRow {
                     patterns: eq.patterns,
@@ -3847,14 +3847,26 @@ impl Parser {
                     where_binds: eq.where_binds,
                 })
                 .collect();
-            // (Plain variables: a local function's equations are not under
-            // the coverage check — CAVEATS, "`let` and `where`" — so
-            // nothing would read the patterns they stand for.)
+            // The collapsed equation's parameters keep the patterns the
+            // tail's equations wrote in their place (`Pattern::Lowered`),
+            // exactly as a top-level clause group's do
+            // (`desugar_pattern_guard_clauses`): a local function is under
+            // the same coverage check, which judges those rows and not the
+            // variables.
+            let written = Self::written_columns(&rows, arity);
             let (params, body) = self.collapse_match_rows(&name, arity, rows);
             defs.push(LocalDef {
                 operand_cons,
                 span: Some(span),
-                ..LocalDef::new(name, params.into_iter().map(Pattern::Var).collect(), body)
+                ..LocalDef::new(
+                    name,
+                    params
+                        .into_iter()
+                        .zip(written)
+                        .map(|(binder, written)| Pattern::Lowered { binder, written })
+                        .collect(),
+                    body,
+                )
             });
         }
         defs

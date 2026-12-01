@@ -423,6 +423,20 @@ patterns they stand for (\texttt{Pattern::Lowered}), and
 \texttt{coverage::written\_rows} puts those rows back.  Guards are no part
 of a row there; every row covers what its patterns match.
 
+Every function definition is asked about, whatever binds it.
+\texttt{check\_function} asks for the equations of a top-level function, a
+method and a class default, and \texttt{local\_function\_coverage} for the
+functions of a local binding group; it is called by the two places that
+infer such a group, \texttt{check\_clause\_in} (a \texttt{where} group) and
+\texttt{infer\_let\_group} (every \texttt{let}), so a local function is
+checked at any depth.  A local function need not declare its type, so its
+check runs once the whole group is inferred and reads the columns' types
+off the type inference has given the function by then.  A column with a
+constructor pattern has that constructor's type; a column of variables
+matches every value and needs none.  The parser keeps the written patterns
+of a local group it collapses (\texttt{lower\_local\_equations}) in
+\texttt{Pattern::Lowered}, as for a top-level group.
+
 Every case in the typed tree is total: that is what the stages after the
 checker rely on, and one function establishes it.  \texttt{check\_case} asks
 the coverage matrix in its proving posture (\texttt{Posture::Prove}: a literal

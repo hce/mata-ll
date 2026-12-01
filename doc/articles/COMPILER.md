@@ -185,8 +185,10 @@ Two ordering facts that are easy to get wrong and matter:
   `written` is the coverage check (`coverage::written_rows`, §6). Until
   2026-12 the collapsed row was plain variables, and a group with a
   pattern guard was complete to the checker whatever it left out. A
-  local function's collapsed equation keeps plain variables: its
-  equations are not under the check (CAVEATS.md).
+  local function's collapsed equation (`lower_local_equations`: the
+  equations from the first guarded one that is not the last) is written
+  the same way, so no lowering ahead of the checker hides a pattern a
+  function definition wrote.
   A top-level function clause is the one right-hand side that is NOT
   lowered when it has plain guards and a `where` group: `Clause` carries
   `where_binds` to the emitter, which opens the group before the guards
@@ -1813,8 +1815,28 @@ covers what its patterns match (CAVEATS.md) —, while the proof leaves
 out an alternative whose guards may all fail and takes a lowered
 variable for the catch-all it is. `check_function` asks for a
 function's equations (top-level functions, instance methods, class
-defaults, selectors), `check_case` for a case's alternatives. A local
-function's equations are not asked about.
+defaults, selectors), `check_case` for a case's alternatives, and
+`local_function_coverage` for the functions of a local binding group —
+called by the two places that infer one, `check_clause_in` for a
+`where` group and `infer_let_group` for every `let` (a let-expression,
+a do-`let`, a guard's or comprehension's `let`, the `let` an
+equation's or alternative's own `where` block is lowered to), so a
+local function is checked at any depth and in whatever it is nested. A
+local function is the run of adjacent `LocalDef`s of one name with
+parameter patterns; its rows are those equations' patterns through
+`written_rows`. The top-level check reads the columns' types off the
+declared signature; a local function need not have one, so the check
+runs when the whole group has been inferred and takes the function's
+type as inference has it by then — its signature, or its
+pre-registered variable under the group's substitution — the knowledge
+`check_case` has of a scrutinee. That is enough by construction: a
+column that holds a constructor pattern was unified with the
+constructor's result type (a GADT index included), and a column of
+variables matches every value whatever its type, so a function
+polymorphic in a column is judged without that type; a type argument
+still open reads as any type. The diagnostic stands at the first
+equation and its context line is the binding's frame
+(`local_binding_frame`: "the where-binding 'go' (definition of 'f')").
 
 A function's equations are not under that invariant. Their fall-off is
 the match compiler's: `pattern_match_block_tails` ends every clause

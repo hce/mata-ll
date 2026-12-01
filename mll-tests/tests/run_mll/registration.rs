@@ -344,6 +344,9 @@ mll_test!(ffi_strictness, "ffi_strictness.mll");
 mll_test!(where_func_order, "where_func_order.mll");
 mll_test!(local_fn_equations, "local_fn_equations.mll");
 mll_test!(local_guard_fallthrough, "local_guard_fallthrough.mll");
+// D10: local functions are under the coverage check; the complete ones of
+// every kind of group compile and evaluate as under GHC.
+mll_test!(local_function_coverage, "local_function_coverage.mll");
 mll_test!(where_fn_in_pattern_guard, "where_fn_in_pattern_guard.mll");
 mll_test!(gadt_pattern_guards, "gadt_pattern_guards.mll");
 mll_test!(coverage_written_matches, "coverage_written_matches.mll");

@@ -1061,11 +1061,12 @@ than four included. Where the two differ:
 - **Fractional literals.** GHC repeats a fractional literal as the
   source spelled it (`1.50`, `1e3`); mata-ll writes the value as `show`
   does (`1.5`, `1000.0`).
-- **What is not checked.** The equations of a local function (`where`,
-  `let`, do-`let`) are not under the check, where GHC warns as for a
-  top-level function; a lambda over a pattern and a pattern binding are
-  not either (GHC: `-Wincomplete-uni-patterns`). All three fail at run
-  time for a value they do not match.
+- **What is not checked.** A lambda over a pattern and a pattern
+  binding are not under the check (GHC: `-Wincomplete-uni-patterns`,
+  which `-Wall` turns on); both fail at run time for a value they do
+  not match. Every function definition is checked — a local function
+  of a `where`, `let` or do-`let` group exactly like a top-level one,
+  with GHC's list ("In an equation for 'go'").
 - **Precision.** Coverage that rests on a GADT's index in a nested
   pattern or across columns is not decided: a constructor of an
   index-refined type that a row matches counts as covering every value

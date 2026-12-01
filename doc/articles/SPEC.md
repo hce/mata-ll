@@ -1596,7 +1596,9 @@ program may define, and so is `~`. The prefix spelling in an expression
 is an error ("Bang pattern in expression context: !y").
 
 Non-exhaustive function definitions and case expressions are rejected
-at compile time (the type checker performs exhaustiveness checking).
+at compile time (the type checker performs exhaustiveness checking) —
+every function definition, a local one of a `where`, `let` or do-`let`
+group like a top-level one.
 What the check cannot decide — literals without a catch-all, guards
 that may all fail — compiles to a match that fails at run time for the
 values it leaves out, with GHC's text for the construct: a case raises

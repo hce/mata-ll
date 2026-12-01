@@ -4011,6 +4011,87 @@ API of the `mllc` library crate.)
 
 ### Changed
 
+- **A local function is coverage-checked like a top-level one, and an
+  incomplete one is rejected** (breaking for a program with a local
+  function that leaves a constructor out; decision D10, made by the user
+  on 2026-12-01). Every function definition is now under the one
+  coverage check, whatever binds it: a top-level function, an instance
+  method, a class default — as before — and a function of a `where`
+  group, a `let` or a do-block `let`, at any depth of nesting (inside
+  another local function, a case alternative's `where`, a lambda, a
+  guard's or a comprehension's `let`, an instance method), with guards
+  or without, with a signature or without. The postures are the
+  top-level ones: equations that leave a constructor out are a compile
+  error naming the missing patterns; a number or string literal no
+  equation lists is the warning "literal patterns in 'go' have no
+  catch-all"; guards that may all fail are accepted. The list of
+  missing patterns is GHC's for the definition (`-Wincomplete-patterns`,
+  "In an equation for 'go'"), compared string by string over the
+  constructs GHC warns about, with the documented differences of every
+  match (guards, strings: HASKDIFF, "Incomplete matches"). So
+
+  ```haskell
+  total :: [Int] -> Int
+  total xs = go xs
+    where
+      go [x] = x
+      go (x : rest) = x + go rest
+  ```
+
+  no longer compiles:
+
+  ```
+  Type error: Non-exhaustive patterns in 'go': missing patterns for []
+    at 4:5, in the where-binding 'go' (definition of 'total')
+  ```
+
+  Before, a local function's equations were not checked (CAVEATS
+  listed it among the gaps): the program compiled and `go []` raised
+  `Non-exhaustive patterns in function go` at run time, where GHC warns
+  at compile time exactly as for a top-level function. To rewrite:
+  add the equation the error names, as one would to silence GHC's
+  warning — the result for that value, or `go [] = error "…"` where it
+  cannot arrive (the text of the old run-time failure was
+  `Non-exhaustive patterns in function <name>`). Pattern PARAMETERS on
+  local bindings stay supported, refutable ones included; only leaving
+  a constructor out is rejected. What stays outside the check, as
+  documented: a lambda over a pattern and a pattern binding (GHC's
+  `-Wincomplete-uni-patterns`), a do-bind pattern (`fail`) and a
+  comprehension generator (a filter). New diagnostics for programs that
+  compiled before: besides the error, the literal-gap warning for a
+  local function such as `where go 0 = …; go 1 = …`. Mechanism:
+  `Checker::local_function_coverage` (typechecker/infer.rs) hands the
+  equations of each function of a local group to `report_coverage`,
+  the entry the top-level check uses; it is called by the two places
+  that infer a local group, `check_clause_in` (`where`) and
+  `infer_let_group` (every `let`). A local function need not declare
+  its type, so the check runs when the whole group is inferred and
+  reads the columns' types off the function's type as inference has it
+  then (its signature, or its pre-registered variable under the group's
+  substitution): a column with a constructor pattern has that
+  constructor's type, a GADT index included, and a column of variables
+  matches every value whatever its type, so a function polymorphic in
+  a column is judged without it. The one lowering ahead of the checker
+  that still hid written patterns — `lower_local_equations`, which
+  collapses a local group from its first guarded equation that is not
+  the last into one equation over fresh variables — now writes
+  `Pattern::Lowered` like the top-level lowering, so the check reads
+  the patterns the program wrote. What had to be completed: the
+  Prelude's `foldr1`, whose local `go [x]; go (x : xs)` lacked `[]` and
+  now has base's third equation (`go [] = errorEmptyList "foldr1"`,
+  the text `Prelude.foldr1: empty list` its caller already raised — the
+  equation is not reachable through `foldr1`), and
+  `experiments/rectype.mll`. The tests that pinned "accepted, fails at
+  run time" for a constructor gap pin the rejection:
+  `local_binding_pattern_parameter_is_supported` keeps its accepting
+  half with the definition completed, `cases/let_pattern_params.mll`
+  completes its refutable local function (golden regenerated), and
+  `cases/do_pattern_bind_failure.mll` reaches the local function's
+  run-time failure through a guard that refuses, which is still
+  accepted; `cases/function_match_failure.mll` pins that text for
+  literal gaps and guards as before. New: `cases/local_function_coverage.mll`
+  (GHC-goldened) and the `local_function_*` tests of compile_errors.rs.
+
 - **A type that would need a `nil` where a Lua table has no place for
   one is rejected at the declaration, not refused by the marshaller at
   run time** (breaking for a program that hands such a type to Lua;

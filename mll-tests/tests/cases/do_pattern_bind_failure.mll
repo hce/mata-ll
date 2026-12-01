@@ -20,11 +20,16 @@ main = do
     -- An irrefutable pattern has no fallback arm and cannot fail.
     (a, b) <- return (1, 2)
     print (a + b)
-    -- The A14 counterpart: a refutable PATTERN PARAMETER's fallback (GHC's
-    -- partial-function semantics). `try (return e)` would not catch a pure
-    -- bottom — the eagerness contract, see CAVEATS — so the mismatch is
-    -- forced inside the action.
-    r2 <- try (print (let g (Just v) = v in g (Nothing :: Maybe Int)))
+    -- The A14 counterpart: the fallback of a local function with refutable
+    -- PATTERN PARAMETERS (GHC's partial-function semantics). Its equations
+    -- name every constructor — one that left `Nothing` out is a compile
+    -- error (D10; compile_errors.rs) — and the value that gets past them
+    -- is the one the first equation's guard refuses. `try (return e)`
+    -- would not catch a pure bottom — the eagerness contract, see CAVEATS
+    -- — so the mismatch is forced inside the action.
+    let g (Just v) | v > 0 = v
+        g Nothing = 0
+    r2 <- try (print (g (Just (0 :: Int))))
     case r2 of
         Left msg -> putStrLn msg
         Right _ -> putStrLn "unreachable"

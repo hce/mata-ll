@@ -158,11 +158,26 @@ the error names the function and the parameter.
 
 ## Non-exhaustive patterns are rejected at compile time (mostly)
 
-When a case expression or the equations of a top-level function, an
-instance method or a class default method don't cover all constructors,
-the compiler rejects the match with a hard error naming what is missing:
+When a case expression or the equations of a function don't cover all
+constructors, the compiler rejects the match with a hard error naming
+what is missing:
 
     Type error: Non-exhaustive patterns in 'name': missing patterns for Blue
+
+Every function definition is under the check, whatever binds it: a
+top-level function, an instance method, a class default method, and a
+LOCAL function of a `where` group, a `let` or a do-block `let`, at any
+depth of nesting, with a type signature or without one. A local
+function's error stands at its first equation and names the binding and
+the definition it belongs to:
+
+    Type error: Non-exhaustive patterns in 'go': missing patterns for []
+      at 4:5, in the where-binding 'go' (definition of 'total')
+
+(Up to version 0.1.8 a local function's equations were not checked and
+failed at run time for a value they left out. Complete such a function
+with the equation the error names — `go [] = error "…"` where the value
+cannot arrive —, as one would to silence GHC's warning.)
 
 The check is GHC's `-Wincomplete-patterns`, made an error: every argument
 column of a function's equations participates, tuples are checked
@@ -214,10 +229,6 @@ that fails at run time for the values it leaves out:
     an index-refined type are trusted; only missing constructors
     (filtered by the index of the value they would build) are still
     reported;
-  - the equations of a LOCAL function (`where`, `let`, do-`let`): they
-    are not checked, and a value none of them takes raises
-    `Non-exhaustive patterns in function <name>` at run time ("`let` bindings",
-    below). GHC warns about them as about a top-level function's;
   - a lambda over a pattern (`\(Just x) -> x`) and a pattern binding
     (`let Just k = m`): the match fails at run time, when it is made (for
     the binding: when one of its variables is first used). These are
@@ -529,7 +540,12 @@ like a top-level one, in `let`, do-`let` and `where` alike: the
 equations of one name follow each other directly, a guard chain that
 runs out falls through to the NEXT equation, and only past the last
 equation does a mismatch raise `Non-exhaustive patterns in function
-<name>` at run time (GHC's partial-function semantics and text):
+<name>` at run time (GHC's partial-function semantics and text). Which
+mismatches can get that far is the same as for a top-level function:
+equations that leave a constructor out are a compile error
+("Non-exhaustive patterns are rejected at compile time", above), and
+what is left for run time is a number or string literal no equation
+lists and a value whose guards all fail:
 
     let classify x | x > 10 = "big"
         classify 0 = "zero"

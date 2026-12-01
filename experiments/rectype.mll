@@ -43,6 +43,7 @@ trie l  = (makeTree . sort) (count l [])
     makeTree ((k, cnt):[])              = Leaf k cnt
     makeTree ((k1, cnt1):(k2, cnt2):[]) = Branch (Leaf k1 cnt1) (Leaf k2 cnt2)
     makeTree ((k, cnt):rest)            = Branch (Leaf k cnt) (makeTree rest)
+    makeTree []                         = error "Non-exhaustive patterns in function makeTree"
 
 main :: IO ()
 main = do

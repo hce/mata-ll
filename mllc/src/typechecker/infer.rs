@@ -1280,6 +1280,9 @@ impl Checker {
             }
             twhere.push(tdef);
         }
+        self.local_function_coverage(&clause.where_binds, LocalGroup::Where, &where_patterns, |last| {
+            where_reg_tys[last].apply_subst(&subst)
+        });
 
         // Generalize each where-binding over the outer environment, exactly
         // infer_let_group's step: the group's own registrations come out
@@ -1711,6 +1714,9 @@ impl Checker {
             failed[slot] |= self.errors.len() > errors_before;
             tbinds.push(tdef);
         }
+        self.local_function_coverage(binds, LocalGroup::Let, &let_patterns, |last| {
+            fresh_tys[slot_of[binds[last].name.as_str()]].apply_subst(&subst)
+        });
 
         // Take the group's monomorphic pre-registrations back out, restoring
         // any shadowed outer schemes: generalization must see exactly the
@@ -1779,6 +1785,69 @@ impl Checker {
         }
 
         Ok((tbinds, env, subst))
+    }
+
+    /// Coverage of the local functions of one binding group — `where`,
+    /// `let`, do-`let`, whatever the group is nested in: the check a
+    /// top-level function's equations get (`check_function`), by the same
+    /// procedure (`report_coverage`) over the equations as the program
+    /// wrote them (`written_rows`). A function is the run of adjacent
+    /// bindings of one name that take arguments (`close_local_group`); a
+    /// value binding matches nothing, and a pattern binding's match is not
+    /// a function's (GHC's -Wincomplete-uni-patterns, not checked).
+    ///
+    /// It runs once the whole group is inferred, because a local function
+    /// need not declare its type: `ty_of` gives the type the group's
+    /// inference has arrived at for the function whose last equation is
+    /// the binding of that index — its signature where it has one, else
+    /// what its equations and the uses inside the group made of its
+    /// pre-registered variable. That is as much as a case knows of its
+    /// scrutinee where it stands (`check_case`), and all the check needs:
+    /// a column with a constructor pattern has the constructor's type from
+    /// that pattern (a GADT index included, since an undeclared parameter
+    /// is unified with the constructor's result type), and a column of
+    /// variables and wildcards matches every value whatever its type is,
+    /// so a function polymorphic in such a column is judged without it.
+    /// A type argument still open here is one the function is polymorphic
+    /// in or one a later use will fix; it is read as "any type", which
+    /// asks for every constructor of an index-refined type that could
+    /// arrive at some instantiation.
+    fn local_function_coverage(
+        &mut self,
+        binds: &[LocalDef],
+        group: LocalGroup,
+        pattern_bindings: &[Span],
+        ty_of: impl Fn(usize) -> Ty,
+    ) {
+        let mut start = 0;
+        while start < binds.len() {
+            let first = &binds[start];
+            let mut end = start + 1;
+            while end < binds.len() && binds[end].name == first.name {
+                end += 1;
+            }
+            let equations = &binds[start..end];
+            start = end;
+            if first.patterns.is_empty() {
+                continue;
+            }
+            let width = first.patterns.len();
+            let rows = written_rows(
+                equations.iter().filter(|ld| ld.patterns.len() == width).map(|ld| ld.patterns.as_slice()),
+            );
+            let col_tys = argument_types(&ty_of(end - 1), width);
+            // The diagnostic is IN the local binding: its context line
+            // names the binding and the definition it belongs to, as every
+            // other diagnostic of the binding does (`in_binding`).
+            let frame = local_binding_frame(first, group, pattern_bindings);
+            let framed = frame.is_some();
+            self.ctx_stack.extend(frame);
+            let ctx = self.context_now().unwrap_or_else(|| "this definition".to_string());
+            if framed {
+                self.ctx_stack.pop();
+            }
+            self.report_coverage(&format!("'{}'", first.name), ctx, &rows, &col_tys, first.span);
+        }
     }
 
     /// Infer one FUNCTION equation of a let group (`f (Just x) y = e`):
