@@ -28,6 +28,13 @@ pub struct DemandInfo {
     /// function name -> Vec<bool> indexed by parameter position.
     /// true = parameter is forced on every code path (strict).
     pub strict_params: HashMap<String, Vec<bool>>,
+    /// The EVALUATION rows of the functions whose result is an IO/ST
+    /// action: function name -> the parameters forced by evaluating a
+    /// saturated call to WHNF — the computation that selects the action —
+    /// as opposed to `strict_params`, which says what is forced once that
+    /// action is also PERFORMED. Always a subset of the `strict_params`
+    /// row. See `evaluated_vars_in`.
+    pub eval_params: HashMap<String, Vec<bool>>,
     /// Structured per-field / per-element demand rows (see `Rows`).
     pub rows: Rows,
 }
@@ -574,14 +581,35 @@ pub fn analyze(module: &TModule) -> DemandInfo {
         }
     }
 
+    // Evaluation rows of the action-returning functions, read off the
+    // converged rows: one more pass of the same equations with the clause
+    // body taken as EVALUATED instead of run (`evaluated_vars_in`), met
+    // per name like the rows themselves and then with the run row — what
+    // evaluation forces, performing forces too.
+    let mut eval_params: HashMap<String, Vec<bool>> = HashMap::new();
+    for (name, members) in &fn_groups {
+        if !members.iter().all(|f| function_returns_action(f)) {
+            continue;
+        }
+        let Some(run_row) = strict_params.get(*name) else { continue };
+        let mut row = run_row.clone();
+        for func in members {
+            let e = analyze_function_with(func, &strict_params, true);
+            for (i, r) in row.iter_mut().enumerate() {
+                *r = *r && e.get(i).copied().unwrap_or(false);
+            }
+        }
+        eval_params.insert((*name).to_string(), row);
+    }
+
     let rows = analyze_rows(module, &strict_params);
 
     if std::env::var("MLL_DEBUG_DEMAND").is_ok() {
         let mut names: Vec<&String> = strict_params.keys().collect();
         names.sort();
         for n in names {
-            eprintln!("DEMAND {} {:?} run={:?} deep={:?} deep_result={}",
-                n, strict_params[n],
+            eprintln!("DEMAND {} {:?} eval={:?} run={:?} deep={:?} deep_result={}",
+                n, strict_params[n], eval_params.get(n.as_str()),
                 rows.run.get(n.as_str()), rows.deep.get(n.as_str()),
                 rows.deep_result.contains(n.as_str()));
         }
@@ -606,7 +634,18 @@ pub fn analyze(module: &TModule) -> DemandInfo {
         }
     }
 
-    DemandInfo { strict_params, rows }
+    DemandInfo { strict_params, eval_params, rows }
+}
+
+/// Does every equation of `func` yield an IO/ST action? Decided by the
+/// type of the clause results, which is the function's result type once
+/// its (eta-padded) parameters are applied.
+fn function_returns_action(func: &TFunction) -> bool {
+    !func.clauses.is_empty()
+        && func.clauses.iter().all(|c| {
+            let result = c.body.as_ref().or_else(|| c.guards.first().map(|g| &g.body));
+            result.is_some_and(|b| is_action_value_ty(&b.ty))
+        })
 }
 
 /// Group same-named functions (with at least one clause) in first-seen
@@ -637,6 +676,14 @@ fn group_by_name<'a>(functions: &[&'a TFunction]) -> Vec<(&'a str, Vec<&'a TFunc
 
 /// Analyze a single function's parameter strictness.
 fn analyze_function(func: &TFunction, env: &HashMap<String, Vec<bool>>) -> Vec<bool> {
+    analyze_function_with(func, env, false)
+}
+
+/// `analyze_function`, with the clause results read as RUN (`eval` false:
+/// the rows of `strict_params`) or as merely EVALUATED (`eval` true: the
+/// evaluation rows of an action-returning function, see
+/// `evaluated_vars_in`).
+fn analyze_function_with(func: &TFunction, env: &HashMap<String, Vec<bool>>, eval: bool) -> Vec<bool> {
     let clauses = &func.clauses;
     if clauses.is_empty() {
         return vec![];
@@ -675,7 +722,7 @@ fn analyze_function(func: &TFunction, env: &HashMap<String, Vec<bool>>) -> Vec<b
     let mut strict = vec![true; arity];
 
     for clause in clauses {
-        let clause_strict = analyze_clause(clause, arity, env);
+        let clause_strict = analyze_equation(clause_view(clause), arity, env, &|_| false, eval);
         // A parameter is strict only if it's strict in ALL clauses.
         for i in 0..arity {
             strict[i] = strict[i] && clause_strict[i];
@@ -683,11 +730,6 @@ fn analyze_function(func: &TFunction, env: &HashMap<String, Vec<bool>>) -> Vec<b
     }
 
     strict
-}
-
-/// Analyze a single clause's parameter strictness.
-fn analyze_clause(clause: &TClause, arity: usize, env: &HashMap<String, Vec<bool>>) -> Vec<bool> {
-    analyze_equation(clause_view(clause), arity, env, &|_| false)
 }
 
 /// The clause-wide shadowed-name over-approximation: every name bound by
@@ -733,6 +775,7 @@ fn analyze_equation(
     arity: usize,
     env: &HashMap<String, Vec<bool>>,
     parent_shadowed: Shadowed,
+    eval: bool,
 ) -> Vec<bool> {
     // Where-bound local FUNCTIONS get real strictness rows and
     // captured-demand sets, visible only inside this clause (the extended
@@ -797,12 +840,23 @@ fn analyze_equation(
     // The closure must run BEFORE guard sets are intersected — two guards
     // that demand the same parameter through different where-bindings (or
     // one directly and one through a binding) still make it strict.
+    // The walker of a clause RESULT and of a demanded where-bound value:
+    // the run reading, or the evaluation reading of an action-returning
+    // equation (`eval`), which differs from it on action-typed
+    // expressions only.
+    let result_vars = |e: &TExpr| -> HashSet<String> {
+        if eval {
+            evaluated_vars_in(e, env, &local_caps, shadowed)
+        } else {
+            demanded_vars_in(e, env, &local_caps, shadowed)
+        }
+    };
     let close = |mut s: HashSet<String>| -> HashSet<String> {
         loop {
             let mut changed = false;
             for b in clause.where_binds {
                 if b.patterns.is_empty() && s.contains(&b.name) {
-                    for v in demanded_vars_in(&b.body, env, &local_caps, shadowed) {
+                    for v in result_vars(&b.body) {
                         if s.insert(v) {
                             changed = true;
                         }
@@ -815,7 +869,14 @@ fn analyze_equation(
         }
     };
     let mut demanded = if clause.guards.is_empty() {
-        close(demanded_vars_in(clause.body.expect("guard-free equation has a body"), env, &local_caps, shadowed))
+        close(result_vars(clause.body.expect("guard-free equation has a body")))
+    } else if eval {
+        guard_chain(
+            clause.guards,
+            shadowed,
+            &mut |c: &TExpr| close(demanded_vars_in(c, env, &local_caps, shadowed)),
+            &mut |b: &TExpr| close(result_vars(b)),
+        )
     } else {
         demanded_guards_with(clause.guards, env, &local_caps, shadowed, &close)
     };
@@ -1094,8 +1155,9 @@ pub fn local_fn_strict_params(
     clause: &TClause,
     env: &HashMap<String, Vec<bool>>,
     shadowed: Shadowed,
-) -> HashMap<String, Vec<bool>> {
-    local_fn_demand(clause_view(clause), env, shadowed).rows
+) -> LocalStrictRows {
+    let d = local_fn_demand(clause_view(clause), env, shadowed);
+    LocalStrictRows { run: d.rows, eval: d.eval_rows }
 }
 
 /// `local_fn_strict_params` for a `let` group (a let-expression, a
@@ -1108,8 +1170,9 @@ pub fn let_fn_strict_params(
     body: &TExpr,
     env: &HashMap<String, Vec<bool>>,
     shadowed: Shadowed,
-) -> HashMap<String, Vec<bool>> {
-    local_fn_demand(let_group_view(binds, body), env, shadowed).rows
+) -> LocalStrictRows {
+    let d = local_fn_demand(let_group_view(binds, body), env, shadowed);
+    LocalStrictRows { run: d.rows, eval: d.eval_rows }
 }
 
 /// What `local_fn_demand` computes for one clause: the strictness rows of
@@ -1119,14 +1182,32 @@ pub fn let_fn_strict_params(
 /// clause body can use it as is.
 struct LocalFnDemand {
     rows: HashMap<String, Vec<bool>>,
+    /// The evaluation rows of the action-returning locals among `rows`
+    /// (see `DemandInfo::eval_params`, the module-level twin).
+    eval_rows: HashMap<String, Vec<bool>>,
     captured: CapturedEnv,
     env: Option<HashMap<String, Vec<bool>>>,
 }
 
 impl LocalFnDemand {
     fn empty() -> Self {
-        LocalFnDemand { rows: HashMap::new(), captured: CapturedEnv::new(), env: None }
+        LocalFnDemand {
+            rows: HashMap::new(),
+            eval_rows: HashMap::new(),
+            captured: CapturedEnv::new(),
+            env: None,
+        }
     }
+}
+
+/// The strictness rows of a group of local functions, as codegen installs
+/// them for the group's scope: `run` is what a saturated call forces once
+/// its result is demanded — and, for an action, performed; `eval` holds,
+/// for the locals that return an IO/ST action, what merely evaluating the
+/// call forces.
+pub struct LocalStrictRows {
+    pub run: HashMap<String, Vec<bool>>,
+    pub eval: HashMap<String, Vec<bool>>,
 }
 
 /// Strict rows AND captured-demand sets for a clause's where-bound local
@@ -1284,7 +1365,7 @@ fn local_fn_demand(
         for (name, arity, clauses) in &group_clauses {
             let mut row = vec![true; *arity];
             for c in clauses {
-                let cs = analyze_equation(*c, *arity, &ext, group_shadowed);
+                let cs = analyze_equation(*c, *arity, &ext, group_shadowed, false);
                 for i in 0..*arity {
                     row[i] = row[i] && cs[i];
                 }
@@ -1351,7 +1432,26 @@ fn local_fn_demand(
         .iter()
         .map(|(name, _, _)| (name.clone(), ext.get(name).cloned().unwrap_or_default()))
         .collect();
-    LocalFnDemand { rows, captured, env: Some(ext) }
+    // Evaluation rows of the action-returning groups, read off the
+    // converged rows exactly as the module-level ones are (`analyze`).
+    let mut eval_rows: HashMap<String, Vec<bool>> = HashMap::new();
+    for (name, arity, clauses) in &group_clauses {
+        let returns_action = clauses
+            .iter()
+            .all(|c| c.body.is_some_and(|b| is_action_value_ty(&b.ty)));
+        if !returns_action {
+            continue;
+        }
+        let mut row = rows.get(name).cloned().unwrap_or_default();
+        for c in clauses {
+            let e = analyze_equation(*c, *arity, &ext, group_shadowed, true);
+            for (i, r) in row.iter_mut().enumerate() {
+                *r = *r && e.get(i).copied().unwrap_or(false);
+            }
+        }
+        eval_rows.insert(name.clone(), row);
+    }
+    LocalFnDemand { rows, eval_rows, captured, env: Some(ext) }
 }
 
 /// Names bound by an inner construct anywhere inside `expr`: lambda
@@ -1464,12 +1564,16 @@ fn demand_strict_args<'a>(
 }
 
 /// The demand contribution of forcing `e` to WHNF in a position that does
-/// NOT run it: for an action-typed expression the WHNF is a suspended
-/// closure (the emitter defers the whole chain), so `seq`-ing or
-/// strictly-passing an action value forces none of its interior — GHC
-/// agrees (`act \`seq\` pure 42` never runs act). Everything else forces
-/// normally. The clause-body walk stays un-gated: rows model demand when
-/// the function RUNS, and a body-position chain does run.
+/// NOT run it: for an action-typed expression the WHNF is the action
+/// value, and what evaluating to it forces is not what running it forces
+/// (`evaluated_vars_in`) — `seq`-ing or strictly-passing an action value
+/// forces nothing a statement of it reads (`act \`seq\` pure 42` never
+/// runs act). This walker's rows read a clause result as run, so for an
+/// action it claims nothing here: the safe side of an under-approximation
+/// (the selection the evaluation does force is left unclaimed).
+/// Everything else forces normally. The clause-body walk stays un-gated:
+/// rows model demand when the function RUNS, and a body-position chain
+/// does run.
 fn whnf_only_demands(
     e: &TExpr,
     rec: &dyn Fn(&TExpr) -> HashSet<String>,
@@ -1479,6 +1583,161 @@ fn whnf_only_demands(
     } else {
         rec(e)
     }
+}
+
+/// WHAT EVALUATING AN ACTION FORCES. The set of free variables guaranteed
+/// to be forced when `expr` is evaluated to WHNF and NOT performed.
+///
+/// For every type but an IO/ST action this is `demanded_vars_in`, whose
+/// rows read a clause result as run. For an action the two differ, and the
+/// difference is the language's: evaluating `act x` to WHNF runs the
+/// function body up to the action value — the `if`, the `case`, the
+/// pattern match that selects it — and performs none of it, so a
+/// parameter read only by the selected chain's statements is not forced
+/// (`seq (act undefined) ()` is `()` for `act n = do print n`, and raises
+/// for `act n = case n of …`). The rules:
+///
+///   * a variable is forced (its value is the action);
+///   * `if` and `case` force their condition / scrutinee as everywhere
+///     else and evaluate the branch they select — the shared rules,
+///     with this walker on the branches;
+///   * `let` evaluates its body;
+///   * every other action expression — a bind chain, `pure e`, a call —
+///     claims nothing: the first two are values already, and a call's
+///     own evaluation is the callee's affair (claiming nothing for it is
+///     the safe side of an under-approximation).
+fn evaluated_vars_in(
+    expr: &TExpr,
+    env: &HashMap<String, Vec<bool>>,
+    captured: &CapturedEnv,
+    shadowed: Shadowed,
+) -> HashSet<String> {
+    if !is_action_value_ty(&expr.ty) {
+        return demanded_vars_in(expr, env, captured, shadowed);
+    }
+    let rec = |e: &TExpr| evaluated_vars_in(e, env, captured, shadowed);
+    match &expr.kind {
+        TExprKind::Paren(e) => rec(e),
+        TExprKind::Var(x) => {
+            let mut s = HashSet::new();
+            s.insert(x.clone());
+            s
+        }
+        TExprKind::If { cond, then_branch, else_branch } => if_demand(
+            cond,
+            then_branch,
+            else_branch,
+            shadowed,
+            &mut |e: &TExpr| demanded_vars_in(e, env, captured, shadowed),
+            &mut |e: &TExpr| rec(e),
+        ),
+        TExprKind::Case { scrutinee, branches } => case_demanded_vars(
+            scrutinee,
+            branches,
+            &rec,
+            &rec,
+            &|guards: &[TGuard]| guard_chain(
+                guards,
+                shadowed,
+                &mut |c: &TExpr| demanded_vars_in(c, env, captured, shadowed),
+                &mut |b: &TExpr| rec(b),
+            ),
+        ),
+        TExprKind::Let { binds, body } => let_demanded_vars(binds, body, &rec),
+        _ => HashSet::new(),
+    }
+}
+
+/// THE `case` rule of the boolean analysis, shared by its two walkers
+/// (`demanded_vars_in`, `evaluated_vars_in`): `scrut` is the demand of
+/// taking the scrutinee's WHNF, `body` the walker of an unguarded
+/// alternative's result, `guarded` the demand of a guarded alternative's
+/// chain.
+fn case_demanded_vars(
+    scrutinee: &TExpr,
+    branches: &[TCaseBranch],
+    scrut: &dyn Fn(&TExpr) -> HashSet<String>,
+    body: &dyn Fn(&TExpr) -> HashSet<String>,
+    guarded: &dyn Fn(&[TGuard]) -> HashSet<String>,
+) -> HashSet<String> {
+    // Per-branch demand sets, plus whether the branch demands one of
+    // its own pattern binders (for an irrefutable pattern every
+    // binder aliases the WHOLE scrutinee, so demanding one forces it).
+    // The alternative that fails is bottom and no party to the
+    // intersection below (`TCaseBranch::is_match_failure`).
+    let branch_data: Vec<(HashSet<String>, bool)> = branches.iter()
+        .filter(|b| !b.is_match_failure())
+        .map(|b| {
+        let body_demanded = if b.guards.is_empty() {
+            body(b.plain_body())
+        } else {
+            guarded(&b.guards)
+        };
+        let bound = pattern_bound_vars(&b.pattern);
+        let demands_binding = !body_demanded.is_disjoint(&bound);
+        (
+            body_demanded.difference(&bound).cloned().collect::<HashSet<_>>(),
+            demands_binding,
+        )
+    }).collect();
+    // The scrutinee's demand is keyed on the FIRST pattern, exactly
+    // like codegen's entry force: an irrefutable first pattern binds
+    // the scrutinee UNEVALUATED (later branches are unreachable), so
+    // scrutinizing forces nothing — unless the selected branch's own
+    // body demands the binding, which forces the alias. When the
+    // first pattern inspects the value, scrutinizing forces to WHNF
+    // only (an action-typed scrutinee yields its action value).
+    let first_forces = branches
+        .first()
+        .is_none_or(|b| b.pattern.forces_scrutinee());
+    let mut s = if first_forces || branch_data.first().is_some_and(|(_, db)| *db) {
+        scrut(scrutinee)
+    } else {
+        HashSet::new()
+    };
+    // Intersect demanded vars across all branches.
+    let mut branch_iter = branch_data.into_iter().map(|(set, _)| set);
+    if let Some(first) = branch_iter.next() {
+        let intersection = branch_iter.fold(first, |acc, s| &acc & &s);
+        s.extend(intersection);
+    }
+    s
+}
+
+/// THE `let` rule of the boolean analysis, shared by its two walkers: the
+/// body's demand through `rec`, closed over the group's demanded VALUE
+/// bindings, minus the group's own names.
+fn let_demanded_vars(
+    binds: &[TLocalDef],
+    body: &TExpr,
+    rec: &dyn Fn(&TExpr) -> HashSet<String>,
+) -> HashSet<String> {
+    let mut body_demanded = rec(body);
+    let bound_names: HashSet<String> = binds.iter()
+        .map(|b| b.name.clone())
+        .collect();
+
+    // If the body demands a let-bound variable, the variables
+    // demanded by that binding's definition are also demanded.
+    // VALUE bindings only, mirroring let_group_close and
+    // analyze_equation's close: demanding a local FUNCTION means
+    // demanding the closure, which runs nothing — pulling in its
+    // body's demands (including its own parameter names) would
+    // over-claim strictness for a first-class reference.
+    for bind in binds {
+        if !bind.patterns.is_empty() {
+            continue;
+        }
+        if body_demanded.contains(&bind.name) {
+            body_demanded.extend(rec(&bind.body));
+        }
+    }
+
+    // Remove the let-bound names themselves.
+    for name in &bound_names {
+        body_demanded.remove(name);
+    }
+    body_demanded
 }
 
 /// Core boolean analysis: the set of free variables that are guaranteed to
@@ -1673,79 +1932,15 @@ fn demanded_vars_in(
             &mut |e: &TExpr| rec(e),
         ),
 
-        TExprKind::Case { scrutinee, branches } => {
-            // Per-branch demand sets, plus whether the branch demands one of
-            // its own pattern binders (for an irrefutable pattern every
-            // binder aliases the WHOLE scrutinee, so demanding one forces it).
-            // The alternative that fails is bottom and no party to the
-            // intersection below (`TCaseBranch::is_match_failure`).
-            let branch_data: Vec<(HashSet<String>, bool)> = branches.iter()
-                .filter(|b| !b.is_match_failure())
-                .map(|b| {
-                let body_demanded = if b.guards.is_empty() {
-                    rec(b.plain_body())
-                } else {
-                    demanded_guards_with(&b.guards, env, captured, shadowed, &|s| s)
-                };
-                let bound = pattern_bound_vars(&b.pattern);
-                let demands_binding = !body_demanded.is_disjoint(&bound);
-                (
-                    body_demanded.difference(&bound).cloned().collect::<HashSet<_>>(),
-                    demands_binding,
-                )
-            }).collect();
-            // The scrutinee's demand is keyed on the FIRST pattern, exactly
-            // like codegen's entry force: an irrefutable first pattern binds
-            // the scrutinee UNEVALUATED (later branches are unreachable), so
-            // scrutinizing forces nothing — unless the selected branch's own
-            // body demands the binding, which forces the alias. When the
-            // first pattern inspects the value, scrutinizing forces to WHNF
-            // only (an action-typed scrutinee yields its suspended closure).
-            let first_forces = branches
-                .first()
-                .is_none_or(|b| b.pattern.forces_scrutinee());
-            let mut s = if first_forces || branch_data.first().is_some_and(|(_, db)| *db) {
-                whnf_only_demands(scrutinee, &rec)
-            } else {
-                HashSet::new()
-            };
-            // Intersect demanded vars across all branches.
-            let mut branch_iter = branch_data.into_iter().map(|(set, _)| set);
-            if let Some(first) = branch_iter.next() {
-                let intersection = branch_iter.fold(first, |acc, s| &acc & &s);
-                s.extend(intersection);
-            }
-            s
-        }
+        TExprKind::Case { scrutinee, branches } => case_demanded_vars(
+            scrutinee,
+            branches,
+            &|e: &TExpr| whnf_only_demands(e, &rec),
+            &rec,
+            &|guards: &[TGuard]| demanded_guards_with(guards, env, captured, shadowed, &|s| s),
+        ),
 
-        TExprKind::Let { binds, body } => {
-            let mut body_demanded = rec(body);
-            let bound_names: HashSet<String> = binds.iter()
-                .map(|b| b.name.clone())
-                .collect();
-
-            // If the body demands a let-bound variable, the variables
-            // demanded by that binding's definition are also demanded.
-            // VALUE bindings only, mirroring let_group_close and
-            // analyze_equation's close: demanding a local FUNCTION means
-            // demanding the closure, which runs nothing — pulling in its
-            // body's demands (including its own parameter names) would
-            // over-claim strictness for a first-class reference.
-            for bind in binds {
-                if !bind.patterns.is_empty() {
-                    continue;
-                }
-                if body_demanded.contains(&bind.name) {
-                    body_demanded.extend(rec(&bind.body));
-                }
-            }
-
-            // Remove the let-bound names themselves.
-            for name in &bound_names {
-                body_demanded.remove(name);
-            }
-            body_demanded
-        }
+        TExprKind::Let { binds, body } => let_demanded_vars(binds, body, &rec),
 
         TExprKind::Tuple(_) => {
             // Tuples are lazy — constructing one doesn't force elements.
@@ -2040,8 +2235,9 @@ fn deep_of_ty(ty: &Ty) -> Demand {
 
 /// Whether a type is (or, once fully applied, could be) an IO/ST action
 /// value. Mirrors codegen's `is_nullary_action_type`: such an expression in
-/// a non-run position is SUSPENDED by the emitter, so no argument demand
-/// fires until the action actually runs.
+/// a non-run position is only EVALUATED by the emitted code — to its
+/// action value — so no demand of the action's statements fires until the
+/// action actually runs.
 fn is_action_value_ty(ty: &Ty) -> bool {
     match ty {
         Ty::IO(_) | Ty::LuaIO(_, _) => true,
@@ -2303,9 +2499,9 @@ fn demand_expr<'t>(cx: &RowCx<'_, 't>, expr: &'t TExpr, rd: &Demand, run_pos: bo
             // continuation runs (an earlier raise only replaces one ⊥ with
             // another). The bound variable's demand in the continuation IS
             // the result demand placed on the left action.
-            // OUTSIDE run position the chain is SUSPENDED by the emitter
-            // (a deferred closure, same as demand_app's `suspended` gate):
-            // a seq'd or strictly-passed chain value is only built, so no
+            // OUTSIDE run position the chain is a VALUE (the emitter
+            // builds its closure, same as demand_app's `suspended` gate):
+            // a seq'd or strictly-passed chain is only built, so no
             // interior demand fires — GHC never runs `act` in
             // `act `seq` pure 42`.
             ">>=" | ">>" if is_action_value_ty(&expr.ty) && !run_pos => DemandMap::new(),
@@ -2571,8 +2767,11 @@ fn demand_app<'t>(cx: &RowCx<'_, 't>, expr: &'t TExpr, rd: &Demand, run_pos: boo
         return m;
     }
 
-    // An action-typed application outside run position is SUSPENDED by the
-    // emitter (a deferred closure): none of its argument demands fire here.
+    // An action-typed application outside run position is evaluated to
+    // its action value and not performed: the callee's row — what running
+    // it forces — does not apply, and what evaluating the call forces
+    // (the callee's evaluation row, `call_site_strict_row` in codegen) is
+    // left unclaimed here, the safe side.
     let suspended = is_action_value_ty(&expr.ty) && !run_pos;
 
     // The function expression itself is demanded.
@@ -2907,6 +3106,7 @@ pub fn let_spine_maps<'t>(
     inlined: &dyn Fn(&str) -> bool,
     shadowed: Shadowed,
     rd: &Demand,
+    run_pos: bool,
 ) -> Option<NodeMap<'t, DemandMap>> {
     if !matches!(expr.kind, TExprKind::Let { .. }) {
         return None;
@@ -2931,7 +3131,7 @@ pub fn let_spine_maps<'t>(
     let terminal = cur;
     let mut maps: NodeMap<'_, DemandMap> = NodeMap::with_capacity(spine.len() + 1);
     // Backward pass: the terminal's map, then each enclosing group's.
-    let mut m = demand_expr(&cx, terminal, rd, true);
+    let mut m = demand_expr(&cx, terminal, rd, run_pos);
     maps.insert(terminal, m.clone());
     for node in spine.iter().rev() {
         if let TExprKind::Let { binds, .. } = &node.kind {
@@ -2966,8 +3166,12 @@ pub fn clause_shadow_set(
 }
 
 /// Public entry point for codegen: the demand map of `expr` evaluated with
-/// result demand `rd` in run position (a bind-chain statement or a clause
-/// body — the positions codegen flattens). `locals` carries the rows of
+/// result demand `rd`. `run_pos` says whether an action `expr` is
+/// PERFORMED where it stands (a bind-chain statement or terminal of a
+/// chain that runs, a performer's body — the positions codegen flattens)
+/// or only evaluated to its action value (a value binding's right-hand
+/// side, the result of a function that builds its action: nothing a
+/// chain's statements read is forced by that). `locals` carries the rows of
 /// the where-bound local functions in scope (see `local_fn_rows`); without
 /// them a demand that flows through a call to a where-local is invisible
 /// and the binding stays conservatively thunked.
@@ -2986,12 +3190,13 @@ pub fn demanded_map(
     inlined: &dyn Fn(&str) -> bool,
     shadowed: Shadowed,
     rd: &Demand,
+    run_pos: bool,
 ) -> DemandMap {
     let mut own = HashSet::new();
     collect_rebound_names(expr, &mut own);
     let sh = |n: &str| own.contains(n) || shadowed(n);
     let cx = RowCx { rows, locals, inlined, shadowed: &sh, sites: None };
-    demand_expr(&cx, expr, rd, true)
+    demand_expr(&cx, expr, rd, run_pos)
 }
 
 /// Guard-chain variant of `demanded_map` (same rebound-binder extension).
@@ -3002,6 +3207,7 @@ pub fn demanded_map_guards(
     inlined: &dyn Fn(&str) -> bool,
     shadowed: Shadowed,
     rd: &Demand,
+    run_pos: bool,
 ) -> DemandMap {
     let mut own = HashSet::new();
     for g in guards {
@@ -3010,7 +3216,7 @@ pub fn demanded_map_guards(
     }
     let sh = |n: &str| own.contains(n) || shadowed(n);
     let cx = RowCx { rows, locals, inlined, shadowed: &sh, sites: None };
-    demand_guards_map(&cx, guards, rd, true)
+    demand_guards_map(&cx, guards, rd, run_pos)
 }
 
 /// Compute the structured rows for every function. `strict_params` (the

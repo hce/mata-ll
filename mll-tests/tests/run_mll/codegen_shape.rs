@@ -520,6 +520,77 @@ main = do
     );
 }
 
+/// The continuation of `>>=` is applied to the action's RESULT (W87, review
+/// Q41). A `pure e` whose payload is a suspended computation is the box
+/// `__mll_pure(…)` only where its result escapes to a runner; as the left
+/// operand of a bind it is consumed on the spot, so the payload itself is
+/// the continuation's argument — the box as an argument printed a table
+/// address.
+#[test]
+fn bind_continuation_receives_the_result_not_the_box() {
+    let source = r#"
+greet :: String -> String
+greet "" = "nobody"
+greet s = "hello " <> s
+
+emit :: String -> IO ()
+emit s = putStrLn ("emit " <> s)
+
+main :: IO ()
+main = do
+    pure (greet "a") >>= putStrLn
+    pure (greet "b") >>= emit
+    return (greet "c") >>= (putStrLn . greet)
+"#;
+    let lua = compile(source, Path::new("tests/cases"), &[])
+        .expect("compile should succeed")
+        .lua_code;
+    assert!(
+        !lua.contains("(__mll_pure("),
+        "no continuation may be handed a pure box: {lua}"
+    );
+}
+
+/// The action protocol has ONE place that opens a `__mll_pure` box: the
+/// consuming runner `__mll_run` (W87). The runtime once tested for the box
+/// in five places — a helper, and twice in each runner — and the emitter
+/// had a consumer that went around all of them. Every other consumer of a
+/// result (try_, __mll_run_st, the export and callback wrappers) calls the
+/// runner; the forwarding runner never looks for a box.
+#[test]
+fn the_pure_box_is_opened_in_one_place() {
+    let source = r#"
+import Data.IORef
+
+later :: Int -> IO Int
+later n = do
+    r <- newIORef n
+    v <- readIORef r
+    pure (v `div` (n - n))
+
+main :: IO ()
+main = do
+    r <- try (later 3)
+    case r of
+        Left _ -> putStrLn "left"
+        Right _ -> putStrLn "right"
+    print (runST (pure 1))
+"#;
+    let lua = compile(source, Path::new("tests/cases"), &[])
+        .expect("compile should succeed")
+        .lua_code;
+    assert!(lua.contains("__mll_pure("), "the program builds a box: {lua}");
+    assert_eq!(
+        lua.matches("== __mll_pure_mt").count() + lua.matches("~= __mll_pure_mt").count(),
+        1,
+        "exactly one box test in the emitted module: {lua}"
+    );
+    assert!(
+        lua.contains("__mll_run = function(action)\n"),
+        "the one test lives in the consuming runner: {lua}"
+    );
+}
+
 /// Constructor-level DCE: a `data` definition none of whose constructors is
 /// constructed (`Con`) or matched (pattern) by live code contributes NOTHING
 /// to the emitted Lua. Checked two ways: (1) adding a dead user `data`

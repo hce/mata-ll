@@ -1,0 +1,74 @@
+-- left identity
+hello a
+hello b
+big
+3
+hello c
+emit hello d
+two/hello e
+hello hello f
+hello g
+box hello h
+box hello i
+hello j
+42
+42
+emit False
+small!
+2
+Just "hello just"
+emit hello k
+ignored
+lazy lambda
+bottom raised when printed
+-- pure through control flow
+hello pos
+emit hello neg
+big
+hello nothing
+small!
+big?
+hello zero
+emit big
+hello if
+hello case
+hello let
+-- right identity
+(1,2)
+hello ri
+right identity keeps a bottom unforced
+-- associativity
+(31,41)
+hello as1
+hello as2
+emit hello as
+-- siblings
+hello fmap
+hello hello fmap2
+hello hello ap
+hello lhello r
+hello join
+hello join2
+hello then2
+small
+emit big
+hello when
+emit hello unless
+small
+big
+emit small
+emit big
+["small!","big!"]
+[2,4]
+void
+hello poly
+emit hello poly2
+10
+12
+Just "hello maybe"
+[3,4]
+hello try
+right
+hello catch
+hello ref
+hello last

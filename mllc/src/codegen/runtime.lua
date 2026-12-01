@@ -49,19 +49,15 @@ end
 -- defined first.
 local __mll_hm_reroot
 local __mll_hm_snapshot
--- Tags a suspended `pure`/`return` value — a "pure action" that has escaped its
--- defining function. `__mll_run` unwraps it WITHOUT forcing
--- or calling the payload, so a `pure ⊥` bound across a function boundary does
--- not raise until demanded, and a returned `pure <function>` is delivered as a
--- value rather than mistaken for an action closure to invoke. See gen_action.
+-- Tags a suspended `pure`/`return` value — the pending result of a
+-- performed action whose payload a runner must neither force nor call:
+-- `pure ⊥` bound across a function boundary does not raise until
+-- demanded, and a returned `pure <function>` is delivered as a value
+-- rather than mistaken for an action closure to invoke. The box is the
+-- RESULT side of the action protocol and never an action value itself;
+-- its one invariant and its one consumer are stated at `__mll_run`.
 local __mll_pure_mt = {}
 local function __mll_pure(v) return setmetatable({v}, __mll_pure_mt) end
--- Unwrap a pure box to its payload (leaving anything else untouched, and NOT
--- forcing). Applied wherever the result of running an action is obtained.
-local function __mll_unbox(v)
-    if getmetatable(v) == __mll_pure_mt then return v[1] end
-    return v
-end
 local function __thunk(f) return setmetatable({f, false}, __thunk_mt) end
 -- Closure-free thunks: `{f, false, n, a1..an}` where f is a SHARED
 -- module-level function (__mll_tkf[k], created once at load) and the
@@ -921,64 +917,75 @@ end
 
 -- Run an IO action: force thunks, then call the action closure
 --
--- TWO RUNNERS, ONE BOX CONVENTION. Calling an action closure returns the
--- action's result carrying AT MOST ONE pending `__mll_pure` box (produced by
--- a terminal `pure e` whose payload isn't provably safe to leave bare — see
--- gen_pure_action). `__mll_run` is the CONSUMING runner: it is used wherever
--- the result is actually bound, marshalled, or inspected, and it strips that
--- one pending box (`__mll_unbox(action())`). `__mll_run_tail` below is the
--- FORWARDING runner for `return __mll_run_tail(a)` terminals: it leaves the
--- box on and tail-calls the closure, so Lua's tail-call elimination reclaims
--- the frame and a recursive action chain (`mapM_` over a million-element
--- list) runs in constant stack. The box rides the tail chain untouched until
--- it reaches the one consuming site at the chain's root — every such site
--- (`__mll_run` itself, try_/catch_, __mll_run_st, the export and callback
--- wrappers) applies exactly one unbox to a closure-call result.
+-- THE ACTION PROTOCOL — stated here, and nowhere else.
 --
--- ONE ROOT APPLICATION. A direct-perform function's result needs EXACTLY ONE
--- consumer application: at most one pending closure-call, then at most one
--- unbox — which is precisely what every consuming site (__mll_run,
--- try_/catch_, the export and callback wrappers) applies to a call
--- result. The emitted terminal forms close the invariant
--- inductively: a value / FFI / fused-intrinsic terminal IS the result (no
--- pending work beyond the unbox's no-op); a `pure e` terminal is the bare
--- value or its one `__mll_pure` box (gen_pure_action); a
--- `return __mll_run_tail(a)` terminal leaves at most the one box the
--- forwarding arms preserve; and a bare `return self(...)` tail forwards the
--- callee's result unchanged — the callee's single pending application
--- simply becomes the caller's. That last form is why a direct-perform self
--- tail carries NO runner: wrapping it in `__mll_run_tail` would be a SECOND
--- application, whose `__force` is exactly the pure-payload forcing GHC
--- never performs, and whose argument position pins one stack frame per
--- recursion level where the bare form is a Lua tail call.
+-- An action VALUE is a zero-argument Lua function (an action closure), or
+-- a thunk that evaluates to one. Evaluating an action value to WHNF
+-- (`seq`, a strict field, a bang pattern) forces that thunk and performs
+-- nothing; PERFORMING it calls the closure, and every call performs again.
+--
+-- The RESULT of performing — what an action closure returns, and what a
+-- saturated call of a direct-perform function returns — is the action's
+-- value carrying AT MOST ONE pending `__mll_pure` box. The box is put on
+-- by a terminal `pure e` whose payload is not provably a plain WHNF datum
+-- (codegen `pure_action_ast`): a runner applied to a result would
+-- otherwise force a suspended payload GHC leaves alone, or call a
+-- function-typed one. A box is never an action value and never the
+-- payload of another box.
+--
+-- TWO RUNNERS. Both take an action value OR a result (the emitter wraps
+-- the call of a performer, which has already performed, in the same
+-- runner as an action closure): they force their argument — the identity
+-- on a box and on every result that may travel bare — and call it when it
+-- is a function. `__mll_run` is the CONSUMING runner, the ONE place a box
+-- is opened: it is used wherever the result is bound, passed on, marshalled
+-- or inspected, and what it returns is the action's value, unforced.
+-- `__mll_run_tail` is the FORWARDING runner for `return __mll_run_tail(a)`
+-- terminals and discarded statements: it never looks for a box, and its
+-- function arm is a bare `return action()`, so Lua's tail-call elimination
+-- reclaims the frame and a recursive action chain (`mapM_` over a
+-- million-element list) runs in constant stack. A box rides the tail
+-- chain untouched to the consuming site at the chain's root. Every
+-- consumer of a result goes through `__mll_run`: a bind's right-hand
+-- side, the left operand of `>>=`, try_, __mll_run_st, the export and
+-- callback wrappers. The emitter's one shortcut is the syntactic `pure e`
+-- it consumes on the spot — it emits the payload and never builds the box
+-- (codegen `action_run_ast`).
+--
+-- ONE ROOT APPLICATION. A direct-perform function's result needs EXACTLY
+-- ONE consumer application: at most one pending closure-call, then at
+-- most one unbox — which is precisely what `__mll_run` applies. The
+-- emitted terminal forms close the invariant inductively: a value / FFI /
+-- fused-intrinsic terminal IS the result (no pending work beyond the
+-- unbox's no-op); a `pure e` terminal is the bare value or its one
+-- `__mll_pure` box; a `return __mll_run_tail(a)` terminal leaves at most
+-- the one box the forwarding runner passes through; and a bare `return
+-- self(...)` tail forwards the callee's result unchanged — the callee's
+-- single pending application simply becomes the caller's. That last form
+-- is why a direct-perform self tail carries NO runner: wrapping it in
+-- `__mll_run_tail` would be a SECOND application, whose `__force` is
+-- exactly the pure-payload forcing GHC never performs, and whose argument
+-- position pins one stack frame per recursion level where the bare form
+-- is a Lua tail call.
 __mll_run = function(action)
-    -- A pure action (`pure e`/`return e` that escaped its defining function)
-    -- already carries its result — hand it back UNFORCED. This is the only way
-    -- to distinguish "a thunk that computes which action to run" (force it to
-    -- reach the closure) from "a value-action whose result happens to be a
-    -- thunk or a function" (must NOT force or call it). Check before AND after
-    -- forcing: the action may itself be a thunk that, once run, yields a box.
-    if getmetatable(action) == __mll_pure_mt then return action[1] end
+    -- Forcing reaches the closure behind "a thunk that computes which
+    -- action to run"; a box (a result that already carries its value) is
+    -- no thunk and no function, so it passes both steps untouched and its
+    -- payload is handed back UNFORCED and uncalled below.
     action = __force(action)
+    if type(action) == "function" then action = action() end
     if getmetatable(action) == __mll_pure_mt then return action[1] end
-    -- A closure whose body is a pure action returns a box (e.g. a first-class
-    -- `let a = pure e`); unwrap the result of running it too.
-    if type(action) == "function" then return __mll_unbox(action()) else return action end
+    return action
 end
--- Tail-position runner: same action dispatch as __mll_run (box-check before
--- AND after forcing, for the same thunk-vs-value-action reasons), but it
--- FORWARDS rather than consumes. The function arm is a bare `return action()`
--- — the exact syntactic form Lua eliminates the frame for — and the box arms
--- return the box ITSELF so the payload stays unforced and uncalled, and so
--- the consuming site at the chain's root strips exactly one box (unwrapping
--- here would make an action-valued payload — `pure someBoxedAction` — lose
--- its own box to the consumer's unbox). Emitted only for `return`-position
--- action terminals (gen_bind_chain / gen_tail) and effect statements whose
--- result is discarded; every value position keeps __mll_run.
+-- Forwarding runner (see the protocol above): the same dispatch without
+-- the unbox. A box — given, or reached by forcing — is neither thunk nor
+-- function and is returned as it is, so the payload stays unforced and
+-- uncalled and the consuming site at the chain's root strips exactly one
+-- box. Emitted only for `return`-position action terminals (the bind
+-- chain's and tail_ast's) and effect statements whose result is
+-- discarded; every value position keeps __mll_run.
 local function __mll_run_tail(action)
-    if getmetatable(action) == __mll_pure_mt then return action end
     action = __force(action)
-    if getmetatable(action) == __mll_pure_mt then return action end
     if type(action) == "function" then return action() else return action end
 end
 -- runST: run the state thread AND force its result to WHNF. Demanding

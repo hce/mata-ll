@@ -47,6 +47,8 @@ pub(super) struct ScopeSnapshot {
     var_table_emitted: bool,
     /// Strictness rows of the where-local functions in scope.
     local_strict_params: std::collections::HashMap<String, Vec<bool>>,
+    /// Evaluation rows of the action-returning ones among them.
+    local_eval_params: std::collections::HashMap<String, Vec<bool>>,
     /// Structured twin of `local_strict_params`: their demand rows.
     local_demand_rows: std::collections::HashMap<String, crate::demand::LocalRows>,
     /// Where-bound inline candidates in scope (fused-pipeline inliner).
@@ -70,6 +72,7 @@ impl ScopeSnapshot {
             var_slots_next: cg.var_slots_next,
             var_table_emitted: cg.var_table_emitted,
             local_strict_params: cg.local_strict_params.clone(),
+            local_eval_params: cg.local_eval_params.clone(),
             local_demand_rows: cg.local_demand_rows.clone(),
             local_inline_fns: cg.local_inline_fns.clone(),
             local_fn_arity: cg.local_fn_arity.clone(),
@@ -85,6 +88,7 @@ impl ScopeSnapshot {
         cg.var_slots_next = self.var_slots_next;
         cg.var_table_emitted = self.var_table_emitted;
         cg.local_strict_params = self.local_strict_params;
+        cg.local_eval_params = self.local_eval_params;
         cg.local_demand_rows = self.local_demand_rows;
         cg.local_inline_fns = self.local_inline_fns;
         cg.local_fn_arity = self.local_fn_arity;
@@ -124,6 +128,7 @@ impl VarsSnapshot {
 /// concreteness — is managed by the enclosing emitter's own snapshot.
 pub(super) struct LocalRowsSnapshot {
     local_strict_params: std::collections::HashMap<String, Vec<bool>>,
+    local_eval_params: std::collections::HashMap<String, Vec<bool>>,
     local_demand_rows: std::collections::HashMap<String, crate::demand::LocalRows>,
     local_inline_fns: std::collections::HashMap<String, (Vec<String>, crate::tir::TExpr)>,
     local_fn_arity: std::collections::HashMap<String, usize>,
@@ -133,6 +138,7 @@ impl LocalRowsSnapshot {
     pub(super) fn capture(cg: &CodeGen) -> Self {
         LocalRowsSnapshot {
             local_strict_params: cg.local_strict_params.clone(),
+            local_eval_params: cg.local_eval_params.clone(),
             local_demand_rows: cg.local_demand_rows.clone(),
             local_inline_fns: cg.local_inline_fns.clone(),
             local_fn_arity: cg.local_fn_arity.clone(),
@@ -140,6 +146,7 @@ impl LocalRowsSnapshot {
     }
     pub(super) fn restore(self, cg: &mut CodeGen) {
         cg.local_strict_params = self.local_strict_params;
+        cg.local_eval_params = self.local_eval_params;
         cg.local_demand_rows = self.local_demand_rows;
         cg.local_inline_fns = self.local_inline_fns;
         cg.local_fn_arity = self.local_fn_arity;
@@ -203,7 +210,7 @@ impl CodeGen {
     /// thunked False CAF as a truthy table). `false` merely emits an
     /// idempotent extra force. Mirrors the branch structure of
     /// `function_stmts`' value-binding arm, which debug_asserts agreement.
-    pub(super) fn slot_always_whnf(func: &TFunction) -> bool {
+    pub(super) fn slot_always_whnf(&self, func: &TFunction) -> bool {
         let clauses = &func.clauses;
         let Some(first) = clauses.first() else { return true };
         let type_arity = count_arrows(&func.ty);
@@ -216,7 +223,10 @@ impl CodeGen {
             return true;
         }
         // Value binding: the arms of function_stmts that stay concrete.
-        if matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _) | Ty::Forall(_, _)) {
+        // The action-closure arm (`is_closure_value`), then the ordinary
+        // value rules — which an action that must be EVALUATED to find
+        // what it performs follows like any other value.
+        if self.is_closure_value(func) {
             return true;
         }
         if !first.guards.is_empty() {
@@ -234,6 +244,45 @@ impl CodeGen {
             && Self::is_cheap(first_body)
             && !Self::contains_trapping_op(first_body)
             && !expr_evaluates_global_ref(first_body)
+    }
+
+    /// Is this nullary value binding emitted as a Lua function holding its
+    /// flattened body — the `Ty::Forall` CAF wrapper, or an IO/LuaIO action
+    /// with nothing to evaluate before its first effect
+    /// (`deferring_actions`), whose closure IS the action value? An action
+    /// whose body must be evaluated first (`main = if debug then a else
+    /// b`, `x = error "boom" :: IO ()`, `run = loop 0` over a `loop` that
+    /// selects) is a value like any other: a CAF holding the action its
+    /// body evaluates to, evaluated once, when first demanded.
+    pub(super) fn is_closure_value(&self, func: &TFunction) -> bool {
+        match &func.ty {
+            Ty::Forall(_, _) => true,
+            // (A dictionary-taking nullary action is no value binding:
+            // the function arm emits it as a Lua function over its
+            // dictionaries, and its slot is concrete as every function
+            // slot is.)
+            Ty::IO(_) | Ty::LuaIO(_, _) => {
+                self.deferring_actions.contains(&func.name) || !func.dict_params.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// A nullary IO/LuaIO value binding as `function_stmts`' value arm
+    /// sees it: one clause, no patterns, no guards, nothing to eta-expand,
+    /// no dictionary parameters.
+    pub(super) fn is_nullary_action_value(func: &TFunction) -> bool {
+        let desugared;
+        let func = match Self::desugar_guarded_value(func, &func.name) {
+            Some(f) => { desugared = f; &desugared }
+            None => func,
+        };
+        let [clause] = func.clauses.as_slice() else { return false };
+        clause.patterns.is_empty()
+            && clause.guards.is_empty()
+            && func.dict_params.is_empty()
+            && count_arrows(&func.ty) == 0
+            && matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _))
     }
 
     /// How many VALUE parameters `function_stmts` emits for this definition —
@@ -271,11 +320,13 @@ impl CodeGen {
     /// arm, so the two cannot drift):
     ///
     ///  * the nullary IO/LuaIO value arm (`main :: IO ()`, `loop :: IO a`):
-    ///    one clause, no patterns, no guards, nothing to eta-expand — the
-    ///    slot holds the action closure itself, which is the action VALUE
-    ///    the name denotes; the `Ty::Forall` CAF wrapper that arm also
-    ///    emits is a deferred value, not a performing action, so it is
-    ///    excluded;
+    ///    one clause, no patterns, no guards, nothing to eta-expand, and a
+    ///    body with nothing to evaluate before its first effect
+    ///    (`is_closure_value`) — the slot holds the action closure itself,
+    ///    which is the action VALUE the name denotes; the `Ty::Forall` CAF
+    ///    wrapper that arm also emits is a deferred value, not a performing
+    ///    action, so it is excluded, and so is an action that must be
+    ///    evaluated first, whose slot holds a suspension of its value;
     ///  * the performer of a performer / action-builder pair
     ///    (`splits_performer`) — the name's own slot holds the builder.
     ///
@@ -284,10 +335,11 @@ impl CodeGen {
     /// and guarded functions are two-level builders (dispatch returns an
     /// action closure) and are never direct-perform. Consumed by
     /// `module_stmts` to seed `direct_perform_fns` before emission.
-    pub(super) fn direct_perform_arity(func: &TFunction) -> Option<usize> {
+    pub(super) fn direct_perform_arity(&self, func: &TFunction) -> Option<usize> {
         // A guarded value binding is rewritten first, exactly as
-        // function_stmts does — after the rewrite it is a plain value clause
-        // (never an action type: desugar_guarded_value excludes them).
+        // function_stmts does — after the rewrite it is a plain value
+        // clause (an action-typed one has an `if` chain for its body, and
+        // is never a deferring closure).
         let desugared;
         let func = match Self::desugar_guarded_value(func, &func.name) {
             Some(f) => { desugared = f; &desugared }
@@ -306,7 +358,9 @@ impl CodeGen {
             return None;
         }
         if clause.patterns.is_empty() {
-            return matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _)).then_some(0);
+            return (matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _))
+                && self.is_closure_value(func))
+            .then_some(0);
         }
         Self::splits_performer(func).then_some(clause.patterns.len())
     }
@@ -322,10 +376,13 @@ impl CodeGen {
     /// action-run position (`perform_call_ast`). The function's own slot —
     /// what its name denotes everywhere else: a call in value position, a
     /// first-class reference, a partial application, a dictionary entry,
-    /// an export — holds the action builder, which returns a closure that
-    /// calls the performer when the action is run. So calling the function
+    /// an export — holds the action builder: a closure around the
+    /// performer call when the clause has nothing to evaluate before its
+    /// first effect (`deferring_actions`), and otherwise the clause emitted
+    /// once more as a function that evaluates the selection and returns the
+    /// selected action (`evaluating_builder_block`). So calling the function
     /// value never performs, exactly as applying a Haskell function that
-    /// returns `IO a` only builds the action. Mirrors the arm's dispatch
+    /// returns `IO a` only evaluates to the action. Mirrors the arm's dispatch
     /// (function_stmts records which arm it took and checks it against
     /// this, the `slot_always_whnf` discipline).
     pub(super) fn splits_performer(func: &TFunction) -> bool {
@@ -350,25 +407,29 @@ impl CodeGen {
     }
 
     /// A guarded VALUE binding — one clause, zero patterns, nothing to
-    /// eta-expand, a non-action type — is a CAF whose body is its guard
-    /// chain. Rewrite it into a plain value clause whose body is the
-    /// desugared chain (nested `if` with a non-exhaustive-guards error
-    /// fallback, the same lowering where-bindings get in the parser), so
-    /// the value-binding arm handles it. Without this the clause fell
-    /// through to the function arm and was emitted as a NULLARY Lua
-    /// function while `slot_always_whnf` predicted a WHNF value — use
-    /// sites then read the slot bare and did arithmetic on a function
-    /// value. Action types (IO/LuaIO/Forall) are excluded: their slots
-    /// legitimately hold nullary action functions and the function arm
-    /// emits their guard chains correctly. `shown` is the binding's name
-    /// for the runtime error message (its source name, not its canonical
-    /// one).
-    fn desugar_guarded_value(func: &TFunction, shown: &str) -> Option<TFunction> {
+    /// eta-expand — is a CAF whose body is its guard chain. Rewrite it
+    /// into a plain value clause whose body is the desugared chain (nested
+    /// `if` with a non-exhaustive-guards error fallback, the same lowering
+    /// where-bindings get in the parser), so the value-binding arm handles
+    /// it. Without this the clause fell through to the function arm and
+    /// was emitted as a NULLARY Lua function while `slot_always_whnf`
+    /// predicted a WHNF value — use sites then read the slot bare and did
+    /// arithmetic on a function value. An IO/LuaIO action is such a value
+    /// too: `x | c = a | otherwise = b` is the action its guards select,
+    /// evaluated once, when first demanded — the chain is an `if`, so the
+    /// binding is never a deferring closure (`is_closure_value`). (Action
+    /// types were once excluded here; the nullary function emitted for
+    /// them was run as if it were the action, so its guard chain ran and
+    /// the action it selected was returned as the RESULT, unperformed.)
+    /// The `Ty::Forall` CAF wrapper keeps the function arm. `shown` is the
+    /// binding's name for the runtime error message (its source name, not
+    /// its canonical one).
+    pub(super) fn desugar_guarded_value(func: &TFunction, shown: &str) -> Option<TFunction> {
         let [clause] = func.clauses.as_slice() else { return None };
         if clause.guards.is_empty()
             || !clause.patterns.is_empty()
             || count_arrows(&func.ty) != 0
-            || matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _) | Ty::Forall(_, _))
+            || matches!(&func.ty, Ty::Forall(_, _))
         {
             return None;
         }
@@ -420,6 +481,7 @@ impl CodeGen {
         // runner around an unperformed action; an emitted-but-unpredicted
         // arm merely loses the bare tail. See check_direct_perform_prediction.
         let mut emitted_direct_perform: Option<usize> = None;
+        self.run_entry_forces.clear();
         let scope = ScopeSnapshot::capture(self);
         self.local_count = 0;
         self.var_slots.clear();
@@ -465,7 +527,7 @@ impl CodeGen {
             // where callers expect a directly-callable function.
             // Check if this is a value binding (non-function type) or a
             // zero-arg function (IO action / thunk)
-            let is_io_action = matches!(&func.ty, Ty::IO(_) | Ty::LuaIO(_, _) | Ty::Forall(_, _));
+            let is_io_action = self.is_closure_value(func);
 
             // Which arm emits the value is decided by the value's own shape
             // and never by whether it mentions the binding's name. A value
@@ -486,7 +548,7 @@ impl CodeGen {
                 // chains into sequential local statements instead of nested
                 // IIFEs.
                 let target = self.fn_target(&lua_name);
-                let demanded = self.clause_demanded(&clauses[0]);
+                let demanded = self.clause_demanded(&clauses[0], true);
                 // The where-locals live inside the emitted Lua function only;
                 // their registration ends with its body, before the
                 // definition's own target is written.
@@ -533,7 +595,9 @@ impl CodeGen {
                 let where_scope = VarsSnapshot::capture(self);
                 // The thunked IIFE is its own Lua function scope.
                 let spill = FnSpillScope::enter(self);
-                let demanded = self.clause_demanded(&clauses[0]);
+                // A value: an action-typed one is evaluated by this
+                // thunk, never performed by it.
+                let demanded = self.clause_demanded(&clauses[0], false);
                 let mut body = self.where_binds_stmts(&clauses[0], demanded);
                 body.push(Stmt::Return(self.expr_ast(clauses[0].plain_body())));
                 spill.exit(self);
@@ -567,14 +631,14 @@ impl CodeGen {
             // doubly-forced) value in already-emitted code, so this must
             // fail the compile in release builds too (F11), not just
             // debug-assert.
-            if is_concrete != Self::slot_always_whnf(func) && self.internal_error.is_none() {
+            if is_concrete != self.slot_always_whnf(func) && self.internal_error.is_none() {
                 self.internal_error = Some(format!(
                     "internal: slot_always_whnf out of sync with function_stmts \
                      for '{}' (predicted {}, emitted {}) — an already-emitted \
                      reference chose its force from the wrong belief; please \
                      report this",
                     func.name,
-                    Self::slot_always_whnf(func),
+                    self.slot_always_whnf(func),
                     is_concrete
                 ));
             }
@@ -653,19 +717,57 @@ impl CodeGen {
                         }
                     }
                 }
-                let demanded = self.clause_demanded(clause);
-                body.extend(self.where_binds_stmts(clause, demanded));
+                // What this Lua function does with the clause's action,
+                // which decides where the where group lives and what its
+                // eager bindings may count as demanded (clause_demanded):
+                // an ST function whose body has nothing to evaluate before
+                // its first effect returns ONE closure over the whole
+                // clause, where group included — the group's values are
+                // then evaluated when the action runs, exactly like a
+                // performer's; a performer runs the clause; every other
+                // function evaluates the clause result here, and its where
+                // group with it.
+                let st = eta_count == 0 && Self::returns_st(&func.ty);
+                let st_closure = st
+                    && self.action_eval_is_total_under(clause.plain_body(), &|n| {
+                        clause.where_binds.iter().any(|b| b.name == n)
+                    });
+                let performs = eta_count == 0 && !st && Self::returns_action(&func.ty);
+                if !st_closure {
+                    let demanded = self.clause_demanded(clause, performs);
+                    body.extend(self.where_binds_stmts(clause, demanded));
+                }
                 if eta_count > 0 {
                     // Eta-expand: apply the extra params to the body (see
                     // eta_call_ast for the force-vs-paren callee shapes).
                     let call = self.eta_call_ast(clause.plain_body(), &eta_params);
                     body.push(Stmt::Return(call));
-                } else if Self::returns_st(&func.ty) {
-                    // ST-returning function: wrap body in a closure so the
-                    // function returns an ST action (deferred computation).
-                    // The closure is called by __mll_run in bind chains.
-                    let chain = self.bind_chain_block(clause.plain_body(), true);
-                    body.push(Stmt::Return(Expr::Func(vec![], FuncBody::Block(chain))));
+                } else if st_closure {
+                    // ST-returning function with nothing to evaluate: the
+                    // function returns the action closure over its whole
+                    // body (deferred computation). The closure is called
+                    // by __mll_run in bind chains. The parameters only its
+                    // run forces are forced when it starts.
+                    let vars = self.clause_run_force_vars(func, clause);
+                    self.run_entry_forces
+                        .insert(clause.plain_body() as *const TExpr as usize, vars);
+                    let where_scope = VarsSnapshot::capture(self);
+                    let demanded = self.clause_demanded(clause, true);
+                    let mut chain = self.where_binds_stmts(clause, demanded);
+                    chain.extend(self.bind_chain_block(clause.plain_body(), true).0);
+                    where_scope.restore(self);
+                    body.push(Stmt::Return(Expr::Func(vec![], FuncBody::Block(Block(chain)))));
+                } else if st {
+                    // ST-returning function whose body SELECTS its action
+                    // (an `if`, a `case`, a call): the selection is
+                    // evaluated when the function is applied, and each
+                    // selected chain is the action closure it returns —
+                    // GHC evaluates `f x` to WHNF exactly so. (The whole
+                    // body inside one closure deferred the selection into
+                    // the performance: `seq (f undefined) ()` returned.)
+                    let vars = self.clause_run_force_vars(func, clause);
+                    self.register_run_entry_forces(clause.plain_body(), &vars);
+                    body.extend(self.bind_chain_block(clause.plain_body(), false).0);
                 } else if Self::returns_action(&func.ty) {
                     // IO-returning function: flatten bind chains, performing
                     // sub-actions directly. This Lua function is the
@@ -739,17 +841,24 @@ impl CodeGen {
                 // body (`showsPrec d (Cx a b) = showParen …` at three
                 // arrows) declared `_eta0` and returned the closure
                 // unapplied — a saturated call yielded a function value.
+                self.register_clauses_run_entry_forces(func);
                 body.extend(self.pattern_match_block(&params, clauses, &eta_params).0);
             }
+            self.run_entry_forces.clear();
+            scope.restore(self);
             let stmts = if split_performer {
-                self.performer_pair_stmts(func, target, all_params, Block(body))
+                // The builder of a function whose body selects its action
+                // evaluates that selection itself — a second emission of
+                // the clause, in its own scope.
+                let builder = (!self.deferring_actions.contains(&func.name))
+                    .then(|| self.evaluating_builder_block(func, clause, &all_params, &dict_param_names));
+                self.performer_pair_stmts(func, target, all_params, Block(body), builder)
             } else {
                 vec![
                     Stmt::Function { target, params: all_params, body: Block(body) },
                     Stmt::Raw(String::new()),
                 ]
             };
-            scope.restore(self);
             self.concrete_vars.insert(lua_name);
             self.check_direct_perform_prediction(func, emitted_direct_perform);
             return stmts;
@@ -819,7 +928,9 @@ impl CodeGen {
                 super::analysis::ParamConv::Lazy => {}
             }
         }
+        self.register_clauses_run_entry_forces(func);
         body.extend(self.pattern_match_block(&params, clauses, &eta_params_multi).0);
+        self.run_entry_forces.clear();
         let stmts = vec![
             Stmt::Function { target, params: all_params, body: Block(body) },
             Stmt::Raw(String::new()),
@@ -957,8 +1068,8 @@ impl CodeGen {
     /// The two Lua functions of a performer / action-builder pair (see
     /// `splits_performer`): the performer — `body`, which runs the action
     /// when called — stored in the function's performer slot, and the
-    /// action builder stored under `target`, the function's own slot. The
-    /// builder takes the same parameters and returns a zero-argument
+    /// action builder stored under `target`, the function's own slot. A
+    /// DEFERRING builder takes the same parameters and returns a zero-argument
     /// closure that calls the performer: applying the function builds the
     /// action, running the action performs it, and every run performs
     /// again. The arguments are captured as given — the call sites of a
@@ -969,12 +1080,17 @@ impl CodeGen {
     /// the builder is a delivery like any other call site. The performer
     /// slot was allocated by `module_stmts` from the same predicate; a
     /// missing slot means the prediction and this emission disagree.
+    ///
+    /// `evaluating` is the body of a builder that evaluates (see
+    /// `evaluating_builder_block`); `None` for a deferring one, whose
+    /// builder is the closure described above.
     fn performer_pair_stmts(
         &mut self,
         func: &TFunction,
         target: FnTarget,
         params: Vec<String>,
         body: Block,
+        evaluating: Option<Block>,
     ) -> Vec<Stmt> {
         let Some(&slot) = self.performer_slots.get(&func.name) else {
             if self.internal_error.is_none() {
@@ -1013,10 +1129,131 @@ impl CodeGen {
             Stmt::Function {
                 target,
                 params,
-                body: Block(vec![Stmt::Return(action)]),
+                body: evaluating.unwrap_or_else(|| Block(vec![Stmt::Return(action)])),
             },
             Stmt::Raw(String::new()),
         ]
+    }
+
+    /// The body of an EVALUATING action builder: the builder of a
+    /// performer / action-builder pair whose clause has something to
+    /// evaluate before its first effect (the function is not in
+    /// `deferring_actions`).
+    ///
+    /// Applying a Haskell function that returns `IO a` evaluates its body
+    /// to the action it denotes: `act n = case n of 0 -> p; _ -> q` applied
+    /// to an argument scrutinizes it and yields `p` or `q`, and `seq (act
+    /// undefined) ()` raises. The performer cannot serve as that value —
+    /// calling it performs — and a closure around the performer defers
+    /// the scrutiny into the performance (Q125: `seq` evaluated nothing).
+    /// So the builder is the clause emitted a second time as a function
+    /// that RETURNS its action: the selection runs here (`bind_chain_block`
+    /// in value mode — an `if`/`case`/`let` is evaluated, a call is made in
+    /// value position), and each bind chain it reaches is the action
+    /// closure handed back, performed as often as the caller runs it while
+    /// the selection ran once.
+    ///
+    /// Its parameters follow what EVALUATING forces: a position the
+    /// evaluation row proves forced is forced at entry, an always-cheap
+    /// one is read bare (the claim covers every delivery, the builder's
+    /// own included — a deferring builder hands the same arguments to the
+    /// performer raw), and every other is a lazy thunk-or-value, forced
+    /// where the selection or a chain reads it. Callers pass a builder's
+    /// arguments lazily (`call_reaches_builder`).
+    fn evaluating_builder_block(
+        &mut self,
+        func: &TFunction,
+        clause: &TClause,
+        all_params: &[String],
+        dict_param_names: &[String],
+    ) -> Block {
+        let scope = ScopeSnapshot::capture(self);
+        self.local_count = 0;
+        self.var_slots.clear();
+        self.var_slots_next = 0;
+        self.var_table_emitted = false;
+        self.spill_table = "_v".to_string();
+        self.spill_depth = 0;
+        self.cur_result_demand = self.demand_info.rows.result_demand(&func.name);
+        self.concrete_vars.insert(sanitize_name(&func.name));
+        self.bind_params(all_params);
+        for dp in dict_param_names {
+            self.concrete_vars.insert(dp.clone());
+        }
+        let cheap_row = self.params_always_cheap.get(&func.name).cloned();
+        let eval_row = self.demand_info.eval_params.get(&func.name).cloned();
+        let mut body = Vec::new();
+        for (i, pat) in clause.patterns.iter().enumerate() {
+            let TPattern::Var(v, _) = pat else { continue };
+            let sname = sanitize_name(v);
+            let (pre, decl) = self.declare_local_parts(&sname);
+            if let Some(s) = pre {
+                body.push(s);
+            }
+            let arg = Expr::name(format!("_arg{}", i));
+            if cheap_row.as_ref().is_some_and(|r| r.get(i).copied().unwrap_or(false)) {
+                body.push(decl.stmt(arg));
+                self.concrete_vars.insert(sname);
+            } else if eval_row.as_ref().is_some_and(|r| r.get(i).copied().unwrap_or(false)) {
+                body.push(decl.stmt(Expr::force(arg)));
+                self.concrete_vars.insert(sname);
+            } else {
+                body.push(decl.stmt(arg));
+            }
+        }
+        let demanded = self.clause_demanded(clause, false);
+        body.extend(self.where_binds_stmts(clause, demanded));
+        let vars = self.clause_run_force_vars(func, clause);
+        self.register_run_entry_forces(clause.plain_body(), &vars);
+        body.extend(self.bind_chain_block(clause.plain_body(), false).0);
+        self.run_entry_forces.clear();
+        scope.restore(self);
+        Block(body)
+    }
+
+    /// The parameter variables of `clause` that `func`'s run row proves
+    /// forced on every run and its evaluation row does not (see
+    /// `register_run_entry_forces`); empty for a function without an
+    /// evaluation row — one that does not return an action.
+    fn clause_run_force_vars(&self, func: &TFunction, clause: &TClause) -> Vec<String> {
+        let (Some(run), Some(eval)) = (
+            self.demand_info.strict_params.get(&func.name),
+            self.demand_info.eval_params.get(&func.name),
+        ) else {
+            return Vec::new();
+        };
+        clause
+            .patterns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pat)| match pat {
+                // (A where binding of the same name shadows the
+                // parameter in the clause result: not the parameter's.)
+                TPattern::Var(v, _)
+                    if run.get(i).copied().unwrap_or(false)
+                        && !eval.get(i).copied().unwrap_or(false)
+                        && !clause.where_binds.iter().any(|b| b.name == *v) =>
+                {
+                    Some(sanitize_name(v))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `register_run_entry_forces` for every clause result of a function
+    /// emitted through the match emitter (several clauses, guards, a
+    /// destructuring clause).
+    fn register_clauses_run_entry_forces(&mut self, func: &TFunction) {
+        for clause in &func.clauses {
+            let vars = self.clause_run_force_vars(func, clause);
+            if let Some(body) = &clause.body {
+                self.register_run_entry_forces(body, &vars);
+            }
+            for g in &clause.guards {
+                self.register_run_entry_forces(&g.body, &vars);
+            }
+        }
     }
 
     /// The Lua reference of a performer slot.
@@ -1166,11 +1403,12 @@ impl CodeGen {
     pub(super) fn register_local_fn_groups(
         &mut self,
         binds: &[TLocalDef],
-        strict_rows: std::collections::HashMap<String, Vec<bool>>,
+        strict_rows: crate::demand::LocalStrictRows,
         demand_rows: std::collections::HashMap<String, crate::demand::LocalRows>,
     ) {
         for b in binds {
             self.local_strict_params.remove(&b.name);
+            self.local_eval_params.remove(&b.name);
             self.local_fn_arity.remove(&b.name);
             self.local_inline_fns.remove(&b.name);
         }
@@ -1217,7 +1455,8 @@ impl CodeGen {
             }
             self.local_inline_fns.insert(name, (params, b.body.clone()));
         }
-        self.local_strict_params.extend(strict_rows);
+        self.local_strict_params.extend(strict_rows.run);
+        self.local_eval_params.extend(strict_rows.eval);
         self.local_demand_rows = demand_rows;
     }
 
@@ -1242,14 +1481,20 @@ impl CodeGen {
         let saved_rd =
             std::mem::replace(&mut self.cur_result_demand, crate::demand::Demand::Head);
         let stmt = if Self::is_nullary_action_type(&bind.body.ty) {
-            // First-class action binding — an action value, never a
-            // memoizing thunk (see action_binding_ast, shared with the
-            // do-block and let emitters). A thunked `t = putStrLn "hi"`
-            // performs the effect on the first force and caches the unit
-            // result, so `t >> t` prints once; GHC performs the action at
-            // every use.
-            self.concrete_vars.insert(sname);
-            Stmt::Assign(lref, self.action_binding_ast(&bind.body, strict_binding_safe(binds, i)))
+            // First-class action binding — the action VALUE its
+            // right-hand side evaluates to (see action_binding_ast, shared
+            // with the do-block and let emitters). The value is what a
+            // suspension memoizes, never a performed result: `t = putStrLn
+            // "hi"` holds the action, and `t >> t` prints twice.
+            let (action, whnf) = self.action_binding_ast(&bind.body, strict_binding_safe(binds, i));
+            if whnf {
+                self.concrete_vars.insert(sname);
+            } else {
+                // Suspended: see the thunk arm below for why the claim a
+                // same-named outer binding left is withdrawn here.
+                self.concrete_vars.remove(&sname);
+            }
+            Stmt::Assign(lref, action)
         } else if self.strict_binding_ok(bind, demanded) && strict_binding_safe(binds, i) {
             let rhs = self.expr_ast(&bind.body);
             self.concrete_vars.insert(sname);
@@ -1418,7 +1663,13 @@ impl CodeGen {
             // on ANY clause's scrutiny, as this once did, raised on `go []
             // (error …)`; forcing on the first clause's scrutiny alone
             // raised on `go [] (error …)` with a cons pattern in column 0.)
-            let strict_row = self.local_strict_params.get(name).cloned();
+            // The EVALUATION row for a local that returns an action: this
+            // Lua function builds the action (the match runs here, the
+            // chain it selects runs when the action is performed), so an
+            // entry force may only be one evaluating the call performs.
+            let strict_row = self.local_eval_params.get(name)
+                .or_else(|| self.local_strict_params.get(name))
+                .cloned();
             for j in 0..num_params {
                 let first_forces = self.first_clause_forces_on_every_path(&clauses, j);
                 let is_strict = strict_row.as_ref()

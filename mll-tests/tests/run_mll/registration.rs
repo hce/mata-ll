@@ -203,6 +203,16 @@ mll_test!(ffi_nil_convention, "ffi_nil_convention.mll");
 // type — newtypes, recursive types, path:method names, holes, nil forms and
 // the threaded state, import side on both hosts.
 mll_test!(ffi_boundary_forms, "ffi_boundary_forms.mll");
+// W87 (review Q41, Q125, Q15, Q63): an IO action is a value. Bind hands
+// its continuation the action's result (the monad laws, with effectful,
+// lazy and bottom operands); evaluating an action runs the computation
+// that selects it and none of its effects — and forces no argument that
+// only a statement of the action reads; a do-bind binder is in scope
+// after its statement, not in its own right-hand side.
+mll_test!(monad_bind_result, "monad_bind_result.mll");
+mll_test!(action_evaluation, "action_evaluation.mll");
+mll_test!(do_binder_scope, "do_binder_scope.mll");
+mll_test!(action_run_strictness, "action_run_strictness.mll");
 // G1: locals shadow dict-passing globals in the dictionary rewrite passes
 // (clause/lambda/let/case/where binders); a function named `f` no longer
 // collides with Prelude parameters of the same name.

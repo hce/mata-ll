@@ -1,0 +1,36 @@
+[20,8,10,2,1,15,9]
+3
+(7,14)
+(115,14)
+raised
+0
+23
+raised
+23
+local do seq: 7
+local multi seq: 7
+local multi dispatch: raised
+local if seq: raised
+4
+local let run: 4
+4
+local let run again: 4
+4
+local multi run: 4
+dog seq: raised
+cat seq: 7
+woof
+dog run: 3
+meow
+cat run: 4
+class seq: raised
+meow
+class run: 2
+sel seq: raised
+left
+sel run: 1
+sel lazy branch: 1
+ping run: 1
+ping let seq: 7
+ping let run: 0
+ping let run again: 0

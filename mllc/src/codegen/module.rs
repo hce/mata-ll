@@ -166,6 +166,87 @@ impl CodeGen {
                 }
     }
 
+    /// Fill `deferring_actions`: the module-level action definitions whose
+    /// slot holds a closure that only performs — a nullary IO value
+    /// (`is_nullary_action_value`) or a performer / action-builder pair
+    /// (`splits_performer`) whose body has nothing to evaluate before its
+    /// first effect (`action_eval_total`).
+    ///
+    /// The LEAST fixed point, grown from the empty set: a definition whose
+    /// body is a call of another (`main = run 10`, `greet s = emit (s <>
+    /// "!")`) defers exactly when the callee does, and one that reaches
+    /// itself without a bind chain in between (`spin n = spin (n + 1)`)
+    /// never enters — evaluating `spin 0` diverges in GHC, and so does its
+    /// evaluating builder. A name counts only when EVERY definition of it
+    /// classifies (duplicates in the merged module share one slot), and a
+    /// reference counts only where no binder of the clause shadows the
+    /// name (the clause-wide shadow set the demand analysis uses).
+    fn classify_deferring_actions(&mut self, module: &TModule) {
+        // Each definition as `function_stmts` emits it: a guarded value
+        // binding is its guard chain (`desugar_guarded_value`).
+        let views: Vec<std::borrow::Cow<'_, TFunction>> = module
+            .functions
+            .iter()
+            .chain(module.instance_fns.iter())
+            .map(|f| match Self::desugar_guarded_value(f, &f.name) {
+                Some(d) => std::borrow::Cow::Owned(d),
+                None => std::borrow::Cow::Borrowed(f),
+            })
+            .collect();
+        let mut candidates: std::collections::HashMap<&str, (usize, Vec<&TFunction>)> =
+            std::collections::HashMap::new();
+        let mut excluded: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for f in views.iter().map(|f| f.as_ref()) {
+            if f.clauses.is_empty() {
+                continue;
+            }
+            if Self::is_nullary_action_value(f) || Self::splits_performer(f) {
+                let arity = Self::emitted_value_arity(f);
+                let entry = candidates.entry(f.name.as_str()).or_insert((arity, Vec::new()));
+                if entry.0 != arity {
+                    excluded.insert(f.name.as_str());
+                }
+                entry.1.push(f);
+            } else {
+                excluded.insert(f.name.as_str());
+            }
+        }
+        let no_local_rows = std::collections::HashMap::new();
+        let mut deferring: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        loop {
+            let mut grew = false;
+            for (name, (arity, defs)) in &candidates {
+                if excluded.contains(name) || deferring.contains_key(name) {
+                    continue;
+                }
+                let all_total = defs.iter().all(|f| {
+                    let clause = &f.clauses[0];
+                    let shadow = crate::demand::clause_shadow_set(clause, &no_local_rows);
+                    Self::action_eval_total(
+                        clause.plain_body(),
+                        &|n| shadow.contains(n),
+                        // The count is of VALUE arguments: a
+                        // dictionary-taking definition is reached by a
+                        // dictionary call, which carries its dictionaries
+                        // apart. (An inline candidate's call site re-emits
+                        // its body; `action_eval_is_total` tests that
+                        // against the live tables at an emission site.)
+                        &|n, n_args| deferring.get(n) == Some(&n_args),
+                    )
+                });
+                if all_total {
+                    deferring.insert(name, *arity);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        self.deferring_actions = deferring.keys().map(|n| n.to_string()).collect();
+    }
+
     pub(super) fn module_stmts(&mut self, module: &TModule) -> Vec<Stmt> {
         // Compiler provenance stamped into every module: the mllc crate version
         // and the full git commit it was built from (see mllc/build.rs). Emitted
@@ -323,6 +404,11 @@ impl CodeGen {
             }
         }
 
+        // Which action definitions defer their evaluation into their
+        // performance — before the slots are seeded: a slot's concreteness
+        // (slot_always_whnf) and every later classification read it.
+        self.classify_deferring_actions(module);
+
         // Performer slots (see splits_performer), numbered past the name
         // slots: one per name, shared by duplicate definitions.
         let mut performer_names: Vec<String> = Vec::new();
@@ -345,7 +431,7 @@ impl CodeGen {
                 .functions
                 .iter()
                 .chain(module.instance_fns.iter())
-                .filter(|f| !Self::slot_always_whnf(f))
+                .filter(|f| !self.slot_always_whnf(f))
                 .map(|f| sanitize_name(&f.name))
                 .collect();
             stmts.push(Stmt::Local(vec!["__mll_fn".into()], Some(Expr::Table(vec![]))));
@@ -419,7 +505,7 @@ impl CodeGen {
             let mut classified: std::collections::HashMap<&str, Option<usize>> =
                 std::collections::HashMap::new();
             for f in module.functions.iter().chain(module.instance_fns.iter()) {
-                let arity = Self::direct_perform_arity(f);
+                let arity = self.direct_perform_arity(f);
                 match classified.entry(f.name.as_str()) {
                     std::collections::hash_map::Entry::Vacant(v) => {
                         v.insert(arity);
@@ -545,9 +631,19 @@ impl CodeGen {
             stmts.push(Stmt::Raw(ENTRY_POINT_COMMENT.into()));
             stmts.push(Stmt::Local(vec!["__mll_arg1".into()], Some(Expr::name("..."))));
             let run_ref = self.lua_ref(&sanitize_name("main"));
-            stmts.push(Stmt::Raw(format!(
-                "if __mll_arg1 == nil or (arg ~= nil and __mll_arg1 == arg[1]) then __mll_run({}()) end",
+            // `main`'s slot holds its action closure when the body has
+            // nothing to evaluate before its first effect — spelled as the
+            // call, on whose result the runner is the identity — and a
+            // suspension of its action value otherwise (`main = if debug
+            // then a else b`), which the runner forces and performs.
+            let run = if self.direct_perform_fns.contains_key("main") {
+                format!("{}()", run_ref)
+            } else {
                 run_ref
+            };
+            stmts.push(Stmt::Raw(format!(
+                "if __mll_arg1 == nil or (arg ~= nil and __mll_arg1 == arg[1]) then __mll_run({}) end",
+                run
             )));
         }
 

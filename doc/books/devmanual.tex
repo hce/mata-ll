@@ -548,6 +548,8 @@ Pure enum (\texttt{Red | Green | Blue}) & Integers 1, 2, 3 \\
 Tuple \texttt{(a, b, c)}                & \texttt{\{a, b, c\}} (no tag) \\
 List \texttt{x : xs}                    & \texttt{\{x, xs\}} cons cell; \texttt{[]} = \texttt{nil} \\
 Thunk                                   & \texttt{\{fn, false\}} with \texttt{\_\_thunk\_mt} \\
+\texttt{IO}/\texttt{ST} action             & Zero-argument Lua function (or a thunk of one) \\
+Result of a performed action            & The value, under at most one \texttt{\_\_mll\_pure} box \\
 \texttt{HashMap}                        & Handle onto a Lua table (persistent versions) \\
 \bottomrule
 \end{tabular}
@@ -571,6 +573,45 @@ local function __force(x)
   return x
 end
 \end{lstlisting}
+
+\subsection{Actions}
+
+An action is a value: a zero-argument Lua function, performed by calling
+it and performed again by every call.  Evaluating an action expression
+to WHNF runs the computation that selects the action and none of its
+effects; performing is done by the two runners, and the whole protocol
+--- what a result may carry, which runner opens a \texttt{\_\_mll\_pure}
+box, why a recursive chain runs in constant stack --- is stated once, in
+the comment at \texttt{\_\_mll\_run} in \texttt{codegen/runtime.lua}.
+In the emitter (\texttt{codegen/action.rs}) three decisions carry it:
+
+\begin{itemize}
+  \item \texttt{action\_run\_ast(e, tail)} emits an action where it is
+        performed.  \texttt{tail = false} \emph{consumes} the result (a
+        bind's right-hand side, the left operand of \texttt{>>=}: the
+        value itself, no box); \texttt{tail = true} \emph{forwards} it
+        (a \texttt{return}-position terminal, a discarded statement).
+  \item \texttt{action\_eval\_total(e)} says whether evaluating
+        \texttt{e} computes anything.  A bind chain, \texttt{pure e}, a
+        host call and a call of a \emph{deferring} builder do not; an
+        \texttt{if}, a \texttt{case}, a variable and any other call do.
+        A single-clause IO function is emitted as a performer (run
+        position) and a builder (every other use); the builder of a
+        body with nothing to evaluate is a closure around the performer
+        call, and any other builder is the clause emitted a second time
+        as a function that returns its action
+        (\texttt{evaluating\_builder\_block}).  A let-bound action is
+        its value when total and a thunk of its value otherwise.
+  \item An action-returning function has two demand rows
+        (\texttt{demand.rs}): \texttt{strict\_params}, what running it
+        forces, and \texttt{eval\_params}, what evaluating a call
+        forces.  Only a performer and the one call emitted in run
+        position (\texttt{run\_call}) use the first.
+\end{itemize}
+
+In a bind chain the right-hand side of \texttt{p <- e} is emitted before
+\texttt{p} is declared, so names in \texttt{e} resolve in the enclosing
+scope; a do-\texttt{let} declares its group first.
 
 %----------------------------------------------------------------------
 \section{Type System}

@@ -435,6 +435,20 @@ impl CodeGen {
                 )
             }
             TExprKind::Let { binds, body } => {
+                // A `let` over an action with nothing to evaluate (`let …
+                // in m >>= k`) is that action: its WHNF evaluates none of
+                // the bindings, and performing it is the chain's run. So
+                // its value is ONE closure over the whole let, emitted in
+                // run mode — the bindings live with the statements that
+                // read them and are eagerized by what those statements
+                // force (bind_chain_block's Let arm), which the build of
+                // the value may not count: nothing is performed there.
+                if Self::is_nullary_action_type(&expr.ty) && self.action_eval_is_total(expr) {
+                    let scope = VarsSnapshot::capture(self);
+                    let chain = self.bind_chain_block(expr, true);
+                    scope.restore(self);
+                    return Expr::Func(vec![], FuncBody::Block(chain));
+                }
                 if let Some(e) = self.try_let_seq_strict_ast(binds, body) {
                     return e;
                 }
@@ -487,6 +501,9 @@ impl CodeGen {
                         &|n| self.inline_fns.contains_key(n),
                         &|n| self.is_local_shadowed(n),
                         &crate::demand::Demand::Head,
+                        // A let in value position yields its body's value;
+                        // an action body is evaluated here, not performed.
+                        false,
                     ),
                 );
                 // Beyond demanded+cheap: bindings on the body's first-force
@@ -511,14 +528,17 @@ impl CodeGen {
                     // when the group overflowed the local budget.
                     let lval = self.local_lvalue(&sname);
                     if Self::is_nullary_action_type(&bind.body.ty) {
-                        // First-class action binding: an action value, never
-                        // a memoizing thunk (a thunked action performs once
-                        // and caches its result; GHC performs it at every
-                        // use) — see action_binding_ast, shared with the
-                        // do-block and where emitters.
-                        let action = self.action_binding_ast(&bind.body, strict_binding_safe(binds, i));
+                        // First-class action binding: the action VALUE
+                        // its right-hand side evaluates to, built now when
+                        // there is nothing to evaluate and suspended
+                        // otherwise — see action_binding_ast, shared with
+                        // the do-block and where emitters. It never holds
+                        // a performed result: every run performs again.
+                        let (action, whnf) = self.action_binding_ast(&bind.body, strict_binding_safe(binds, i));
                         stmts.push(Stmt::Assign(lval, action));
-                        self.concrete_vars.insert(sname);
+                        if whnf {
+                            self.concrete_vars.insert(sname);
+                        }
                     } else if self.strict_binding_ok(bind, &demanded) && strict_binding_safe(binds, i) {
                         let rhs = self.expr_ast(&bind.body);
                         stmts.push(Stmt::Assign(lval, rhs));
@@ -789,7 +809,7 @@ impl CodeGen {
     /// Fires only when the binding group is exactly the one value binding
     /// (no sibling assignment can run between the bind and the seq), the
     /// binding is neither self-referencing (strict_binding_safe) nor a
-    /// first-class action (those must stay re-performable closures), and
+    /// first-class action (those are bound by `action_binding_ast`), and
     /// the forced variable IS the bound name. The body's `seq` is the
     /// prelude's by construction: the spelling is claimed, so no let
     /// binder or enclosing local carries it (`modules.rs` `Rename::local`).
@@ -1362,7 +1382,7 @@ impl CodeGen {
         // at all). local_strict_params entries are themselves locals, so
         // they are consulted first, before the shadow test.
         let callee_strict = if let TExprKind::Var(name) = &f.kind {
-            self.callee_strict_row(name).cloned()
+            self.call_site_strict_row(expr, name)
         } else {
             None
         };
@@ -1696,10 +1716,15 @@ impl CodeGen {
                     _ => break,
                 }
             }
-            matches!(&head.kind, TExprKind::Var(n)
-                if self.callee_strict_row(n)
+            // `f a $ x` is the call `f a x`: its row is the one that
+            // call's position gives it (`call_site_strict_row`).
+            match &head.kind {
+                TExprKind::Var(n) => self
+                    .call_site_strict_row(expr, n)
                     .and_then(|v| v.get(applied).copied())
-                    .unwrap_or(false))
+                    .unwrap_or(false),
+                _ => false,
+            }
         };
         let arity = self.known_callee_arity(lhs);
         let callee = self.callee_ast(lhs);
@@ -1775,6 +1800,12 @@ impl CodeGen {
                 // local) must be forced to a callable first.
                 (Expr::force(self.expr_ast(rhs)), false)
             };
+            // The continuation is applied to the action's RESULT — the
+            // consumed form (`action_run_ast(_, false)`): the payload
+            // itself for a `pure e`, the consuming runner's value for
+            // every other action. The left identity `pure a >>= f` ≡
+            // `f a` holds for every `a`, a suspended or bottom one
+            // included: the payload is passed as the lazy argument it is.
             let m_e = self.action_run_ast(lhs, false);
             let args = if bare {
                 self.adapt_runtime_args(rhs, vec![m_e], &Self::arrow_params(&rhs.ty))

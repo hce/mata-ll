@@ -1,0 +1,99 @@
+single: raised
+multi: raised
+guarded: raised
+viaIf: raised
+viaDo: 7
+viaCall: raised
+viaLet: raised
+lazyArg: 7
+viaWhen: raised
+twoArgs: 7
+twoArgs first: raised
+partial: 7
+topErr: raised
+topIf: raised
+noisy seq: 7
+noisy seq bottom: raised
+putStrLn: 7
+lambda: raised
+dollar bang: raised
+strict field: raised
+newtype scrutinee: 7
+newtype run: 1
+st single: raised
+st do: 7
+st strict do: 7
+st strict let: 7
+io strict do: 7
+io strict multi: 7
+readIORef: 7
+let error unused: 7
+let error seq: raised
+let error run: raised
+let call seq: raised
+let noisy seq: 7
+noisy other
+let noisy run: 1
+noisy other
+let noisy run again: 1
+noisy zero
+let if run: 0
+noisy zero
+let if run again: 0
+foldl' actions: 7
+let chain: 1
+let chain again: 2
+where action: raised
+local fn: raised
+guarded caf: raised
+guarded caf seq: 7
+guard second
+guarded caf run: 2
+guard second
+guarded caf run again: 2
+spin: raised
+forward: raised
+loud positive
+forward run: 2
+dollar: raised
+loud positive
+dollar run: 4
+where selected: raised
+where run: 4
+bang: raised
+bang ok: 7
+lambda bang: raised
+apply seq: raised
+apply partial: 7
+lazy field: 7
+lazy field run: raised
+strict field: raised
+record: 1
+list of actions: 2
+loud positive
+list head run: 2
+loud positive
+loud other
+mapM_ over actions: 7
+loud positive
+loud positive
+10
+loud positive
+loud positive
+18
+ioref bottom stored: 7
+when: raised
+unless false: 7
+st pick: raised
+st pick run: 5
+st where seq: 7
+st where run: raised
+st multi seq: 7
+st multi dispatch: raised
+io multi seq: 7
+io multi dispatch: raised
+unused: 7
+seq prints nothing: 7
+seq chain: 7
+seq bind bottom: 7
+run bind bottom: raised

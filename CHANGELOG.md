@@ -44,6 +44,50 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **An IO action is a value, and a bound name is in scope only where
+  Haskell puts it** (three miscompiles; review ids Q41, Q125, Q15, Q63).
+  *Bind hands its continuation the action's result.* `pure (greet "a")
+  >>= putStrLn` printed `table: 0x…` where GHC prints `hello a`, for
+  every continuation that was not a lambda and every payload that was not
+  a constant. The emitter had two forms of a performed action — the
+  consumed result, and the result as it travels to a runner, which for
+  `pure e` is a `__mll_pure` box — and the `>>=` arm took the second for
+  its left operand. There is one emitter now and it is told which form it
+  is asked for (`action_run_ast`); the protocol is stated once, at
+  `__mll_run` in the runtime, which is the only place that opens a box
+  (five open-coded box tests became one). *Evaluating an action
+  evaluates it.* For `act n = case n of 0 -> pure 0; _ -> pure 1`,
+  ``act undefined `seq` pure 1`` returned where GHC raises, and so did
+  `seq` on `let a = error "x" :: IO ()`: a single-clause IO function's
+  value was a closure around its whole body, and a let-bound action a
+  closure around its whole right-hand side, so the computation that
+  selects the action ran when the action was performed — once per
+  performance — and never when it was forced. An action expression is
+  now evaluated like any other (`$!`, bang patterns, strict fields and
+  top-level actions included): a function whose body selects its action
+  builds it when applied (`evaluating_builder_block`; the performer that
+  run-position calls reach is unchanged), a function whose body is a
+  bind chain still defers, since there is nothing to evaluate, and a
+  let-, where- or top-level-bound action is a lazy binding of its action
+  value, evaluated at most once and performed by every run. The opposite
+  error is fixed with it: evaluating a call of an ST function, a
+  multi-clause IO function or `readIORef` forced the arguments that only
+  PERFORMING reads (``seq (readIORef undefined) ()`` raised; GHC returns),
+  because the demand rows describe a run and were applied where an action
+  is only built. Action-returning functions have an evaluation row beside
+  the run row (`eval_params`), and only a performed call uses the latter.
+  A guarded top-level action (`x | c = a | otherwise = b`) is the action
+  its guards select; it was a function that was never performed and
+  crashed its first user. GHC's own optimizer evaluates less than the
+  report here (HASKDIFF.md, "Evaluating an action"). *A do-bind binder is
+  not in scope in its own right-hand side.* `bump <- try (print (bump
+  one "a"))` with a top-level `bump` printed nothing and bound `Left`:
+  the binder was declared before the right-hand side was emitted, so a
+  suspended argument inside it read the new local — nil at the time —
+  instead of the function. The right-hand side is emitted first, for
+  every binder (a parameter, an earlier binder, a pattern's variables;
+  IO, ST, Maybe, list); a do-`let` stays recursive. (GHC-goldened cases
+  `monad_bind_result`, `action_evaluation`, `do_binder_scope`.)
 - **The FFI boundary honours every signature it accepts** (signatures
   that compiled and crossed wrongly: values lost, crashes, Lua that did
   not load, results that differed between LuaJIT and Lua 5.5; review ids

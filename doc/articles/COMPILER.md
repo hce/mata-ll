@@ -1840,10 +1840,12 @@ Responsibilities beyond the obvious translation:
   every scope exit restores it — nothing a definition's body binds is in
   the set once `function_stmts` returns (`ScopeSnapshot::restore` on
   every exit). Which arm emits a value binding is decided by the shape
-  of its right-hand side alone (an action; cheap and reading no other
-  definition outside a lambda, built at load; otherwise a thunk, an
-  IIFE inside the thunk when it has a `where` block) and
-  `slot_always_whnf` mirrors exactly those arms. Whether the value
+  of its right-hand side alone (an action with nothing to evaluate
+  before its first effect, emitted as its closure — `is_closure_value`;
+  cheap and reading no other definition outside a lambda, built at
+  load; otherwise a thunk, an IIFE inside the thunk when it has a
+  `where` block — an action that must be evaluated first among them)
+  and `slot_always_whnf` mirrors exactly those arms. Whether the value
   mentions its own name is not asked: a self-referential value is a
   thunk whose body reads its own slot, the one-element case of values
   that refer to each other, and a read of itself from inside its own
@@ -2029,21 +2031,87 @@ Responsibilities beyond the obvious translation:
   `ffi_export_recursive_and_newtype_forms`,
   `ffi_export_empty_list_is_an_array_in_every_position` and the
   `compile_errors` tests named `ffi_*`.
-- **IO:** an action-typed expression in a value position compiles to an
-  action value and performs nothing; a runner (`__mll_run`,
-  `__mll_run_tail`) performs it. A single-clause IO function is emitted as
-  two Lua functions: the performer, whose body runs the effects and which
-  only a saturated call in run position reaches (keeping the direct call
-  and Lua's tail calls on the hot path), and the action builder in the
-  function's own slot, which every other use — a value-position call, a
-  first-class reference, a partial application, a dictionary entry —
-  reaches and which returns the action closure. A self-recursive IO/ST
-  function with pattern dispatch becomes one action closure running a
-  `while true` loop (`ioloop.rs`); its loop state is locals of that
-  closure, initialised from the builder's arguments on every call, so each
-  run of the action — a second run, a retry after a raise, a run nested
-  inside its own — starts whole. `main` is skipped when the module is
-  loaded via `require` (library use).
+- **IO:** an action is a value. An action-typed expression in a value
+  position compiles to an action value — a zero-argument Lua function, or
+  a thunk that evaluates to one — and performs nothing; a runner
+  (`__mll_run`, `__mll_run_tail`) performs it by calling the closure, and
+  every run performs again. The protocol is stated once, at `__mll_run`
+  in `runtime.lua`: the RESULT of performing may carry one pending
+  `__mll_pure` box (a terminal `pure e` whose payload a runner must not
+  force or call), the consuming runner `__mll_run` is the one place a box
+  is opened, and the emitter takes the consumed-or-forwarded decision in
+  one function (`action_run_ast`: a bind's right-hand side and the left
+  operand of `>>=` consume, a `return`-position terminal forwards).
+  **Evaluating is not performing, and it is not nothing.** Evaluating an
+  action expression to WHNF (`seq`, `$!`, a bang pattern, a strict field)
+  runs the computation that selects the action — an `if`, a `case`, a
+  pattern match, a call — and none of its effects, as in GHC. Whether an
+  expression has anything to evaluate is one predicate,
+  `action_eval_total`: a bind chain, `pure e`, a host call, a fully
+  applied ST/IORef intrinsic and a `let` over one of those are values
+  already; everything else is evaluated. It decides every emission:
+  - A single-clause IO function is two Lua functions: the PERFORMER,
+    whose body runs the clause (evaluation and effects in one flat body)
+    and which only a saturated call in run position reaches — the direct
+    call and Lua's tail calls of the hot path — and the action BUILDER in
+    the function's own slot, which every other use reaches (a
+    value-position call, a first-class reference, a partial application,
+    a dictionary entry). When the body has nothing to evaluate the
+    builder is a closure around the performer call (a DEFERRING builder,
+    `deferring_actions` — the least fixed point over the module, so
+    `main = run 10` defers when `run` does); a call of it is total and
+    is emitted wherever a constructor application would be
+    (`is_builder_call`). Otherwise the builder is the clause emitted a
+    second time in value mode (`evaluating_builder_block`): the selection
+    runs when the function is applied and each chain it reaches is the
+    closure handed back, so the selection runs once however often the
+    action is performed.
+  - A nullary action (`main`, a CAF) with nothing to evaluate is its
+    closure; otherwise it is a value binding like any other — a thunk of
+    its action value (`is_closure_value`), a guarded one included
+    (`desugar_guarded_value`).
+  - An ST function, a multi-clause or guarded IO function and a local
+    function BUILD their action when called: the match and the selecting
+    `if`/`case` run at the call, each selected chain is a closure. (A
+    single-clause ST function with nothing to evaluate returns one
+    closure over its whole clause, where group included.)
+  - A `let`/`where`-bound action is a lazy binding of its action value
+    (`action_binding_ast`): built on the spot when total, a memoizing
+    thunk of the value otherwise.
+  - A bind chain in value position, and a `let` over one, is ONE closure
+    emitted in run mode (`bind_chain_block(e, true)`): the bindings live
+    inside the closure, with the statements that read them.
+  **Two rows per action-returning function.** The demand rows
+  (`strict_params`) say what is forced when the function RUNS; for a
+  function that returns an action, `eval_params` (and the local twin
+  `local_eval_params`) say what merely EVALUATING a call forces
+  (`demand.rs` `evaluated_vars_in`). A performer's parameters and the one
+  call `action_run_ast` emits in run position (`run_call`) go by the run
+  row; a function that builds its action forces at entry only what the
+  evaluation row proves, and every other call of it — bound, passed,
+  stored, `seq`ed — passes its arguments by the evaluation row
+  (`call_site_strict_row`; a runtime action builder such as `readIORef`
+  has none, and takes its arguments lazily). The where and `let` groups
+  follow the same split: a binding is eagerized by what the statements
+  of a chain force only where that chain is performed (`clause_demanded`
+  / `demanded_map` with `run_pos`). A parameter the run row proves forced
+  and the evaluation row does not is left lazy by the function that
+  builds the action and forced in place at the start of each action
+  closure the function returns (`register_run_entry_forces`, read by
+  `bind_chain_block`) — the entry force of a performer, at the point
+  where the run begins — and read bare from there.
+  A self-recursive IO/ST function with pattern dispatch becomes one
+  action closure running a `while true` loop (`ioloop.rs`); its loop
+  state is locals of that closure, initialised from the builder's
+  arguments on every call, so each run of the action — a second run, a
+  retry after a raise, a run nested inside its own — starts whole.
+  **Scope of a bind.** `p <- e` binds `p` in the statements after it:
+  `bind_chain_block` emits the right-hand side before it declares the
+  binder, so a name in `e` is the one the enclosing scope gave it. A
+  do-`let` declares its group first — its binders are in scope in their
+  own right-hand sides.
+  `main` is skipped when the module is loaded via `require` (library
+  use).
 - **Calling convention:** a function value of type `T` is a Lua function
   of `count_arrows(T)` parameters, applied to all of them in one call —
   `T` being the value's ground type, whoever looks at it. Compiled code
@@ -2075,9 +2143,11 @@ Responsibilities beyond the obvious translation:
   runtime (`adapt_runtime_args`).
 - **ST arrays:** the array intrinsics (`intrinsics::ST_INTRINSICS`) are
   emitted in three forms — a first-class action closure
-  (`__mll_ma_read(arr, i)`), a fused direct call in run-once position
-  (`__mll_st_write(arr, i, x)`), and for a bind-chain read the slot load
-  itself (`local x = arr[i + 1]`, action.rs `try_inline_st_read`). None
+  (`__mll_ma_read(arr, i)`; its arguments are passed lazily, since
+  building the action reads none of them), a fused direct call in
+  run-once position (`__mll_st_write(arr, i, x)`), and for a bind-chain
+  read the slot load itself (`local x = arr[i + 1]`, action.rs
+  `try_inline_st_read`). None
   of them tests a bound. The bounds check is the array table's: the
   runtime's constructors attach one metatable whose `__index` and
   `__newindex` raise GHC's `Ix{Int}.index` error, Lua consults those

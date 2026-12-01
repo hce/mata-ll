@@ -458,6 +458,10 @@ impl CodeGen {
                                 &inlined,
                                 &|n| self.is_local_shadowed(n),
                                 &d,
+                                // A binding's right-hand side is a value:
+                                // demanding an action binding evaluates
+                                // it, and performs nothing.
+                                false,
                             );
                             crate::demand::map_join(&mut demanded, m);
                             changed = true;
@@ -526,7 +530,14 @@ impl CodeGen {
     /// Computes the clause's local rows itself (rather than reading
     /// local_demand_rows) because every caller evaluates this seed BEFORE
     /// where_binds_stmts opens the clause's where scope.
-    pub(super) fn clause_demanded(&self, clause: &TClause) -> crate::demand::DemandMap {
+    ///
+    /// `run` says whether the clause result is PERFORMED where it is
+    /// emitted — a performer's body, a nullary action closure — or is the
+    /// action VALUE a function that builds its action returns. Only the
+    /// former may count what the chain's statements force: the where
+    /// bindings of a builder are evaluated when the action is built, and a
+    /// binding read by a statement alone is not demanded by that.
+    pub(super) fn clause_demanded(&self, clause: &TClause, run: bool) -> crate::demand::DemandMap {
         let inlined = |n: &str| self.inline_fns.contains_key(n);
         let locals = self.clause_local_rows(clause);
         // The seed is computed BEFORE where_binds_stmts registers the
@@ -544,6 +555,7 @@ impl CodeGen {
                 &inlined,
                 &shadowed,
                 &self.cur_result_demand,
+                run,
             )
         } else {
             crate::demand::demanded_map_guards(
@@ -553,6 +565,7 @@ impl CodeGen {
                 &inlined,
                 &shadowed,
                 &self.cur_result_demand,
+                run,
             )
         }
     }
@@ -614,8 +627,8 @@ impl CodeGen {
         // Candidates: uniquely named value bindings whose name is not
         // rebound by any inner construct in the walk (a rebound name would
         // make the walker's Var test resolve to the wrong binder) and
-        // whose RHS is not an action value (those emit as re-performable
-        // closures, never eager values).
+        // whose RHS is not an action value (those are bound by
+        // `action_binding_ast`, by what evaluating an action forces).
         let mut rebound = HashSet::new();
         crate::demand::collect_rebound_names(body, &mut rebound);
         for b in binds {

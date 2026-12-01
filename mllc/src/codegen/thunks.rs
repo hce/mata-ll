@@ -883,12 +883,13 @@ impl CodeGen {
         if Self::is_saturated_con_app(stripped) {
             return self.expr_ast(stripped);
         }
-        // A saturated call of an action builder is the same kind of total
-        // construction: it allocates the action closure over lazily passed
-        // arguments and runs nothing (see is_builder_call), so it needs no
-        // thunk of its own. Sound for demand analysis: an action-typed
-        // application outside run position demands nothing (demand.rs's
-        // suspended rule).
+        // A saturated call of a DEFERRING action builder is the same kind
+        // of total construction: it allocates the action closure over
+        // lazily passed arguments and evaluates nothing (see
+        // is_builder_call), so it needs no thunk of its own. (A builder
+        // that evaluates is an ordinary call, suspended below.) Sound for
+        // demand analysis: an action-typed application outside run
+        // position demands nothing (demand.rs's suspended rule).
         if self.is_builder_call(stripped) {
             return self.expr_ast(stripped);
         }

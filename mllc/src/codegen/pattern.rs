@@ -222,7 +222,10 @@ impl CodeGen {
                     self.concrete_vars.insert(var.clone());
                 }
         }
-        let demanded = self.clause_demanded(clause);
+        // A clause reached through the match emitter yields its result
+        // as a VALUE — the action a multi-clause or destructuring
+        // function builds, never one performed here.
+        let demanded = self.clause_demanded(clause, false);
         stmts.extend(self.where_binds_stmts(clause, demanded));
         stmts
     }

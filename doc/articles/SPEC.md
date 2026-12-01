@@ -1626,11 +1626,14 @@ same command line, so the first vararg equals `arg[1]` (or is nil with
 no arguments), while `require` passes the module name as the first
 vararg, which does not match `arg[1]`.
 
-The stub invokes an internal runner over `main`'s compiled thunk
+The stub invokes an internal runner over `main`'s compiled action
 (`__mll_fn[N]` above) rather than a bare `main`, because `main` is not
-declared as a function exported to Lua. The compiler can also execute
-the result directly via the embedded mlua runtime when invoked with
---run.
+declared as a function exported to Lua. When `main` has to be evaluated
+before it can be performed — `main = if debug then a else b`, `main =
+loop 0` over a `loop` that selects its action — the slot holds a
+suspension of the action and the stub reads `__mll_run(__mll_fn[N])`.
+The compiler can also execute the result directly via the embedded mlua
+runtime when invoked with --run.
 
 Command line arguments are not passed to main, nor is a return value
 passed back to the OS.
@@ -2700,6 +2703,39 @@ performed only where it is run (a do-block statement or `<-`, `>>`,
 `>>=`, `mapM_`, `when`, `runST`, `main`), every run performs it again,
 and its effects happen in the order of the runs. `twice a = a >> a`
 applied to `print n` prints twice.
+
+Evaluating an action is evaluation like any other, and it is lazy like
+any other. Forcing an action-typed expression to weak head normal form
+(`seq`, `$!`, a bang pattern, a strict constructor field) runs the
+computation that decides WHICH action it is and stops there:
+
+    act :: Int -> IO Int
+    act n = case n of
+        0 -> pure 0
+        _ -> print n >> pure 1
+
+    act undefined `seq` ()        -- raises: the case scrutinizes n
+    act 5 `seq` ()                -- (): nothing is printed
+    (print undefined >> pure 1) `seq` ()   -- (): a bind chain is a value
+
+`m >>= k`, `m >> k` and `pure e` are values already — forcing one
+evaluates neither operand — so a function whose body is a do block
+forces none of its arguments when it is merely applied, whatever its
+statements read. A `let`- or `where`-bound action is a lazy binding: its
+right-hand side is evaluated at most once, when the binding is first
+forced or first run, and never if it is neither (`let a = error "x" ::
+IO () in pure ()` is `pure ()`); each run of the binding performs the
+action it evaluated to again. A top-level action is a constant
+applicative form on the same terms. This is the semantics of the Haskell
+report and of GHC without optimization; GHC's optimizer may evaluate
+less (its eta-expansion through the `IO` state token makes ``act
+undefined `seq` ()`` return under `-O`, which `-fpedantic-bottoms` turns
+off), and mata-ll does not follow it there (HASKDIFF.md, "Evaluating an
+action").
+
+In a do block, `p <- e` binds the variables of `p` in the statements
+that follow it and not in `e`: `x <- f x` applies `f` to the `x` of the
+enclosing scope. A do-`let` is recursive, as every `let` is.
 
 ## The eagerness contract
 

@@ -720,6 +720,31 @@ its references denote, and `import Prelude hiding (fail)` is honoured;
 the do-bind desugaring reaches the Prelude's `fail` regardless, like the
 `>>=` it also writes.
 
+## Evaluating an action: the report's semantics, not GHC's optimizer's
+
+An `IO`/`ST` action is a value, and forcing one to weak head normal form
+(`seq`, `$!`, a bang pattern, a strict field) evaluates the expression
+like any other: the `if`, `case` or pattern match that selects the
+action runs, the action's effects do not (SPEC.md, "Evaluation
+strategy"). So for
+
+    act :: Int -> IO Int
+    act n = case n of
+        0 -> pure 0
+        _ -> pure 1
+
+``act undefined `seq` ()`` raises. That is the Haskell report's answer
+and GHC's without optimization (`runghc`, `ghc -O0` — the oracle of the
+test corpus). GHC with `-O` answers `()`: it eta-expands `act` through
+the `IO` state token, which moves the `case` into the performance — a
+transformation its manual documents as unsound for `seq` on a partial
+application and switches off under `-fpedantic-bottoms`. mata-ll keeps
+the report's semantics at every optimization level; a program that
+relies on GHC's `-O` behaviour here relies on an optimizer artefact.
+In the other direction nothing differs: a function whose body is a do
+block (`act n = do print n; …`) forces none of its arguments when it is
+applied and not run, in both.
+
 ## A `do` statement is sequenced with `>>=`, not with the instance's `>>`
 
 Haskell 2010 §3.14 translates a statement without a binder, `e; rest`,

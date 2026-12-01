@@ -186,7 +186,20 @@ impl CodeGen {
             let num_params = clauses.iter().map(|c| c.patterns.len()).max().unwrap_or(0);
             if num_params == 0 { continue; }
             let cheap_row = self.params_always_cheap.get(&func.name);
-            let strict_row = self.demand_info.strict_params.get(&func.name);
+            // The row an entry force is decided by says what the emitted
+            // Lua function itself forces. For a performer that is the run
+            // row. Every other action-returning function BUILDS its action
+            // when called — the match and the selecting `if`/`case` run,
+            // the chain they select runs when the action is performed — so
+            // its row is the evaluation row: an entry force by the run row
+            // made `seq (f undefined) ()` raise for an `f` that reads its
+            // argument only in a statement.
+            let strict_row = if Self::splits_performer(func) {
+                self.demand_info.strict_params.get(&func.name)
+            } else {
+                self.demand_info.eval_params.get(&func.name)
+                    .or_else(|| self.demand_info.strict_params.get(&func.name))
+            };
             let called = scan.ever_called.get(&func.name);
             let uncovered = scan.ever_uncovered.get(&func.name);
             let site_ok = |i: usize| -> bool {
@@ -258,23 +271,71 @@ impl CodeGen {
     /// module-level row. None for a call that reaches an action builder
     /// (`call_reaches_builder`): the row says what RUNNING the function
     /// forces, and such a call only builds the action.
+    ///
+    /// For a callee that returns an IO/ST action this is its EVALUATION
+    /// row — what evaluating the call forces: the answer for a call whose
+    /// action is not performed where it stands, and the safe one wherever
+    /// the position is not known. The one call that is performed where it
+    /// stands asks `call_site_strict_row`.
     pub(super) fn callee_strict_row(&self, name: &str) -> Option<&Vec<bool>> {
+        let (run, eval) = self.callee_rows(name)?;
+        Some(eval.unwrap_or(run))
+    }
+
+    /// The run row and — for an action-returning callee that has one — the
+    /// evaluation row of the function a call site names (the lookup and
+    /// shadow discipline documented at `callee_strict_row`).
+    fn callee_rows(&self, name: &str) -> Option<(&Vec<bool>, Option<&Vec<bool>>)> {
         if let Some(row) = self.local_strict_params.get(name) {
-            return Some(row);
+            return Some((row, self.local_eval_params.get(name)));
         }
         if self.is_local_shadowed(name) || self.call_reaches_builder(name) {
             return None;
         }
-        self.demand_info.strict_params.get(name)
+        let row = self.demand_info.strict_params.get(name)?;
+        Some((row, self.demand_info.eval_params.get(name)))
+    }
+
+    /// The demand row the call `expr` (headed by `name`) applies to its
+    /// arguments, by what becomes of the call's result:
+    ///
+    ///   * the call `action_run_ast` emits in run position (`run_call`)
+    ///     is performed where it stands, so its arguments go by the RUN
+    ///     row — what performing forces, the row the callee's closures
+    ///     were analyzed under;
+    ///   * any other call that yields an action only EVALUATES it — it is
+    ///     bound, passed, stored or `seq`ed, and may never be performed —
+    ///     so it forces what evaluating forces and nothing a statement of
+    ///     the action would read: the evaluation row, and no row at all
+    ///     for a callee without one (a runtime action builder — an
+    ///     intrinsic, `try` — allocates its closure and reads nothing).
+    ///     GHC: `seq (readIORef undefined) ()` is `()`;
+    ///   * a call of any other type runs its callee to the result: the
+    ///     row as `callee_strict_row` gives it.
+    pub(super) fn call_site_strict_row(&mut self, expr: &TExpr, name: &str) -> Option<Vec<bool>> {
+        let run_here = self.run_call == Some(expr as *const TExpr as usize);
+        if run_here {
+            self.run_call = None;
+        }
+        let (run, eval) = self.callee_rows(name)?;
+        if run_here {
+            Some(run.clone())
+        } else if Self::is_nullary_action_type(&expr.ty) {
+            eval.cloned()
+        } else {
+            Some(eval.unwrap_or(run).clone())
+        }
     }
 
     /// Does a call naming `name` here reach the ACTION BUILDER of a
     /// performer / action-builder pair (`splits_performer`)? True for the
     /// module-level function when no local binding shadows it. Such a call
-    /// builds an action value and runs nothing, so its arguments are all
-    /// passed lazily — the builder discharges the performer's conventions
-    /// when the action runs. Only `perform_call_ast` (a saturated call in
-    /// action-run position) reaches the performer itself.
+    /// builds an action value and performs nothing, so its arguments are
+    /// all passed lazily: a deferring builder discharges the performer's
+    /// conventions when the action runs, an evaluating one binds its
+    /// parameters by what evaluating forces (`evaluating_builder_block`).
+    /// Only `perform_call_ast` (a saturated call in action-run position)
+    /// reaches the performer itself.
     pub(super) fn call_reaches_builder(&self, name: &str) -> bool {
         !self.local_strict_params.contains_key(name)
             && !self.is_local_shadowed(name)

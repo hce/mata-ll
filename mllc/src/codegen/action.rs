@@ -3,12 +3,28 @@
 //! statement `Block`; the `*_ast` builders produce the run-position
 //! expressions.
 //!
-//! Performing an action goes through a runner. `action_run_ast(tail=false)`
-//! emits the CONSUMING `__mll_run` (bind RHSes and value positions — the
-//! result is inspected, so any pending pure box is stripped);
-//! `tail=true` emits the FORWARDING `__mll_run_tail`, whose Lua tail call
-//! keeps interprocedural action recursion constant-stack and may leave at
-//! most one pending box for the consuming site at the chain's root to strip.
+//! An action is a VALUE — a zero-argument Lua function, or a thunk of one
+//! — and the protocol between an action, its result and the two runners is
+//! stated once, at `__mll_run` in runtime.lua. Three decisions here carry
+//! it:
+//!
+//!   * EVALUATING is not performing. `action_eval_total` says whether an
+//!     action expression has anything to evaluate before its first effect
+//!     (a bind chain, `pure e`, a host call have not; an `if`, a `case`, a
+//!     variable, most calls have). It decides whether a function's value
+//!     may be a closure around its whole body (`deferring_actions`) or must
+//!     evaluate the selection when applied, and whether a let-bound action
+//!     is built on the spot or suspended (`action_binding_ast`).
+//!   * PERFORMING goes through a runner, and `action_run_ast` is the one
+//!     emitter of a performed action: `tail=false` CONSUMES the result
+//!     (the value itself, any pending pure box stripped — a bind RHS, the
+//!     left operand of `>>=`), `tail=true` FORWARDS it (`__mll_run_tail`,
+//!     whose Lua tail call keeps interprocedural action recursion
+//!     constant-stack and may leave at most one pending box for the
+//!     consuming site at the chain's root to strip).
+//!   * A SCOPE begins after its binder: `bind_chain_block` emits the
+//!     right-hand side of `p <- e` before it declares `p`.
+//!
 //! A `pure e` value escaping to a caller's `__mll_run` is left bare only
 //! when forcing it is a harmless no-op AND its type can never be a Lua
 //! function (`pure_value_bare_is_safe`); otherwise it is boxed in
@@ -35,6 +51,17 @@ enum ActionShape<'a> {
     HostTry { host: &'a HostFn, args: &'a [TExpr] },
     Fused { fused: &'static str, head: &'a TExpr, args: Vec<&'a TExpr> },
     Runner,
+}
+
+/// An `x <- readSTArray arr i` statement spelled at its site, built in two
+/// steps around the binder's declaration (see `try_inline_st_read`): the
+/// operands first, the parts that name the binder after it.
+enum InlineStRead {
+    /// The `__mll_st_read` helper call over the emitted operands.
+    Helper(Expr),
+    /// The statements forcing an operand in place, the array operand and
+    /// the 1-based slot expression of the inline load.
+    Inline { pre: Vec<Stmt>, arr: Expr, slot: Expr },
 }
 
 impl CodeGen {
@@ -236,25 +263,6 @@ impl CodeGen {
         }
     }
 
-    /// Build the RHS of an `x <- action` bind whose result is assigned DIRECTLY
-    /// to `x` (no enclosing runner). A syntactic `pure e` / `return e`
-    /// short-circuits to its payload — bound as a value/thunk and forced only
-    /// on use — and must stay UNBOXED here, since nothing will unwrap a
-    /// `__mll_pure` box on this path. Every other action goes through
-    /// `action_run_ast`, which emits its own `__mll_run` (unwrapping any box
-    /// produced deeper). This mirrors `action_result_is_whnf`'s pure arms, so
-    /// the concreteness decision that follows the bind stays exact.
-    pub(super) fn bound_action_ast(&mut self, action: &TExpr) -> Expr {
-        let mut a = action;
-        while let TExprKind::Paren(inner) = &a.kind {
-            a = inner.as_ref();
-        }
-        match Self::pure_payload(a) {
-            Some(p) => self.arg_ast(p, false),
-            None => self.action_run_ast(a, false),
-        }
-    }
-
     /// Build an action in run-position — the code that PERFORMS an IO/ST
     /// action inside a flattened bind chain. Known action shapes are inlined
     /// to avoid a closure allocation (an `__mll_io:` SpecCall becomes the
@@ -263,16 +271,30 @@ impl CodeGen {
     /// action and calls it (a bare Var naming a zero-arg IO/ST binding is a
     /// deferred function in Lua and needs the call to execute).
     ///
-    /// `tail` selects the runner: `false`
-    /// emits the CONSUMING `__mll_run` (bind RHSes, value positions — the
-    /// result is inspected, so any pending pure box must be stripped);
-    /// `true` emits the FORWARDING `__mll_run_tail` (a `return`-position
-    /// terminal, or an effect statement whose result is discarded). The
-    /// forwarding runner tail-calls the action closure, which is what turns
-    /// interprocedural action recursion (`mapM_ f (x:xs) = f x >> mapM_ f
-    /// xs`) into a constant-stack Lua tail-call chain; the ≤1 pending box
-    /// its result may carry is stripped by the consuming site at the
-    /// chain's root (see the __mll_run contract comment in the runtime).
+    /// `tail` says what becomes of the RESULT, and is the one place that
+    /// decision is taken (the action protocol is stated at `__mll_run` in
+    /// the runtime):
+    ///
+    ///   * `false` — CONSUMED here: the emitted expression is the action's
+    ///     value itself, unforced and with no box on it. It is bound to a
+    ///     `<-` variable, handed to the continuation of `>>=`, or returned
+    ///     from a closure that is itself an action. Every arm that may
+    ///     meet a box emits the consuming `__mll_run`; a syntactic
+    ///     `pure e` is consumed on the spot — its payload is the result,
+    ///     so no box is ever built for it.
+    ///   * `true` — FORWARDED: a `return`-position terminal, or an effect
+    ///     statement whose result is discarded. The emitted expression is
+    ///     a result in the runners' range (at most one pending box): the
+    ///     forwarding `__mll_run_tail`, which tail-calls the action
+    ///     closure — what turns interprocedural action recursion (`mapM_ f
+    ///     (x:xs) = f x >> mapM_ f xs`) into a constant-stack Lua
+    ///     tail-call chain — or, for `pure e`, the payload boxed unless it
+    ///     may travel bare (`pure_action_ast`).
+    ///
+    /// A consumer that took the forwarded form by mistake received the
+    /// box where it wanted the value: `pure (greet "a") >>= putStrLn`
+    /// printed a table address (Q41). There is no second emitter of a
+    /// consumed result to pick wrongly now.
     pub(super) fn action_run_ast(&mut self, expr: &TExpr, tail: bool) -> Expr {
         let runner = if tail { "__mll_run_tail" } else { "__mll_run" };
         match Self::action_shape(expr) {
@@ -284,8 +306,9 @@ impl CodeGen {
             // common `return 0` stays a bare value while `return (error
             // "x")` / `return (n `div` 0)` become inert. A bind site marks the
             // resulting `<-` variable concrete only when this yields WHNF
-            // (see action_result_is_whnf).
-            ActionShape::Pure(payload) => self.pure_action_ast(payload),
+            // (see action_result_is_whnf, which claims by the same arm).
+            ActionShape::Pure(payload) if tail => self.pure_action_ast(payload),
+            ActionShape::Pure(payload) => self.arg_ast(payload, false),
             ActionShape::Value => self.expr_ast(expr),
             // The type is concretely non-IO (resolved to a known type):
             // a plain expression.
@@ -380,8 +403,17 @@ impl CodeGen {
                     return if tail { call } else { Expr::call_named(runner, vec![call]) };
                 }
                 // General IO/ST action: the runner handles both direct
-                // values and action closures (function or value).
+                // values and action closures (function or value). The
+                // action is performed right here, so a call that builds it
+                // passes its arguments by the callee's RUN row — the one
+                // call site that may (`run_call`, `call_site_strict_row`).
+                let mut node = expr;
+                while let TExprKind::Paren(inner) = &node.kind {
+                    node = inner.as_ref();
+                }
+                let saved = self.run_call.replace(node as *const TExpr as usize);
                 let e = self.expr_ast(expr);
+                self.run_call = saved;
                 Expr::call_named(runner, vec![e])
             }
         }
@@ -436,42 +468,236 @@ impl CodeGen {
     }
 
     /// The value of a first-class action binding (`let`/`where`/do-`let`
-    /// with an action-typed RHS): an action value, never a memoizing thunk
-    /// of a performed result. A saturated action-builder call is its own
-    /// value — total and WHNF (`is_builder_call`) — and evaluating it once
-    /// shares its arguments across every run, as GHC's let does. Any other
-    /// RHS becomes a re-performable closure that runs the RHS on each run.
-    /// The binding is WHNF either way, so every emitter marks it concrete.
+    /// with an action-typed RHS), and whether it is bound in WHNF.
+    ///
+    /// An action binding is a lazy binding like any other: its value is
+    /// the action VALUE the right-hand side evaluates to — never a
+    /// performed result — and it is evaluated at most once, when the
+    /// binding is first forced or first performed. So `let a = error "x"
+    /// :: IO ()` raises when `a` is `seq`ed and never when it is unused,
+    /// `let a = if c then p else q` picks its branch once however often
+    /// `a` runs, and every run of `a` performs the picked action again
+    /// (the runner calls the action closure the binding holds).
+    ///
+    /// Two emissions: a right-hand side with nothing to evaluate
+    /// (`action_eval_is_total` — a bind chain, `pure e`, a saturated call
+    /// of a deferring builder) is its own value, built on the spot and
+    /// bound concrete; anything else is suspended in a memoizing thunk of
+    /// its value-position emission, like every other lazy binding.
     /// `eager_ok` is the group's `strict_binding_safe` verdict: building
     /// the value now reads its arguments' variables now, which must not be
     /// a sibling of a recursive group that is still unassigned (the
-    /// closure reads them only when run).
-    pub(super) fn action_binding_ast(&mut self, body: &TExpr, eager_ok: bool) -> Expr {
+    /// thunk reads them only when forced).
+    ///
+    /// (The binding was once a closure that ran its right-hand side on
+    /// every perform — `function() return __mll_run(rhs) end`. That closure
+    /// is WHNF whatever the right-hand side is, so `seq` on the binding
+    /// evaluated nothing — Q15, GHC raises — and the selecting computation
+    /// ran once per perform instead of once.)
+    pub(super) fn action_binding_ast(&mut self, body: &TExpr, eager_ok: bool) -> (Expr, bool) {
         let saved_rd =
             std::mem::replace(&mut self.cur_result_demand, crate::demand::Demand::Head);
-        let e = if eager_ok && self.is_builder_call(body) {
-            self.expr_ast(body)
-        } else {
-            Expr::inline_fn0(self.action_run_ast(body, false))
-        };
+        let total = eager_ok && self.action_eval_is_total(body);
+        let value = self.expr_ast(body);
         self.cur_result_demand = saved_rd;
-        e
+        if total { (value, true) } else { (Expr::thunk(value), false) }
     }
 
-    /// Is `expr` a saturated call that reaches an action builder
-    /// (`call_reaches_builder`)? Its value-position emission is the builder
-    /// call itself, which only allocates the action closure — its
-    /// arguments are passed lazily — so evaluating it is total and yields
-    /// WHNF. Inline candidates are excluded: their call site re-emits the
-    /// body instead of calling the builder.
+    /// Is `expr` a saturated call of a DEFERRING action builder — a
+    /// performer / action-builder pair whose builder only allocates the
+    /// closure that calls the performer (`deferring_actions`)? Its
+    /// value-position emission is that builder call — its arguments are
+    /// passed lazily — so evaluating it is total and yields WHNF. A
+    /// builder that evaluates (the function's body selects its action
+    /// with an `if`, a `case`, a call) is an ordinary call: it may
+    /// diverge, and is suspended wherever a lazy position suspends a call.
+    /// Inline candidates are excluded: their call site re-emits the body
+    /// instead of calling the builder.
     pub(super) fn is_builder_call(&self, expr: &TExpr) -> bool {
         if !Self::is_nullary_action_type(&expr.ty) {
             return false;
         }
         let Some((name, args)) = self.call_spine(expr) else { return false };
         self.call_reaches_builder(name)
+            && self.deferring_actions.contains(name)
             && !self.inline_fns.contains_key(name)
             && self.fixed_arity.get(name) == Some(&args.len())
+    }
+
+    /// Register, for the clause result `result` of a function that BUILDS
+    /// its action when called, the action closures it returns and the
+    /// parameters each may force when it starts to run.
+    ///
+    /// `vars` are the clause's parameter variables that the function's RUN
+    /// row proves forced on every run and its evaluation row does not —
+    /// read only by statements, so the function leaves them lazy when it
+    /// is applied. A performer forces such a parameter at entry and reads
+    /// it bare; here the same force belongs to the START OF THE RUN, which
+    /// is the entry of whichever closure the clause selects. Those
+    /// closures are found by position: the result itself, through the
+    /// branches of an `if`/`case` and the body of a `let` that are
+    /// evaluated at build, down to each bind chain (or closure-form
+    /// `let`) — the nodes `bind_chain_block` is entered with in run mode.
+    /// A closure in any other position (an argument, a binding, a
+    /// continuation) is not a run of the function and is not registered.
+    /// A variable rebound on the way (a `let`, a `case` pattern) no
+    /// longer names the parameter and is dropped for that subtree.
+    pub(super) fn register_run_entry_forces(&mut self, result: &TExpr, vars: &[String]) {
+        if vars.is_empty() {
+            return;
+        }
+        let mut e = result;
+        while let TExprKind::Paren(inner) = &e.kind {
+            e = inner.as_ref();
+        }
+        if !Self::is_nullary_action_type(&e.ty) {
+            return;
+        }
+        let without = |vars: &[String], bound: &dyn Fn(&str) -> bool| -> Vec<String> {
+            vars.iter().filter(|v| !bound(v.as_str())).cloned().collect()
+        };
+        match &e.kind {
+            TExprKind::InfixApp { op, .. } if op == ">>=" || op == ">>" => {
+                self.run_entry_forces.insert(e as *const TExpr as usize, vars.to_vec());
+            }
+            TExprKind::Let { binds, body } => {
+                let rest = without(vars, &|v| binds.iter().any(|b| sanitize_name(&b.name) == v));
+                if self.action_eval_is_total(e) {
+                    self.run_entry_forces.insert(e as *const TExpr as usize, rest);
+                } else {
+                    self.register_run_entry_forces(body, &rest);
+                }
+            }
+            TExprKind::If { then_branch, else_branch, .. } => {
+                self.register_run_entry_forces(then_branch, vars);
+                self.register_run_entry_forces(else_branch, vars);
+            }
+            TExprKind::Case { branches, .. } => {
+                for b in branches {
+                    let mut bound = std::collections::HashSet::new();
+                    b.pattern.for_each_var(&mut |v| { bound.insert(sanitize_name(v)); });
+                    let rest = without(vars, &|v| bound.contains(v));
+                    if let Some(body) = &b.body {
+                        self.register_run_entry_forces(body, &rest);
+                    }
+                    for g in &b.guards {
+                        self.register_run_entry_forces(&g.body, &rest);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `action_eval_total` at an emission site: names resolve against the
+    /// live scope (`is_local_shadowed`) and the module's deferring
+    /// definitions.
+    pub(super) fn action_eval_is_total(&self, expr: &TExpr) -> bool {
+        self.action_eval_is_total_under(expr, &|_| false)
+    }
+
+    /// `action_eval_is_total` for an expression whose scope has binders
+    /// that are not registered yet — a clause result asked about before
+    /// the clause's where group is emitted (`also_bound`).
+    pub(super) fn action_eval_is_total_under(
+        &self,
+        expr: &TExpr,
+        also_bound: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        Self::action_eval_total(
+            expr,
+            &|n| also_bound(n) || self.is_local_shadowed(n),
+            &|name, n_args| {
+                self.deferring_actions.contains(name)
+                    && !self.inline_fns.contains_key(name)
+                    && self.fixed_arity.get(name) == Some(&n_args)
+            },
+        )
+    }
+
+    /// NOTHING TO EVALUATE BEFORE THE FIRST EFFECT. Is evaluating the
+    /// action-typed `expr` to WHNF free of computation — so that deferring
+    /// its whole evaluation into its performance cannot be told apart
+    /// from evaluating it first? GHC evaluates an action expression like
+    /// any other: `m >>= k`, `m >> k` and `pure e` are values already (IO
+    /// and ST are newtypes over a function; their bind builds that
+    /// function and evaluates neither operand), while an `if`, a `case`,
+    /// a variable or a call must be evaluated to find the action it
+    /// denotes. So the total shapes are exactly:
+    ///
+    ///   * a bind chain (`>>=`, `>>`) and `pure e` / `return e`;
+    ///   * a host call (an FFI import's action performs the call, and
+    ///     marshals its arguments, when it is run) and a fully applied ST
+    ///     array / IORef intrinsic (the runtime builders allocate their
+    ///     closure and read nothing);
+    ///   * `let … in e` with `e` total (a `let` evaluates its body, and
+    ///     the bindings are lazy);
+    ///   * a saturated call of a module-level definition that is itself
+    ///     deferring — by a plain spine or, for one that takes
+    ///     dictionaries, a dictionary call — or a reference to such a
+    ///     nullary one (`deferring`, asked with the name and the value
+    ///     argument count).
+    ///
+    /// Everything else — notably a local variable, which may be bound to
+    /// a bottom — reports false. `shadowed` says whether a name is a
+    /// local binder at this point; a shadowed `pure`, operator or callee
+    /// is an unknown local value.
+    pub(super) fn action_eval_total(
+        expr: &TExpr,
+        shadowed: &dyn Fn(&str) -> bool,
+        deferring: &dyn Fn(&str, usize) -> bool,
+    ) -> bool {
+        let mut a = expr;
+        while let TExprKind::Paren(inner) = &a.kind {
+            a = inner.as_ref();
+        }
+        if Self::pure_payload(a).is_some() {
+            return !shadowed("pure") && !shadowed("return") && !shadowed("$");
+        }
+        match &a.kind {
+            TExprKind::InfixApp { op, .. } if op == ">>=" || op == ">>" => !shadowed(op),
+            TExprKind::SpecCall {
+                specialized: SpecKind::Io(_) | SpecKind::Try(_) | SpecKind::IoPcall(_),
+                ..
+            } => true,
+            TExprKind::Let { binds, body } => {
+                let bound = |n: &str| shadowed(n) || binds.iter().any(|b| b.name == n);
+                Self::action_eval_total(body, &bound, deferring)
+            }
+            // A saturated call of a deferring definition that takes
+            // dictionaries (`print x` at a type: `print dict x`): the
+            // dictionaries are total constructions, the value arguments
+            // are passed lazily, and the builder allocates its closure.
+            TExprKind::DictCall { func_name, value_args, .. } => {
+                !shadowed(func_name) && deferring(func_name, value_args.len())
+            }
+            _ => {
+                if let Some((_, head, _)) = Self::st_intrinsic_fused(a)
+                    && let TExprKind::Var(n) = &head.kind
+                {
+                    return !shadowed(n);
+                }
+                // An application spine headed by a name (`f a $ b` read as
+                // `f a b`), or the bare name of a nullary definition.
+                let mut n_args = 0usize;
+                let mut f = a;
+                loop {
+                    match &f.kind {
+                        TExprKind::Paren(inner) => f = inner.as_ref(),
+                        TExprKind::App(inner_f, _) => {
+                            n_args += 1;
+                            f = inner_f.as_ref();
+                        }
+                        TExprKind::InfixApp { op, lhs, .. } if op == "$" && !shadowed(op) => {
+                            n_args += 1;
+                            f = lhs.as_ref();
+                        }
+                        TExprKind::Var(n) => return !shadowed(n) && deferring(n, n_args),
+                        _ => return false,
+                    }
+                }
+            }
+        }
     }
 
     /// The head name and arguments (in order) of an application spine
@@ -696,12 +922,14 @@ impl CodeGen {
     /// if __mll_getmt(x) == __thunk_mt then x = __mll_st_settle(arr, i + 1, x) end
     /// ```
     ///
-    /// `None` for any other action. For a read: the statements that
-    /// precede the declaration (an operand's in-place force, see below),
-    /// the declaration's RHS and the settle statement, which assigns
-    /// through `xref` — the bound name's Lua reference, already declared
-    /// by the caller. The array and index expressions appear twice (the
-    /// load, the settle arm), so
+    /// `None` for any other action. For a read: its operands, emitted
+    /// here — before the binder is declared, since they are the
+    /// statement's right-hand side (see the scope note in
+    /// `bind_chain_block`) — from which `inline_st_read_parts` builds the
+    /// statements that precede the declaration (an operand's in-place
+    /// force, see below), the declaration's RHS and the settle statement
+    /// once the bound name's Lua reference is known. The array and index
+    /// expressions appear twice (the load, the settle arm), so
     /// the inline form is taken only when both EMITTED expressions are
     /// duplicable (`lua_expr_duplicable`: a name, a literal, arithmetic or
     /// a force over those — every ST index in practice, including an
@@ -744,7 +972,7 @@ impl CodeGen {
     /// builder's parameters have no run-time strictness row), and a
     /// `__force` per read on the tracker's mixer loop cost a tenth of the
     /// canary.
-    fn try_inline_st_read(&mut self, action: &TExpr, xref: &str) -> Option<(Vec<Stmt>, Expr, Option<Stmt>)> {
+    fn try_inline_st_read(&mut self, action: &TExpr) -> Option<InlineStRead> {
         let mut a = action;
         while let TExprKind::Paren(inner) = &a.kind {
             a = inner.as_ref();
@@ -766,29 +994,43 @@ impl CodeGen {
             // what `arg_ast(…, true)` would have built.
             let arr = Self::without_site_force(arr);
             let idx = Self::without_site_force(idx);
-            return Some((vec![], Expr::call_named(fused, vec![arr, idx]), None));
+            return Some(InlineStRead::Helper(Expr::call_named(fused, vec![arr, idx])));
         }
         let mut pre = Vec::new();
         let arr = self.forced_local_in_place(fargs[0], arr, &mut pre);
         let idx = self.forced_local_in_place(fargs[1], idx, &mut pre);
         let slot = Self::st_slot_index(idx);
-        let mut slot_s = String::new();
-        slot.render(0, &mut slot_s);
-        let read = Expr::index(arr.clone(), format!("[{slot_s}]"));
-        let x = Expr::name(xref);
-        let cond = Expr::binop(
-            "==",
-            Expr::call_named("__mll_getmt", vec![x.clone()]),
-            Expr::name("__thunk_mt"),
-        );
-        let settle = Expr::call_named("__mll_st_settle", vec![arr, slot, x]);
-        let stmt = Stmt::If {
-            cond,
-            then_b: Block(vec![Stmt::Assign(xref.to_string(), settle)]),
-            elseifs: vec![],
-            else_b: None,
-        };
-        Some((pre, read, Some(stmt)))
+        Some(InlineStRead::Inline { pre, arr, slot })
+    }
+
+    /// The declaration's RHS and the settle statement of an inline ST read
+    /// (see `try_inline_st_read`), once the bound name is declared and its
+    /// Lua reference `xref` is known. The operands were emitted before the
+    /// declaration — they belong to the statement's right-hand side, where
+    /// the binder is not in scope — and only the settle arm names it.
+    fn inline_st_read_parts(read: InlineStRead, xref: &str) -> (Vec<Stmt>, Expr, Option<Stmt>) {
+        match read {
+            InlineStRead::Helper(call) => (vec![], call, None),
+            InlineStRead::Inline { pre, arr, slot } => {
+                let mut slot_s = String::new();
+                slot.render(0, &mut slot_s);
+                let load = Expr::index(arr.clone(), format!("[{slot_s}]"));
+                let x = Expr::name(xref);
+                let cond = Expr::binop(
+                    "==",
+                    Expr::call_named("__mll_getmt", vec![x.clone()]),
+                    Expr::name("__thunk_mt"),
+                );
+                let settle = Expr::call_named("__mll_st_settle", vec![arr, slot, x]);
+                let stmt = Stmt::If {
+                    cond,
+                    then_b: Block(vec![Stmt::Assign(xref.to_string(), settle)]),
+                    elseifs: vec![],
+                    else_b: None,
+                };
+                (pre, load, Some(stmt))
+            }
+        }
     }
 
     /// An emitter-read operand that is a non-concrete LOCAL variable,
@@ -922,8 +1164,45 @@ impl CodeGen {
         // are concrete for its remaining statements only: their claims
         // are withdrawn when the chain closes.
         let forced_mark = self.chain_forced_locals.len();
+        if inside_action
+            && let Some(vars) = self.run_entry_forces.get(&(expr as *const TExpr as usize)).cloned()
+        {
+            // The closure being emitted is an action the enclosing
+            // function returns (`register_run_entry_forces`): its run is
+            // a run of the function, which forces these parameters on
+            // every path. Force each in place, once, before the first
+            // statement — the entry force a performer does when called,
+            // done here because this function only BUILDS its action
+            // when called and may not force them then. They are read
+            // bare for the rest of the chain.
+            for sname in vars {
+                if self.local_vars.contains(&sname) && !self.concrete_vars.contains(&sname) {
+                    let lref = self.lua_ref(&sname);
+                    stmts.push(Stmt::Assign(lref.clone(), Expr::force(Expr::name(lref))));
+                    self.concrete_vars.insert(sname.clone());
+                    self.chain_forced_locals.push(sname);
+                }
+            }
+        }
         loop {
             match &expr.kind {
+                // A bind chain is flattened into statements only where it
+                // is PERFORMED (`inside_action`). Where the block yields an
+                // action VALUE — the result of a function that builds its
+                // action — the chain is that value: it falls through to the
+                // terminal, which emits it in value position as the action
+                // closure (`bind_infix_ast`), and nothing of it runs here.
+                TExprKind::InfixApp { op, .. }
+                    if (op == ">>=" || op == ">>")
+                        && !inside_action
+                        && Self::is_nullary_action_type(&expr.ty) => {}
+                // Likewise a `let` over an action with nothing to
+                // evaluate: the whole let is the action value (the Let arm
+                // of `expr_ast` emits its closure, bindings inside).
+                TExprKind::Let { .. }
+                    if !inside_action
+                        && Self::is_nullary_action_type(&expr.ty)
+                        && self.action_eval_is_total(expr) => {}
                 TExprKind::InfixApp { op, lhs, rhs } if op == ">>=" => {
                     if let TExprKind::Lambda { params, body } = &rhs.kind {
                         // A do-STATEMENT desugars to `action >>= \_ -> rest`.
@@ -960,10 +1239,26 @@ impl CodeGen {
                             continue;
                         }
                         let param_name = sanitize_name(&params[0].0);
-                        let (pre, decl) = self.declare_local_parts(&param_name);
-                        if let Some(s) = pre {
-                            stmts.push(s);
-                        }
+                        // THE SCOPE OF A BIND. `p <- e` binds p in the
+                        // statements AFTER it and nowhere in `e` (Haskell
+                        // 2010 §3.14: `e >>= \p -> stmts` — the lambda's
+                        // body is the binder's whole scope). So the
+                        // right-hand side is emitted FIRST, while every
+                        // name in it still means what it meant outside —
+                        // the top-level function, the parameter or the
+                        // earlier binder of the same spelling, with that
+                        // binding's own concreteness claim — and only then
+                        // does the name become a local of the emission.
+                        // Declared first, as it once was, the binder was
+                        // what a reference inside `e` resolved to
+                        // (`lua_ref` reads `local_vars`): a suspended
+                        // argument of `bump <- try (print (bump 1))` read
+                        // the Lua name `bump` instead of the module slot —
+                        // a nil global at the time the thunk ran — where
+                        // GHC calls the top-level `bump` (Q63). A do-`let`
+                        // is the opposite case and stays as it is: its
+                        // binders ARE in scope in their right-hand sides.
+                        //
                         // A statement action's result is not the function's
                         // result — no deep result demand inside it.
                         let saved_rd = std::mem::replace(
@@ -972,12 +1267,24 @@ impl CodeGen {
                         // load as the declaration's RHS, the thunk arm as
                         // a following statement); every other action is a
                         // single RHS expression.
-                        let xref = self.lua_ref(&param_name);
-                        let (pre_read, rhs_e, settle) = match self.try_inline_st_read(lhs, &xref) {
-                            Some(read) => read,
-                            None => (vec![], self.bound_action_ast(lhs), None),
+                        let inline_read = self.try_inline_st_read(lhs);
+                        let rhs_e = match inline_read {
+                            Some(_) => None,
+                            None => Some(self.action_run_ast(lhs, false)),
                         };
                         self.cur_result_demand = saved_rd;
+                        let (pre, decl) = self.declare_local_parts(&param_name);
+                        if let Some(s) = pre {
+                            stmts.push(s);
+                        }
+                        let (pre_read, rhs_e, settle) = match (inline_read, rhs_e) {
+                            (Some(read), _) => {
+                                let xref = self.lua_ref(&param_name);
+                                Self::inline_st_read_parts(read, &xref)
+                            }
+                            (None, Some(e)) => (vec![], e, None),
+                            (None, None) => unreachable!("one of the two right-hand sides was built"),
+                        };
                         stmts.extend(pre_read);
                         stmts.push(decl.stmt(rhs_e));
                         stmts.extend(settle);
@@ -1078,6 +1385,7 @@ impl CodeGen {
                             &|n| self.inline_fns.contains_key(n),
                             &|n| self.is_local_shadowed(n),
                             &self.cur_result_demand,
+                            inside_action,
                         ) {
                             // The spine starts at `expr` (a Let), so `body`
                             // is always covered.
@@ -1092,6 +1400,7 @@ impl CodeGen {
                         &|n| self.inline_fns.contains_key(n),
                         &|n| self.is_local_shadowed(n),
                         &self.cur_result_demand,
+                        inside_action,
                     ));
                     let demanded = self.demanded_bindings(binds, seed);
                     // Beyond demanded+cheap: bindings on the body's
@@ -1132,9 +1441,11 @@ impl CodeGen {
                             // emitters (action_binding_ast), tested before
                             // the `if` fast path below, whose eager branch
                             // values carry no WHNF guarantee for an action.
-                            let action = self.action_binding_ast(&bind.body, strict_ok);
+                            let (action, whnf) = self.action_binding_ast(&bind.body, strict_ok);
                             stmts.push(Stmt::Assign(lval, action));
-                            self.concrete_vars.insert(bname.clone());
+                            if whnf {
+                                self.concrete_vars.insert(bname.clone());
+                            }
                         } else if let TExprKind::If { cond, then_branch, else_branch } = &bind.body.kind
                             && strict_ok
                             && (self.is_cheap_to_force(&bind.body) || demanded.contains(&bind.name)) {

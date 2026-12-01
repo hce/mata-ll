@@ -329,6 +329,37 @@ struct CodeGen {
     /// clause-scope exit (function_stmts / pattern_match_block*), so a row
     /// never outlives its lexical scope or leaks into a sibling clause.
     local_strict_params: std::collections::HashMap<String, Vec<bool>>,
+    /// The EVALUATION rows of the action-returning local functions among
+    /// `local_strict_params` (see `DemandInfo::eval_params`, the
+    /// module-level twin): what evaluating a call forces, where the
+    /// strict row says what performing its action forces as well.
+    /// Installed and restored with `local_strict_params`.
+    local_eval_params: std::collections::HashMap<String, Vec<bool>>,
+    /// The call expression (its address, parens stripped) that
+    /// `action_run_ast` is about to emit in RUN position: the one call
+    /// whose arguments may be passed by the callee's run row. Every other
+    /// call of an action-returning function only evaluates the action, and
+    /// takes the evaluation row (`call_site_strict_row`). Taken by the call
+    /// emitter that matches it, so it never outlives its node.
+    run_call: Option<usize>,
+    /// The module-level action definitions whose evaluation is DEFERRED
+    /// whole into the performance: a nullary IO value or a
+    /// performer / action-builder pair whose body has nothing to evaluate
+    /// before its first effect (`action_eval_is_total` — a bind chain, a
+    /// `pure`, a call that is itself deferring). The name's slot holds a
+    /// closure that only performs, so reading or calling it is total and
+    /// yields WHNF. Every other action definition evaluates when its
+    /// value is demanded — the selecting `if`/`case`, the call it
+    /// forwards to — and is NOT here. Filled by `module_stmts` before any
+    /// body is emitted.
+    deferring_actions: std::collections::HashSet<String>,
+    /// The action closures the function being emitted returns, by the
+    /// address of the expression each is emitted from, with the parameter
+    /// variables that closure forces in place when it starts to run
+    /// (`register_run_entry_forces`). Set for the emission of a function
+    /// that builds its action when called, read by `bind_chain_block`,
+    /// empty everywhere else — a performer forces at entry instead.
+    run_entry_forces: std::collections::HashMap<usize, Vec<String>>,
     /// Structured twin of `local_strict_params`: the demand rows of the
     /// where-bound local functions currently in scope (see
     /// demand::local_fn_rows), threaded into demanded_map /
@@ -491,9 +522,14 @@ impl CodeGen {
             spill_depth: 0,
             demand_info: DemandInfo {
                 strict_params: std::collections::HashMap::new(),
+                eval_params: std::collections::HashMap::new(),
                 rows: crate::demand::Rows::default(),
             },
             local_strict_params: std::collections::HashMap::new(),
+            local_eval_params: std::collections::HashMap::new(),
+            run_call: None,
+            run_entry_forces: std::collections::HashMap::new(),
+            deferring_actions: std::collections::HashSet::new(),
             local_demand_rows: std::collections::HashMap::new(),
             local_inline_fns: std::collections::HashMap::new(),
             cur_result_demand: crate::demand::Demand::Head,

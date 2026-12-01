@@ -1135,6 +1135,45 @@ example2 = return "hello" >>= \x ->
            putStrLn y
 \end{lstlisting}
 
+A statement \texttt{p <- e} binds the variables of \texttt{p} in the
+statements that follow it, not in \texttt{e}: \texttt{x <- next x}
+passes the \texttt{x} of the enclosing scope (a parameter, an earlier
+binder, a top-level function of that name). A do-\texttt{let} is
+recursive, as every \texttt{let} is.
+
+\subsection{Actions Are Values}
+
+An \texttt{IO} (or \texttt{ST}) action is a value like any other. Passing
+it, storing it, binding it with \texttt{let} or forcing it with
+\texttt{seq} never performs it; it is performed where it is run, and
+every run performs it again. Evaluating an action is ordinary lazy
+evaluation: it runs the computation that decides \emph{which} action it
+is --- an \texttt{if}, a \texttt{case}, a pattern match --- and none of
+its effects.
+
+\begin{lstlisting}
+act :: Int -> IO Int
+act n = case n of
+    0 -> pure 0
+    _ -> print n >> pure 1
+
+main :: IO ()
+main = do
+    let a = act 5          -- nothing happens
+    a `seq` pure ()        -- the case runs; nothing is printed
+    x <- a                 -- prints 5
+    y <- a                 -- prints 5 again; the case ran once
+    r <- try (act undefined `seq` pure ())   -- Left: the case needs n
+    print (x + y)
+\end{lstlisting}
+
+A bind chain (\texttt{m >>= k}, \texttt{m >> k}, a do block) and
+\texttt{pure e} are values already, so a function whose body is a do
+block forces none of its arguments when it is merely applied. This is
+the semantics of the Haskell report and of unoptimized GHC; see
+HASKDIFF.md, ``Evaluating an action'', for where GHC's optimizer
+differs.
+
 \subsection{Common IO Functions}
 
 \begin{lstlisting}

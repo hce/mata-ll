@@ -153,7 +153,7 @@
 //!   runners' normalization.
 //! * MULTI-VALUE ARITY — no gate is needed: every consumer of an action
 //!   value or an action result receives it in an argument or single-RHS
-//!   position (the runners, `__mll_unbox`, a bind local), all of which
+//!   position (the runners, a bind local), all of which
 //!   truncate identically before and after conversion, and `return
 //!   __mll_run_tail(…)` forwards from `_lp` exactly like the original
 //!   forwarded through the runner chain.
