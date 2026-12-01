@@ -167,8 +167,26 @@ Two ordering facts that are easy to get wrong and matter:
   lowered rows. Nothing after the parser knows an alternative's `where`
   group: the checker, demand analysis, the WHNF mirrors and the emitter
   see `let`, `if`, `case` and a join point, the shapes pattern guards
-  already produced. The price is the one pattern guards already pay:
-  the coverage check does not look through the catch-all (CAVEATS.md).
+  already produced.
+
+  The coverage check must judge the rows the program wrote, and after
+  this lowering the checker holds a row of variables in their place. So
+  the variables carry the rows: the parameters of a top-level group's
+  collapsed clause and the pattern of a case's catch-all branch are
+  `Pattern::Lowered { binder, written }` — the fresh variable, and the
+  column of patterns the lowered rows wrote at that position
+  (`written_columns`). To everything that matches, types or compiles a
+  pattern the node is the variable (`for_each_var` names the binder
+  only, `check_pattern` gives `TPattern::Var`, the typed tree never
+  holds it); the walks that rewrite patterns before the checker reads
+  them rewrite `written` with the rest (module resolution names its
+  constructors and groups its infix chains, `lower_record_patterns`
+  makes its record patterns positional); and the one reader of
+  `written` is the coverage check (`coverage::written_rows`, §6). Until
+  2026-12 the collapsed row was plain variables, and a group with a
+  pattern guard was complete to the checker whatever it left out. A
+  local function's collapsed equation keeps plain variables: its
+  equations are not under the check (CAVEATS.md).
   A top-level function clause is the one right-hand side that is NOT
   lowered when it has plain guards and a `where` group: `Clause` carries
   `where_binds` to the emitter, which opens the group before the guards
@@ -342,7 +360,7 @@ Two ordering facts that are easy to get wrong and matter:
     record pattern that has no positional form (unknown constructor, a
     label that is no field of it) is left in place and reported by
     `check_pattern`, which calls the same function and so gets the
-    clause's context and span; the exhaustiveness matrix counts it as a
+    clause's context and span; the coverage check counts it as a
     catch-all. The one earlier reader, `desugar.rs`'s irrefutability
     test for do-binds (it runs before the checker), asks the constructor
     and the field patterns, which needs no positions.
@@ -503,7 +521,8 @@ with typeclasses, type families, GADTs, and kinds.
 
 The checker is a directory, `mllc/src/typechecker/`, split by concern:
 `mod.rs` (the `Checker` itself: instantiate/generalize/unify, the module
-passes), `infer.rs` (expression/pattern inference + exhaustiveness),
+passes), `infer.rs` (expression/pattern inference), `coverage.rs` (which
+values a match leaves out, and how they are written: §6),
 `solve.rs` (typeclass constraint solving), `derive.rs` (`deriving`
 implementations), `kind.rs` (kind inference/checking), `records.rs`
 (what a field label means in construction, patterns, selectors and
@@ -734,9 +753,9 @@ argument. Pinned, position by position against GHC, in
 `compile_errors.rs` ("F13").
 
 ### Other checker responsibilities
-- **Exhaustiveness checking** (`check_exhaustiveness`, `typechecker/infer.rs`)
-  — warns/errors on non-exhaustive pattern matches (see §6 for the algorithm
-  family).
+- **Coverage checking** (`typechecker/coverage.rs`; `report_coverage` is
+  the entry) — rejects a match that leaves a constructor out and warns
+  about literal columns without a catch-all (see §6 for the algorithm).
 - **A case in the typed tree is total.** This is the invariant every
   stage after the checker relies on, and `lower_match_failures`
   (`typechecker/infer.rs`, run at the end of `check_function`) is the
@@ -799,13 +818,14 @@ argument. Pinned, position by position against GHC, in
   to — so the typed tree that later stages read never holds a `Case`
   without branches. Every checked body leaves through `check_function`
   (functions, instance methods, class defaults, selectors), so this is
-  the one place. The
-  matrix checker reads constructor sets from patterns and has none to
-  read here, so coverage is decided from the scrutinee's type
-  (`empty_case_witnesses`): covered exactly when no constructor of the
-  type's own declaration can return that type (`type_cons` has an entry,
-  with no constructors, for `data Void`; `gadt_reachable` filters a GADT's
-  by index). A scrutinee whose type is still a unification variable where
+  the one place. Its
+  coverage is decided from the scrutinee's type — no row, so the one
+  refinement that knows nothing is what is uncovered, written with the
+  scrutinee split by the constructors of its TYPE
+  (`empty_case_witnesses`, GHC's `CaseSplitTopLevel`): covered exactly
+  when no constructor of the type's own declaration can return that type
+  (`type_cons` has an entry, with no constructors, for `data Void`;
+  `gadt_reachable` filters a GADT's by index). A scrutinee whose type is still a unification variable where
   the case stands is recorded (`Checker::empty_cases`) and judged at the
   end of `check_function` under the binding's final substitution, next
   to the wanted constraints. The derives of a type without constructors
@@ -1611,21 +1631,87 @@ scrutinee already in WHNF (entry-forced, chain-split rebind, a forced
 ## 6. Exhaustiveness & pattern matching
 
 Pattern checking returns typed patterns (`check_pattern`,
-`typechecker/infer.rs`); exhaustiveness lives in `check_exhaustiveness`
-in the same file. Nested/overlapping constructor patterns (e.g.
-red-black-tree-style `Branch R (Branch R a x b) y c`) are the stress case.
-The algorithm family is matrix-based usefulness checking — see references.
+`typechecker/infer.rs`); coverage lives in `typechecker/coverage.rs`.
+Nested/overlapping constructor patterns (e.g. red-black-tree-style
+`Branch R (Branch R a x b) y c`) are the stress case.
 
-The matrix (`missing_witnesses`) answers one of three questions, chosen
-by its `Posture`, which differ only where coverage cannot be decided
-and each err to the side the answer is used for. `Reject`: may the
-match be refused? A witness is a compile error, so a literal column
-counts as matching anything and a seen constructor of an index-refined
-GADT as covering. `Warn`: which values of a literal column does nothing
-match? A literal covers itself; a witness is the "literal patterns …
+Two procedures share the work, over one reading of a pattern
+(`Matcher::head`: the alternative it asks for and its fields' patterns,
+or nothing for a catch-all) and one table of what a value can be
+(`Matcher::alternatives`: a type's constructors in DECLARATION order —
+`type_cons`, or `ConInfo::variant_index` for the types the Prelude
+builds in; never the order of the constructor table, a hash map —
+without those `gadt_reachable` rules out for the value's type). A
+field's type is its declared type under the type of the value it is a
+field of (`field_types`), so an index reaches nested patterns: a `Maybe
+(G Int)` asks for no `Just (GB _)`.
+
+**Whether a match leaves a value out** is the coverage matrix's answer
+(`Matcher::missing`, matrix-based usefulness checking — see
+references): the first column is specialized by each alternative of its
+type, an alternative no row names is missing when the catch-all rows
+leave something of the other columns out, and the search stops at the
+first value found. It answers one of three questions, chosen by its
+`Posture`, which differ only in what a row is taken to cover where that
+cannot be decided, each erring to the side the answer is used for.
+`Reject`: may the match be refused? A leftover value is a compile
+error, so a literal pattern reads as a catch-all and a matched
+constructor of an index-refined GADT covers everything it heads
+(`trusted`). `Warn`: which values of a literal column does nothing
+match? A literal covers itself; a leftover is the "literal patterns …
 have no catch-all" warning. `Prove`: is the match proven total? Nothing
 is trusted; an empty answer is the proof that lets a `case` go without
 a failing alternative (§3, "A case in the typed tree is total").
+
+**What a diagnostic lists** has to be GHC's list — which missing
+patterns, and in what order —, and that follows from GHC's method
+("Lower Your Guards", see references) and from no other, so the list is
+computed by it once the matrix has found a match incomplete. The values
+not yet matched are a LIST of refinements (`Refinement`, GHC's ∇): for
+each value in play, the constructor it was matched to and its fields'
+values (`solution`), or the alternatives it was found not to be
+(`refuted`). A row is the sequence of constructor tests its patterns
+make, left to right and outside in (`Matcher::tests`). Each test splits
+every refinement reaching it into the part that fails — uncovered, with
+the refutation added (`refute`) — and the part that passes on to the
+next test (`matched`); what the row leaves is the failures of its first
+test, then of its second, and so on (`uncovered_by_row`), and the next
+row starts from that list. A refinement that can hold no value is
+dropped where it arises. What is left is written out as GHC writes it.
+`inhabiting_patterns` (GHC's `generateInhabitingPatterns`) turns each
+leftover refinement into patterns, at most one more than a diagnostic
+shows over the whole list (`WITNESS_CAP`, GHC's four, then `...`): a
+value known not to be some constructors becomes one pattern per
+constructor it can still be, a value nothing is known of stays `_`, a
+value known only not to be some literals stays a variable. `render` is
+GHC's `pprUncovered`: prefix constructors over arguments in argument
+form, a constructor declared infix (`ConInfo::infix`) between its
+operands, tuples, lists by how far their spine is known (`[_, _]`,
+`(_:_)`), several scrutinees as a sequence of arguments, and `p where p
+is not one of {…}` for the variables — the literals in the order GHC's
+set keeps them (`refute`). A rejected match that has a literal lists
+the `Warn` answer, which is GHC's complete list. The texts are pinned
+against GHC's, pattern by pattern, in `compile_errors.rs` ("W88"); a
+diagnostic is one line, so the patterns GHC puts below each other are
+joined by `, `.
+
+The list of refinements can grow with every row where the matrix
+shares work between rows (GHC's checker gives up exactness past thirty
+refinements for that reason), which is why it decides nothing here and
+runs within a budget (`REFINEMENT_BUDGET`): a match that outgrows it is
+reported with the values the matrix found (`Matcher::shapes`), written
+by the same `render`.
+
+The rejecting and the warning question are asked of the rows the
+program WROTE (`written_rows`): a row the parser's match lowering
+collapsed (`Pattern::Lowered`, §1) is replaced by the rows it stands
+for. Guards are no part of a row in these two postures — every row
+covers what its patterns match (CAVEATS.md) —, while the proof leaves
+out an alternative whose guards may all fail and takes a lowered
+variable for the catch-all it is. `check_function` asks for a
+function's equations (top-level functions, instance methods, class
+defaults, selectors), `check_case` for a case's alternatives. A local
+function's equations are not asked about.
 
 A function's equations are not under that invariant. Their fall-off is
 the match compiler's: `pattern_match_block_tails` ends every clause
@@ -2485,8 +2571,11 @@ list for fixing them solo:
   follows this; the default path specializes instead.
 - **Monomorphization / specialization** — as in MLton and Rust; specialize each
   polymorphic function per concrete instantiation.
-- **Exhaustiveness / pattern-match usefulness** — Maranget, *Warnings for
-  pattern matching* (2007).
+- **Pattern-match coverage** — Maranget, *Warnings for pattern matching*
+  (2007), for the matrix that decides; Graf, Peyton Jones & Scott,
+  *Lower Your Guards: A Compositional Pattern-Match Coverage Checker*
+  (ICFP 2020), the algorithm of GHC's `GHC.HsToCore.Pmc`, for the list a
+  diagnostic names.
 - **Strictness / demand analysis & lazy evaluation** — Peyton Jones, *The
   Implementation of Functional Programming Languages* (1987), esp. the chapters
   on graph reduction and strictness analysis.

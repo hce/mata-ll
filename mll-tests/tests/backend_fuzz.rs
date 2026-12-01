@@ -3805,6 +3805,9 @@ fn repro_file() {
         };
         match compiled {
             Ok(r) => {
+                for w in &r.warnings {
+                    println!("REPRO WARNING:\n{w}");
+                }
                 if std::env::var_os("MLL_REPRO_DUMP").is_some() {
                     println!("EMITTED:\n{}", r.lua_code);
                 }

@@ -1026,6 +1026,67 @@ selectors when each iteration passes the lazily matched parts on (`go
 stack sooner than GHC's growable one ("Deep thunk chains crash sooner",
 above).
 
+## Incomplete matches: GHC's list, as an error, with seven differences
+
+A match that leaves a constructor out is a compile error where GHC
+warns (`-Wincomplete-patterns`), and the error names the missing
+patterns as GHC's warning does — the same patterns, in the same order,
+spelled the same (CAVEATS.md, "Non-exhaustive patterns are rejected at
+compile time", describes the check; `typechecker/coverage.rs` computes
+the list by GHC's own method). GHC prints the patterns below each other
+(and breaks one that does not fit its line); the message here is one
+line, the patterns joined by `, `, the `...` that ends a list of more
+than four included. Where the two differ:
+
+- **Guards.** An equation or alternative counts as covering what its
+  patterns match, whatever its guards — boolean, pattern or `let`. GHC
+  follows the guards: a value a guard may refuse is in its list (`f
+  (Just x) | x > 0 = x`: GHC `Nothing`, `Just _`; mata-ll `Nothing`),
+  and a guard it can see through is not (`| otherwise`, `| True`, a
+  pattern guard that cannot fail such as `| (a, b) <- e`, `| let y =
+  e`). So mata-ll's list is GHC's without the patterns that only a
+  failing guard leaves, and a match whose guards all may fail but whose
+  patterns cover the type is accepted without a diagnostic where GHC
+  warns.
+- **Literals.** A match is not rejected for the values its number or
+  string literals leave out; it gets a warning, whose list is GHC's
+  (`Rect _ p _ where p is not one of {0}`). When such a match is
+  rejected for a constructor, its list is GHC's complete one, literal
+  gaps included.
+- **Strings.** GHC's `String` is a list of characters and its checker
+  spells a string literal as one: `f "a" = …` leaves `[]`, `(p:_) where
+  p is not one of {'a'}` and `('a':_:_)`. mata-ll's string is atomic:
+  the same match leaves `p where p is not one of {"a"}` — the form GHC
+  gives a literal of a type that is no list —, and a case without
+  alternatives at `String` leaves `_` (GHC: `[]`, `(_:_)`).
+- **Fractional literals.** GHC repeats a fractional literal as the
+  source spelled it (`1.50`, `1e3`); mata-ll writes the value as `show`
+  does (`1.5`, `1000.0`).
+- **What is not checked.** The equations of a local function (`where`,
+  `let`, do-`let`) are not under the check, where GHC warns as for a
+  top-level function; a lambda over a pattern and a pattern binding are
+  not either (GHC: `-Wincomplete-uni-patterns`). All three fail at run
+  time for a value they do not match.
+- **Precision.** Coverage that rests on a GADT's index in a nested
+  pattern or across columns is not decided: a constructor of an
+  index-refined type that a row matches counts as covering every value
+  it heads. (A constructor that cannot build a value of the scrutinee's
+  type is not asked for, also below a constructor: `Just (GB _)` is not
+  missing from a match on a `Maybe (G Int)`.) In the other direction,
+  GHC's checker gives up exactness on a match that splits into more
+  than thirty cases (`-fmax-pmcheck-models`) and may then list a
+  pattern the match covers; mata-ll's list is exact at every size. Up
+  to 256 cases it is the list GHC prints with that limit raised; past
+  that it names values in the order of the types' declarations, column
+  by column, which need not be GHC's selection. A type that is empty
+  only through a strict field or a newtype counts as inhabited ("Types
+  without constructors", below).
+
+A constructor is named as its module declares it, like every name in a
+diagnostic here; GHC writes a name that is not in scope unqualified with
+its qualifier (`S.Circle _` under `import qualified Shapes as S`,
+`Main.Just _` for a `Just` of the program's own).
+
 ## Types without constructors and the empty case: as in GHC, with four gaps
 
 `data Void`, `data Proxy a` and phantom indices (`data Open; data
@@ -1042,7 +1103,7 @@ type without constructors has no Lua form. Four things differ:
 
 - A case without alternatives on a type that HAS values is a compile
   error ("Non-exhaustive patterns in case expression … missing patterns
-  for Just _, Nothing"), where GHC warns (`-Wincomplete-patterns`) and
+  for Nothing, Just _"), where GHC warns (`-Wincomplete-patterns`) and
   the program fails at run time. This is the posture of every
   incomplete match here (CAVEATS.md, "Non-exhaustive patterns are
   rejected at compile time").

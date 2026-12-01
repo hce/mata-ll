@@ -158,47 +158,70 @@ the error names the function and the parameter.
 
 ## Non-exhaustive patterns are rejected at compile time (mostly)
 
-When a case expression or function definition doesn't cover all constructors,
-the compiler rejects it with a hard error naming a witness of the gap:
+When a case expression or the equations of a top-level function, an
+instance method or a class default method don't cover all constructors,
+the compiler rejects the match with a hard error naming what is missing:
 
     Type error: Non-exhaustive patterns in 'name': missing patterns for Blue
 
-The check is matrix-based: every argument column of a function's clauses
-participates, tuples are checked component-wise, constructor arguments are
-checked recursively, and `True`/`False` count as the two constructors of
-`Bool` (GHC merely warns in all of these positions; mata-ll rejects).
+The check is GHC's `-Wincomplete-patterns`, made an error: every argument
+column of a function's equations participates, tuples are checked
+component-wise, constructor arguments are checked recursively, and
+`True`/`False` count as the two constructors of `Bool` (GHC merely warns
+in all of these positions; mata-ll rejects). It judges the match the
+program wrote: equations and alternatives with pattern guards, `let`
+guards or a `where` block under their guards are rows of the match like
+any other.
+
+The list of missing patterns is the one GHC prints for the match, in GHC's
+order and spelling: a type's constructors in the order of its declaration,
+at most four patterns and then `...`; a list as `[_, _]` when its end is
+known and as `(_:_)` when it is not; a constructor declared infix between
+its fields (`_ :+: _`, and `_ Pair _` for ``Int `Pair` Int``); the
+patterns of several arguments one after the other, each in the form of an
+argument (`(Just _) (Right _)`, `(True, (Just _))`); and `p where p is not
+one of {0}` for a value that is none of the literals the match lists. GHC
+puts the patterns below each other; here they follow each other,
+separated by `, `. The same source gives the same list on every run.
+(HASKDIFF.md, "Incomplete matches", has what differs from GHC's list.)
 
 A case without alternatives (`case v of {}`) is the same check with
 nothing matched: it compiles exactly when the scrutinee's type has no
 constructor that could build a value of it (`data Void`, a GADT index no
 constructor returns), and at any other type it is rejected, naming the
 constructors — or `_` for a type that is not a data type (a number, a
-function, a type variable).
+string, a function, a type variable).
 
 Gaps the checker deliberately does NOT reject — they compile to a match
 that fails at run time for the values it leaves out:
 
-  - a guard chain with no always-true fallback (`f n | n < 0 = …` with no
-    `otherwise`) — the fall-off is your stated intent;
+  - guards that may all fail. An equation or alternative counts as
+    covering whatever its PATTERNS match, whether it has boolean guards,
+    pattern guards, `let` guards or none: a guard chain with no
+    always-true fallback (`f n | n < 0 = …` with no `otherwise`) is your
+    stated intent. So `f (Just x) | x > 0 = x` is rejected for `Nothing`
+    and for nothing else, where GHC's warning also lists `Just _`;
   - matches decided by numeric or string literals (`f 0 = …;
     f 1 = …`) — an infinite domain can never be proven covered, and a hard
-    error would reject legal Haskell;
+    error would reject legal Haskell. The compiler warns instead ("literal
+    patterns in 'f' have no catch-all: nothing matches p where p is not
+    one of {0, 1}"). A match that is rejected for a constructor lists the
+    values its literals leave out along with it, as GHC does (`f (Just 1)
+    = …`: "missing patterns for Nothing, Just p where p is not one of
+    {1}");
   - coverage that depends on GADT index refinement in nested patterns or
     across linked columns (`vzip VNil VNil = …`) — matched constructors of
-    an index-refined type are trusted; only top-level missing constructors
-    (filtered by the scrutinee's index) are still reported;
-  - the alternatives of a `case` from the first one on whose guards the
-    match compiler cannot hold as guards: a guard with a pattern or `let`
-    qualifier (`Just n | Just v <- lookup n t -> …`), or a guard chain
-    under the alternative's own `where` block (`Just n | n > k -> … where
-    k = …`). Such an alternative and every alternative after it are
-    matched one after the other with fall-through (the parser's lowering,
-    COMPILER.md), and a constructor none of them covers is found at run
-    time. The same holds for the equations of a function from its first
-    pattern-guard equation on, and for a local function's equations from
-    the first guarded one that another equation follows. An alternative
-    with a `where` block and no guards, and a function equation with
-    plain guards under a `where` block, stay under the check.
+    an index-refined type are trusted; only missing constructors
+    (filtered by the index of the value they would build) are still
+    reported;
+  - the equations of a LOCAL function (`where`, `let`, do-`let`): they
+    are not checked, and a value none of them takes raises
+    `Non-exhaustive patterns in <name>` at run time ("`let` bindings",
+    below). GHC warns about them as about a top-level function's;
+  - a lambda over a pattern (`\(Just x) -> x`) and a pattern binding
+    (`let Just k = m`): the match fails at run time, when it is made (for
+    the binding: when one of its variables is first used). These are
+    GHC's `-Wincomplete-uni-patterns`.
 
 What the failure is depends on the construct, as in GHC.
 

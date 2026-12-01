@@ -3814,6 +3814,9 @@ impl Parser {
                     where_binds: eq.where_binds,
                 })
                 .collect();
+            // (Plain variables: a local function's equations are not under
+            // the coverage check — CAVEATS, "`let` and `where`" — so
+            // nothing would read the patterns they stand for.)
             let (params, body) = self.collapse_match_rows(&name, arity, rows);
             defs.push(LocalDef {
                 operand_cons,
@@ -4040,6 +4043,9 @@ impl Parser {
     fn take_lazy(&mut self, pat: &mut Pattern, out: &mut Vec<LocalDef>) {
         match pat {
             Pattern::Var(_) | Pattern::Wildcard | Pattern::LitPat(_) => {}
+            // (The rows a lowered variable stands for had their lazy
+            // patterns taken when each was read, before the lowering.)
+            Pattern::Lowered { .. } => {}
             Pattern::Paren(inner)
             | Pattern::As(_, inner)
             | Pattern::Bang(inner)
@@ -6086,7 +6092,7 @@ impl Parser {
     /// fail by diverging (forcing bottom), never by mismatch.
     fn pg_irrefutable(p: &Pattern) -> bool {
         match p {
-            Pattern::Var(_) | Pattern::Wildcard => true,
+            Pattern::Var(_) | Pattern::Wildcard | Pattern::Lowered { .. } => true,
             Pattern::Paren(inner)
             | Pattern::As(_, inner)
             | Pattern::Bang(inner)
@@ -6216,6 +6222,15 @@ impl Parser {
         (params, body)
     }
 
+    /// The patterns `rows` wrote at each of their `arity` positions, one
+    /// column per position, top to bottom — what `Pattern::Lowered` keeps
+    /// of the rows a lowered equation or alternative stands for.
+    fn written_columns(rows: &[MatchRow], arity: usize) -> Vec<Vec<Pattern>> {
+        (0..arity)
+            .map(|col| rows.iter().map(|row| row.patterns[col].clone()).collect())
+            .collect()
+    }
+
     /// Lower `rows` to one expression over the variables `params`, which
     /// hold the values being matched: each row re-matches its patterns
     /// against them and runs its right-hand side, and every "this row
@@ -6279,7 +6294,7 @@ impl Parser {
         // carries the head operands of all of them.
         let operand_cons =
             tail.iter_mut().flat_map(|c| std::mem::take(&mut c.operand_cons)).collect();
-        let rows = tail
+        let rows: Vec<MatchRow> = tail
             .into_iter()
             .map(|c| MatchRow {
                 patterns: c.patterns,
@@ -6293,9 +6308,17 @@ impl Parser {
                 where_binds: c.where_binds,
             })
             .collect();
+        // The collapsed clause's parameters keep the patterns the tail's
+        // clauses wrote in their place (`Pattern::Lowered`): the coverage
+        // check judges those rows, not the variables.
+        let written = Self::written_columns(&rows, arity);
         let (params, acc) = self.collapse_match_rows(name, arity, rows);
         clauses.push(Clause {
-            patterns: params.into_iter().map(Pattern::Var).collect(),
+            patterns: params
+                .into_iter()
+                .zip(written)
+                .map(|(binder, written)| Pattern::Lowered { binder, written })
+                .collect(),
             guards: vec![],
             body: Some(acc),
             where_binds: vec![],
@@ -6352,9 +6375,10 @@ impl Parser {
             // What a case raises for a value none of its alternatives
             // takes, here as in the checker's own failing alternative.
             let exhausted = Self::pg_error(crate::ast::CASE_FAILURE);
+            let written = Self::written_columns(&tail, 1).pop().expect("one column");
             let body = self.lower_match_rows(std::slice::from_ref(&scrut), tail, exhausted);
             branches.push(CaseBranch {
-                pattern: Pattern::Var(scrut),
+                pattern: Pattern::Lowered { binder: scrut, written },
                 guards: vec![],
                 body: Some(body),
             });

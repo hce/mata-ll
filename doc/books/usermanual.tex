@@ -869,9 +869,14 @@ evaluated, and one that several guards use is evaluated once.
 \subsection{A Case that Matches Nothing}
 
 A case that leaves a constructor out is rejected when the program is
-compiled.  Two kinds of gap cannot be decided then and are accepted: number
-or string literals without a catch-all alternative, and guards that may all
-fail.
+compiled, and so are the equations of a top-level function or a method.  The
+error lists the missing patterns as GHC's \texttt{-Wincomplete-patterns}
+warning does --- \texttt{missing patterns for Nothing}, \texttt{C2, C3, C4,
+C5, ...} for a type with more constructors missing than four, \texttt{[\_,
+\_]} for the lists of two elements.  An alternative counts as covering
+whatever its pattern matches, with or without guards.  Two kinds of gap
+cannot be decided at compile time and are accepted: number or string
+literals without a catch-all alternative, and guards that may all fail.
 
 \begin{lstlisting}
 digit :: Int -> String

@@ -126,7 +126,9 @@ impl Checker {
         }
         match pat {
             Pattern::Var(_) | Pattern::Wildcard | Pattern::LitPat(_) => {}
-            Pattern::Constructor { args: ps, .. } | Pattern::Tuple(ps) => {
+            Pattern::Constructor { args: ps, .. }
+            | Pattern::Tuple(ps)
+            | Pattern::Lowered { written: ps, .. } => {
                 for p in ps {
                     self.lower_pattern(p);
                 }

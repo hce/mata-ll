@@ -7,6 +7,7 @@ mod ffi;
 mod solve;
 mod derive;
 mod infer;
+mod coverage;
 mod records;
 mod kind;
 mod prelude;
@@ -332,8 +333,18 @@ impl TypeEnv {
 #[derive(Debug, Clone)]
 pub struct ConInfo {
     pub type_name: String,
+    /// The constructor's position in its type's declaration, from 1: the
+    /// order a diagnostic lists a type's constructors in (never the order
+    /// of the constructor table, a hash map).
     pub variant_index: usize,
     pub total_variants: usize,
+    /// The constructor is written BETWEEN its two fields where the
+    /// compiler writes a pattern of it (a missing pattern: `_ :+: _`):
+    /// GHC's `dataConIsInfix`. So declared — `a :+: b`, ``Int `Tag`
+    /// String`` —, or, for a constructor of a GADT-style declaration,
+    /// which has no infix form, an operator of two fields with a fixity
+    /// declaration (the rule derived `Show` reads too, `show_form`).
+    pub infix: bool,
     pub field_types: Vec<Ty>,
     pub type_vars: Vec<TyVar>,
     pub result_type: Ty,
@@ -2356,6 +2367,11 @@ impl Checker {
 
             self.constructors.insert(con_key.clone(), ConInfo {
                 type_name: name.to_string(), variant_index: i + 1, total_variants: constructors.len(),
+                infix: con.declared_infix
+                    || (con.gadt_type.is_some()
+                        && self.source_name(&con.name).starts_with(':')
+                        && con.fixity.is_some()
+                        && field_types.len() == 2),
                 field_types: field_types.clone(), type_vars: con_type_vars, result_type: con_result_type.clone(),
                 existential_vars: ex_tvars,
                 existential_constraints: ex_constraints,
@@ -2583,6 +2599,7 @@ impl Checker {
             type_name: name.to_string(),
             variant_index: 1,
             total_variants: 1,
+            infix: false,
             field_types: vec![inner_ty.clone()],
             type_vars: tvars.clone(),
             result_type: result_type.clone(),

@@ -357,6 +357,41 @@ cannot depend on them.  A pass that inspects an AST shape before the checker
 looks under them with \texttt{Expr::unspanned} /
 \texttt{Pattern::unspanned}.
 
+Coverage of a match is \texttt{typechecker/coverage.rs}.  Whether a match
+leaves a value out is decided by the coverage matrix (Maranget's usefulness
+check): the first column is specialized by each alternative of its type ---
+a type's constructors in the order of their declaration, never of the
+constructor table, a hash map --- and an alternative no row names is missing
+when the catch-all rows leave something of the other columns out.  Three
+postures ask it: may the match be rejected (a literal then matches anything,
+a matched constructor of an index-refined GADT covers what it heads), which
+literal gaps deserve the warning, and is a case proven total.
+
+What a diagnostic lists must be GHC's list down to which missing patterns it
+names and in what order, and that follows from the method of GHC's checker
+(``Lower Your Guards''), so the list of a match the matrix found incomplete
+is computed that way.  The values not yet matched are a list of refinements;
+each says of every value in play which constructor it was matched to, or
+which alternatives it was found not to be.  A row is the sequence of
+constructor tests its patterns make, left to right and outside in; a test
+splits every refinement that reaches it into the values that fail
+(uncovered) and those that pass on, and the next row starts from what the row
+before left.  What is left after the last row is written by GHC's rules: a
+value known not to be some constructors as one pattern per constructor it can
+still be; the first four and then \texttt{...}; lists as \texttt{[\_, \_]}
+or \texttt{(\_:\_)}; a constructor declared infix between its operands;
+\texttt{p where p is not one of \{0\}} for a value that is none of the
+literals matched.  The list can grow with every row (GHC stops being exact
+past thirty refinements), so it decides nothing and runs within a budget; a
+match that outgrows it is reported with the values the matrix found.
+
+The rejecting and the warning question are asked of the rows the program
+wrote: where the parser lowered a group of equations or alternatives with
+pattern guards into one row over fresh variables, the variables carry the
+patterns they stand for (\texttt{Pattern::Lowered}), and
+\texttt{coverage::written\_rows} puts those rows back.  Guards are no part
+of a row there; every row covers what its patterns match.
+
 Every case in the typed tree is total: that is what the stages after the
 checker rely on, and one function establishes it.  \texttt{check\_case} asks
 the coverage matrix in its proving posture (\texttt{Posture::Prove}: a literal
@@ -677,8 +712,9 @@ imported modules may declare them.
 \subsection{GADTs}
 
 Constructors carry full return types.  Pattern matching introduces local type
-equalities via unification.  Exhaustiveness checking accounts for GADT
-refinement.
+equalities via unification.  The coverage check asks only for the constructors
+that can build a value of the scrutinee's type, also below a constructor, and
+trusts a matched constructor of an index-refined type for what it heads.
 
 \subsection{Rank-2 Types}
 

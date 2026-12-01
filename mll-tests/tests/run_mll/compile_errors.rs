@@ -7456,7 +7456,9 @@ main = putStrLn (pick True gg 0 (3 :: Int))
 /// The queue's shape: `f 1 = "one"` over Int compiles (GHC's default also
 /// accepts) but now carries the warning naming the complement, for both
 /// function clauses and case expressions; the decidable residue behind a
-/// literal ("1 False") is named too.
+/// literal ("1 False") is named too. The lists are GHC 9.14's
+/// (`-Wincomplete-patterns`): `p where p is not one of {1}` for `f`, and
+/// `p _ where p is not one of {1, 2}`, `1 False`, `2 True` for `g`.
 #[test]
 fn literal_match_without_catchall_warns() {
     let src = r#"
@@ -7480,11 +7482,9 @@ main = putStrLn (f 1 <> g 1 True <> c 1)
         result.warnings.iter().map(|w| format!("{}", w)).collect();
     assert_eq!(rendered.len(), 3, "one warning per match: {rendered:?}");
     assert!(rendered[0].contains("literal patterns in 'f' have no catch-all")
-        && rendered[0].contains("(not one of 1)"),
+        && rendered[0].contains("nothing matches p where p is not one of {1}\n"),
         "f's warning names the complement: {}", rendered[0]);
-    assert!(rendered[1].contains("1 False")
-        && rendered[1].contains("2 True")
-        && rendered[1].contains("(not one of 1, 2) _"),
+    assert!(rendered[1].contains("nothing matches p _ where p is not one of {1, 2}, 1 False, 2 True\n"),
         "g's warning names residue and complement: {}", rendered[1]);
     assert!(rendered[2].contains("case expression in 'c'"),
         "the case warning is attributed: {}", rendered[2]);
@@ -9255,16 +9255,17 @@ fn constructor_operators_keep_the_constructor_rules() {
         &[],
         &["Cannot unify 'N' with 'Int'"],
     );
-    // A missing alternative is named as it is written.
+    // A missing alternative is named as GHC names it (`_ :+ _` and
+    // `((Just _):_)` are GHC 9.14's texts for these two programs).
     expect_compile_error(
         "data E = L Int | E :+ E\nf :: E -> Int\nf (L n) = n\nmain :: IO ()\nmain = print (f (L 1))\n",
         &[],
-        &["Non-exhaustive patterns in 'f'", "missing patterns for (_ :+ _)"],
+        &["Non-exhaustive patterns in 'f'", "missing patterns for _ :+ _\n"],
     );
     expect_compile_error(
         "f :: [Maybe Int] -> Int\nf [] = 0\nf (Nothing : _) = 1\nmain :: IO ()\nmain = print (f [])\n",
         &[],
-        &["missing patterns for (Just _ : _)"],
+        &["missing patterns for ((Just _):_)\n"],
     );
 }
 
@@ -9765,24 +9766,33 @@ fn data_declaration_with_equals_needs_a_constructor() {
 /// type has no constructor that can build a value of it. At every other
 /// type it is the compile error an incomplete match is in mata-ll (GHC:
 /// `-Wincomplete-patterns`, and "Non-exhaustive patterns in case" at run
-/// time), naming the type's constructors, or `_` for a type that is no
-/// data type.
+/// time), naming the type's constructors in the order of their
+/// declaration, or `_` for a type that is no data type. The lists are
+/// GHC 9.14's for the same programs (`-Wincomplete-patterns`, its lines
+/// joined by `, `) except the last two, where GHC reports nothing.
 #[test]
 fn empty_case_on_an_inhabited_type_is_non_exhaustive() {
     let tail = "\nmain :: IO ()\nmain = print 1\n";
     let cases: &[(&str, &[&str])] = &[
-        ("f :: Maybe Int -> Int\nf m = case m of {}\n", &["case expression in 'f'", "missing patterns for Just _, Nothing"]),
-        ("f :: Maybe Int -> Int\nf m = case m of\n", &["case expression in 'f'", "missing patterns for Just _, Nothing"]),
+        ("f :: Maybe Int -> Int\nf m = case m of {}\n", &["case expression in 'f'", "missing patterns for Nothing, Just _\n"]),
+        ("f :: Maybe Int -> Int\nf m = case m of\n", &["case expression in 'f'", "missing patterns for Nothing, Just _\n"]),
         ("data C = R | G Int | B\nf :: C -> Int\nf c = case c of {}\n", &["missing patterns for R, G _, B"]),
         ("f :: Int -> Int\nf n = case n of {}\n", &["case expression in 'f'", "missing patterns for _"]),
-        ("f :: Bool -> Int\nf b = case b of {}\n", &["missing patterns for _"]),
-        ("f :: [Int] -> Int\nf xs = case xs of {}\n", &["missing patterns for _"]),
+        ("f :: Bool -> Int\nf b = case b of {}\n", &["missing patterns for False, True\n"]),
+        ("f :: [Int] -> Int\nf xs = case xs of {}\n", &["missing patterns for [], (_:_)\n"]),
+        ("f :: (Bool, Int) -> Int\nf p = case p of {}\n", &["missing patterns for (_, _)\n"]),
+        ("f :: () -> Int\nf u = case u of {}\n", &["missing patterns for ()\n"]),
+        ("data P = Int :+: Int | Z\nf :: P -> Int\nf p = case p of {}\n", &["missing patterns for _ :+: _, Z\n"]),
+        ("data C = C1 | C2 | C3 | C4 | C5 | C6\nf :: C -> Int\nf c = case c of {}\n", &["missing patterns for C1, C2, C3, C4, ...\n"]),
+        // a string is no list here (GHC: `[]`, `(_:_)`; HASKDIFF,
+        // "Incomplete matches")
+        ("f :: String -> Int\nf s = case s of {}\n", &["missing patterns for _\n"]),
         ("f :: (Int -> Int) -> Int\nf g = case g of {}\n", &["missing patterns for _"]),
         // a type variable may be any type
         ("f :: a -> Int\nf x = case x of {}\n", &["case expression in 'f'", "missing patterns for _"]),
         // the scrutinee's type is fixed only after the case is read
         ("f :: [Int] -> [Int]\nf xs = map (\\v -> case v of {}) xs\n", &["case expression in 'f'", "missing patterns for _"]),
-        ("f :: [Maybe Int] -> [Int]\nf xs = map (\\v -> case v of {}) xs\n", &["missing patterns for Just _, Nothing"]),
+        ("f :: [Maybe Int] -> [Int]\nf xs = map (\\v -> case v of {}) xs\n", &["missing patterns for Nothing, Just _\n"]),
         // a GADT index a constructor returns
         ("data G a where\n  GB :: G Bool\n  GI :: G Int\nf :: G Bool -> Int\nf g = case g of {}\n", &["missing patterns for GB"]),
         // emptiness is the type's own constructor set (HASKDIFF): GHC
@@ -9811,8 +9821,9 @@ fn partial_case_keeps_its_rejections_and_its_warning() {
     let cases: &[(&str, &[&str])] = &[
         // a literal under a constructor: the missing constructor is named
         ("f :: Maybe Int -> Int\nf m = case m of\n  Just 1 -> 1\n", &["case expression in 'f'", "missing patterns for Nothing"]),
-        // a literal next to a Bool: the missing Bool is named
-        ("f :: (Int, Bool) -> Int\nf p = case p of\n  (1, True) -> 1\n  (2, True) -> 2\n", &["case expression in 'f'", "missing patterns for (_, False)"]),
+        // a literal next to a Bool: the missing Bool is named, in GHC's
+        // list for the case, which starts with the literals' own gap
+        ("f :: (Int, Bool) -> Int\nf p = case p of\n  (1, True) -> 1\n  (2, True) -> 2\n", &["case expression in 'f'", "missing patterns for (p, _) where p is not one of {1, 2}, (1, False), (2, False)\n"]),
         // guards on every alternative, and a constructor none of them names
         ("data T = A | B Int | C\nf :: T -> Int\nf t = case t of\n  A | False -> 0\n  B n | n > 0 -> n\n", &["case expression in 'f'", "missing patterns for C"]),
         // a list case without the empty list
@@ -9851,12 +9862,17 @@ main = putStrLn (c 1)
         result.warnings.iter().map(|w| format!("{}", w)).collect();
     assert_eq!(rendered.len(), 2, "one warning per literal case, none for guards: {rendered:?}");
     assert!(rendered[0].contains("literal patterns in the case expression in 'c' have no catch-all")
-        && rendered[0].contains("(not one of 1, 2)")
+        && rendered[0].contains("nothing matches p where p is not one of {1, 2}\n")
         && rendered[0].contains("fail at runtime with 'Non-exhaustive patterns'")
         && rendered[0].contains("3:7"),
         "the warning names the unmatched values, what happens to them and where the case is: {}", rendered[0]);
+    // (`p where p is not one of {1, 2}` above is GHC's text. For `s` GHC
+    // spells the string as a list of characters — `Just []`, `Just (p:_)
+    // where p is not one of {'a'}`, `Just ('a':_:_)`; a string is atomic
+    // here and is named as GHC names a literal of a type that is no list:
+    // HASKDIFF, "Incomplete matches".)
     assert!(rendered[1].contains("case expression in 's'")
-        && rendered[1].contains("Just (not one of \"a\")"),
+        && rendered[1].contains("nothing matches Just p where p is not one of {\"a\"}\n"),
         "a literal under a constructor is named in place: {}", rendered[1]);
 }
 
@@ -10809,4 +10825,1430 @@ fn mutually_recursive_declarations_share_one_kind_solution() {
         "in the type signature for 'f'",
     ]);
     assert!(!msg.contains("PolyKinds"), "GHC rejects this one too:\n{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// W88 — the coverage check sees every match the program writes and names
+// what is missing as GHC does (review U18, U19, U20; Q94, Q100, Q102).
+//
+// Every list of missing patterns pinned below is GHC 9.14's for the same
+// program: the text of its `-Wincomplete-patterns` warning ("Patterns of
+// type … not matched:"), taken by script from `ghc -fno-code
+// -Wincomplete-patterns -fmax-pmcheck-models=100000`, its lines joined by
+// ", " (a `where` clause that GHC puts on lines of its own included). The
+// tables hold the programs and GHC's lists and nothing else: what mata-ll
+// must print IS the GHC text. Where mata-ll's list differs by a documented
+// rule (guards, strings: HASKDIFF, "Incomplete matches"), the test pins
+// mata-ll's text and carries GHC's next to it.
+// ---------------------------------------------------------------------------
+
+const COVERAGE_MAIN: &str = "\nmain :: IO ()\nmain = putStrLn \"x\"\n";
+
+/// Compile `decls` (a `main` is added) and assert that it is rejected for
+/// exactly the matches of `expected` — (function, list) — each with exactly
+/// that list of missing patterns. A match inside a function is named by
+/// the function ("case expression in 'f'").
+#[track_caller]
+fn expect_missing_patterns(decls: &str, expected: &[(&str, &str)]) -> String {
+    let source = format!("{decls}{COVERAGE_MAIN}");
+    let msg = match compile(&source, Path::new("."), &[]) {
+        Err(e) => format!("{e}"),
+        Ok(_) => panic!("expected a compile error for:\n{source}"),
+    };
+    for (function, list) in expected {
+        let needle = format!("'{function}': missing patterns for {list}\n");
+        assert!(msg.contains(&needle), "expected {needle:?} in:\n{msg}");
+    }
+    assert_eq!(
+        msg.matches("missing patterns for").count(),
+        expected.len(),
+        "exactly the matches GHC warns about are rejected:\n{msg}",
+    );
+    msg
+}
+
+/// Lists, as far as their spine is known (U20): `[_, _]` closed, `(_:_)`
+/// open, elements and tails in argument form.
+#[test]
+fn missing_list_patterns_are_ghcs() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"la :: [Int] -> Int
+la (x : _) = x
+
+lb :: [Int] -> Int
+lb [] = 0
+
+lc :: [Int] -> Int
+lc [] = 0
+lc [x] = x
+
+ld :: [Int] -> Int
+ld [x] = x
+ld [x, y] = x
+
+le :: [Int] -> Int
+le [] = 0
+le [x] = x
+le (x : y : z : _) = x + y
+
+lf :: [Maybe Int] -> Int
+lf [] = 0
+lf (Nothing : _) = 1
+
+lg :: [Maybe Int] -> Int
+lg [] = 0
+lg [Nothing] = 1
+lg (_ : _ : _) = 2
+
+lh :: [[Int]] -> Int
+lh [] = 0
+lh ([] : _) = 1
+
+li :: Maybe [Int] -> Int
+li Nothing = 0
+li (Just []) = 1
+
+lj :: [Int] -> [Int] -> Int
+lj [] [] = 0
+
+lk :: [Bool] -> Int
+lk [] = 0
+lk [True] = 1
+lk (False : _ : _) = 2
+
+"#,
+            &[
+                ("la", "[]"),
+                ("lb", "(_:_)"),
+                ("lc", "(_:_:_)"),
+                ("ld", "[], (_:_:_:_)"),
+                ("le", "[_, _]"),
+                ("lf", "((Just _):_)"),
+                ("lg", "[(Just _)]"),
+                ("lh", "((_:_):_)"),
+                ("li", "Just (_:_)"),
+                ("lj", "(_:_) _, [] (_:_)"),
+                ("lk", "(True:_:_), [False]"),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// Constructors declared infix stand between their operands, a backtick
+/// name bare (Q94: GHC prints `_ Pair _`); an operator declared in front of
+/// its fields stays there (`:++ _ _`), and one of a GADT-style declaration
+/// is infix exactly with a fixity declaration (`_ :%% _`, but `:** _ _`).
+/// GHC parenthesises an infix pattern only as an argument.
+#[test]
+fn missing_infix_constructor_patterns_are_ghcs() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"data P = Int `Pair` Int | Int :+: Int | Z
+data Q = P :*: P | Maybe Int :-: Maybe Int | QZ
+infixr 5 :+:
+infixl 6 :*:
+data R = R :/: R | RL Int | RZ
+data L = [Int] :> [Int] | LZ
+data V = V (Int, Bool) () [Bool]
+newtype W = W Bool
+data PP = (:++) Int Int | PZ
+data GQ where
+  (:**) :: Int -> Int -> GQ
+  GQZ :: GQ
+data GR where
+  (:%%) :: Int -> Int -> GR
+  GRZ :: GR
+infixl 5 :%%
+data S = Maybe Int :& Maybe Int | SZ
+infixr 3 :&
+
+fa :: P -> Int
+fa Z = 0
+
+fb :: Q -> Int
+fb QZ = 0
+
+fc :: Q -> Int
+fc (Z :*: _) = 0
+fc (Nothing :-: _) = 1
+fc QZ = 2
+
+fd :: Maybe P -> Int
+fd Nothing = 0
+
+fe :: P -> P -> Int
+fe Z Z = 0
+
+ff :: R -> Int
+ff ((RL _ :/: _) :/: _) = 0
+ff (RZ :/: _) = 0
+ff (RL _) = 1
+ff RZ = 2
+
+fg :: (P, Q) -> Int
+fg (Z, QZ) = 0
+
+fh :: [P] -> Int
+fh [] = 0
+fh [Z] = 1
+fh (_ : _ : _) = 2
+
+fi :: Either P Q -> Int
+fi (Left Z) = 0
+fi (Right QZ) = 0
+
+ib :: L -> Int
+ib LZ = 0
+ib ([] :> _) = 1
+
+ic :: V -> Int
+ic (V (_, True) () []) = 0
+
+id' :: [(Bool, Bool)] -> Int
+id' [] = 0
+id' ((True, _) : _) = 1
+
+ie :: [()] -> Int
+ie [] = 0
+
+ig :: W -> Int
+ig (W True) = 0
+
+ih :: (W, W) -> Int
+ih (W True, W True) = 0
+
+ii :: Either () Bool -> Int
+ii (Left ()) = 0
+ii (Right True) = 1
+
+ij :: ((), Bool) -> Int
+ij (_, True) = 0
+
+ik :: Maybe () -> Int
+ik Nothing = 0
+
+oa :: PP -> Int
+oa PZ = 0
+
+ob :: GQ -> Int
+ob GQZ = 0
+
+oc :: GR -> Int
+oc GRZ = 0
+
+oe :: S -> Int
+oe (Just _ :& Nothing) = 0
+oe SZ = 1
+
+"#,
+            &[
+                ("fa", "_ Pair _, _ :+: _"),
+                ("fb", "_ :*: _, _ :-: _"),
+                ("fc", "_ Pair _ :*: _, _ :+: _ :*: _, Just _ :-: _"),
+                ("fd", "Just _"),
+                ("fe", "(_ Pair _) _, (_ :+: _) _, Z (_ Pair _), Z (_ :+: _)"),
+                ("ff", "RL _ :/: _, _ :/: _ :/: _ :/: _, RZ :/: _ :/: _"),
+                ("fg", "((_ Pair _), _), ((_ :+: _), _), (Z, (_ :*: _)), (Z, (_ :-: _))"),
+                ("fh", "[(_ Pair _)], [(_ :+: _)]"),
+                ("fi", "Left (_ Pair _), Left (_ :+: _), Right (_ :*: _), Right (_ :-: _)"),
+                ("ib", "(_:_) :> _"),
+                ("ic", "V (_, False) _ _, V (_, True) () (_:_)"),
+                ("id'", "((False, _):_)"),
+                ("ie", "(_:_)"),
+                ("ig", "W False"),
+                ("ih", "((W False), _), ((W True), (W False))"),
+                ("ii", "Right False"),
+                ("ij", "(_, False)"),
+                ("ik", "Just _"),
+                ("oa", ":++ _ _"),
+                ("ob", ":** _ _"),
+                ("oc", "_ :%% _"),
+                ("oe", "Nothing :& _, Just _ :& Just _"),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// Tuples, records (positional), newtypes, GADT constructors filtered by
+/// the scrutinee's index, `()`, nested constructors: an argument that is an
+/// application is parenthesised, also as a tuple's component (Q102: `(True,
+/// (Just _))`).
+#[test]
+fn missing_patterns_of_every_type_form_are_ghcs() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"data Rec = Rec { ra :: Int, rb :: Maybe Bool } | Other
+newtype N = N (Maybe Int)
+data U = U () Bool
+data G a where
+  GI :: Int -> G Int
+  GB :: Bool -> G Bool
+  GP :: Maybe a -> G a
+
+ta :: (Bool, Maybe Int) -> Int
+ta (True, Nothing) = 1
+
+tb :: ((Bool, Bool), Maybe (Int, Bool)) -> Int
+tb ((True, _), Just (_, True)) = 1
+
+tc :: Rec -> Int
+tc (Rec { rb = Just True }) = 1
+
+td :: N -> Int
+td (N Nothing) = 0
+
+te :: U -> Int
+te (U () True) = 0
+
+tf :: G Int -> Int
+tf (GI _) = 0
+
+tg :: G a -> Int
+tg (GI _) = 0
+
+th :: Maybe (Maybe (Maybe Bool)) -> Int
+th (Just (Just (Just True))) = 0
+
+ti :: Either (Maybe Int) (Bool, Bool) -> Int
+ti (Left (Just _)) = 0
+ti (Right (True, True)) = 1
+
+tj :: Bool -> Bool -> Bool -> Int
+tj True True True = 0
+
+tk :: Ordering -> Int
+tk LT = 0
+
+tl :: Maybe Int -> Bool -> Int
+tl _ True = 0
+
+tm :: () -> Bool -> Int
+tm () True = 0
+
+"#,
+            &[
+                ("ta", "(False, _), (True, (Just _))"),
+                ("tb", "((False, _), _), ((True, _), Nothing), ((True, _), (Just (_, False)))"),
+                ("tc", "Other, Rec _ Nothing, Rec _ (Just False)"),
+                ("td", "N (Just _)"),
+                ("te", "U () False"),
+                ("tf", "GP _"),
+                ("tg", "GB _, GP _"),
+                ("th", "Nothing, Just Nothing, Just (Just Nothing), Just (Just (Just False))"),
+                ("ti", "Left Nothing, Right (False, _), Right (True, False)"),
+                ("tj", "False _ _, True False _, True True False"),
+                ("tk", "EQ, GT"),
+                ("tl", "_ False"),
+                ("tm", "() False"),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// Which patterns are named and in what order (U18, Q102): a type's
+/// constructors in the order of its declaration — `Nothing` before `Just`
+/// —, the first four and then `...`; over several rows and columns, the
+/// values that fail a row's first test before those that fail a later one
+/// (`(False, _)` before `(True, (Just _))`); several arguments as a
+/// sequence of patterns in argument form (`(Just _) (Right _)`).
+#[test]
+fn missing_patterns_come_in_ghcs_order_and_number() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"data T = A | B | C
+data C8 = C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8
+
+u :: T -> T -> Int
+u A B = 1
+u B C = 2
+
+f :: Maybe Int -> Either Int Bool -> Int
+f (Just _) (Left _) = 1
+
+g :: (Bool, Maybe Int) -> Int
+g (True, Nothing) = 1
+
+h :: C8 -> Int
+h C1 = 1
+
+k :: [Int] -> Int
+k [] = 0
+k [x] = x
+k (x : y : z : _) = x + y
+
+m :: Maybe Int -> Maybe Int -> Int
+m Nothing Nothing = 0
+
+n :: Bool -> Bool -> Int
+n True True = 0
+n False False = 1
+
+"#,
+            &[
+                ("u", "C _, A A, A C, B A, ..."),
+                ("f", "Nothing _, (Just _) (Right _)"),
+                ("g", "(False, _), (True, (Just _))"),
+                ("h", "C2, C3, C4, C5, ..."),
+                ("k", "[_, _]"),
+                ("m", "(Just _) _, Nothing (Just _)"),
+                ("n", "True False, False True"),
+            ],
+        ),
+        (
+            r#"data C = C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8
+data D = D1 | D2 | D3 | D4 | D5
+data E = E1 Int | E2 Bool | E3
+
+ca :: C -> Int
+ca C1 = 1
+
+cb :: D -> Int
+cb D1 = 1
+
+cc :: D -> Int
+cc D3 = 1
+cc D1 = 2
+
+cd :: C -> Int
+cd x = case x of
+  C8 -> 1
+  C2 -> 2
+
+ce :: E -> D -> Int
+ce (E1 _) D1 = 0
+ce E3 D2 = 1
+
+cf :: Maybe D -> Int
+cf (Just D2) = 0
+
+cg :: D -> D -> Int
+cg D1 D1 = 0
+
+ch :: Maybe Int -> Int
+ch m = case m of {}
+
+ci :: E -> Int
+ci e = case e of {}
+
+cj :: (D, D) -> Int
+cj (D1, _) = 0
+cj (_, D1) = 1
+
+"#,
+            &[
+                ("ca", "C2, C3, C4, C5, ..."),
+                ("cb", "D2, D3, D4, D5"),
+                ("cc", "D2, D4, D5"),
+                ("cd", "C1, C3, C4, C5, ..."),
+                ("ce", "(E2 _) _, (E1 _) D2, (E1 _) D3, (E1 _) D4, ..."),
+                ("cf", "Nothing, Just D1, Just D3, Just D4, ..."),
+                ("cg", "D2 _, D3 _, D4 _, D5 _, ..."),
+                ("ch", "Nothing, Just _"),
+                ("ci", "E1 _, E2 _, E3"),
+                ("cj", "(D2, D2), (D2, D3), (D2, D4), (D2, D5), ..."),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// Sixty functions with random pattern matrices over the type forms above
+/// (generated once, seed 1): 35 leave something out, and each list is
+/// GHC's.
+#[test]
+fn missing_patterns_of_random_matches_are_ghcs() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"data D = D1 | D2 | D3 | D4 | D5
+data E = E1 Int | E2 Bool | E3
+data P = Int :+: Bool | Bool `Pair` D | Z
+data R = R :/: R | RL Bool | RZ
+data Rec = Rec { ra :: Maybe Bool, rb :: Bool } | Other
+newtype N = N Bool
+infixr 5 :+:
+infixl 6 :/:
+
+f0 :: (Maybe ((), ())) -> Int
+f0 (Just _) = 0
+f0 _ = 1
+f0 (Just ((), _)) = 2
+f0 _ = 3
+f0 Nothing = 4
+
+f1 :: (Maybe N) -> Int
+f1 _ = 0
+f1 Nothing = 1
+f1 Nothing = 2
+f1 (Just (N True)) = 3
+f1 (Just (N True)) = 4
+
+f2 :: (Either (N, P, ()) (Bool, N, E)) -> Int
+f2 (Left (N _, (_ `Pair` _), ())) = 0
+f2 (Left (N _, _, _)) = 1
+
+f3 :: (Either Int Int) -> Int
+f3 (Right _) = 0
+f3 (Right _) = 1
+
+f4 :: (Either Bool Rec, Maybe Int, Rec) -> Bool -> Rec -> Int
+f4 (Right (Rec { rb = _ }), _, Other) _ _ = 0
+f4 (Left _, Just _, Other) False _ = 1
+f4 (Left _, _, _) True (Rec { rb = False }) = 2
+
+f5 :: (Maybe R, P, (D, R)) -> (Either R Int) -> (Maybe (), Int) -> Int
+f5 (Just _, Z, (D1, _)) (Right _) (Nothing, _) = 0
+
+f6 :: E -> Int
+f6 (E2 False) = 0
+f6 E3 = 1
+
+f7 :: Int -> (Either N E) -> Int
+f7 _ (Left (N True)) = 0
+f7 _ _ = 1
+
+f8 :: (Maybe N, Bool) -> Int
+f8 _ = 0
+f8 (Nothing, True) = 1
+
+f9 :: N -> Int
+f9 (N _) = 0
+f9 _ = 1
+f9 (N _) = 2
+f9 (N _) = 3
+
+f10 :: (Either [Rec] Rec) -> Int
+f10 _ = 0
+f10 (Right (Rec (Just _) False)) = 1
+f10 _ = 2
+
+f11 :: R -> () -> Int
+f11 (RZ :/: ((RL _) :/: _)) () = 0
+
+f12 :: (Maybe D) -> Bool -> Int
+f12 Nothing _ = 0
+f12 Nothing _ = 1
+
+f13 :: [(Int, R)] -> Int
+f13 [] = 0
+f13 [] = 1
+
+f14 :: ((P, N, Bool), Either R (), ((), (), Rec)) -> () -> Int
+f14 (((_ :+: _), _, True), Right (), ((), (), _)) _ = 0
+
+f15 :: () -> [Maybe Rec] -> () -> Int
+f15 () (Nothing : _) _ = 0
+f15 () [] () = 1
+
+f16 :: R -> Int
+f16 (RL False) = 0
+f16 RZ = 1
+f16 ((RL False) :/: ((RL _) :/: _)) = 2
+f16 (RL True) = 3
+
+f17 :: E -> Int
+f17 _ = 0
+f17 (E1 _) = 1
+f17 E3 = 2
+f17 (E1 _) = 3
+
+f18 :: (Either E Rec) -> (Maybe Int) -> (Maybe (Either D ())) -> Int
+f18 (Right Other) (Just _) (Just (Left D2)) = 0
+f18 (Left (E2 True)) (Just _) (Just (Right _)) = 1
+
+f19 :: () -> (Int, Int) -> N -> Int
+f19 () (_, _) (N False) = 0
+
+f20 :: (Maybe P) -> Rec -> Int
+f20 _ Other = 0
+f20 (Just _) _ = 1
+
+f21 :: (Either P Bool, (N, P, P)) -> E -> Int
+f21 (Left Z, _) _ = 0
+f21 (Left (_ :+: _), (N _, _, (_ `Pair` _))) E3 = 1
+f21 _ (E2 False) = 2
+f21 (_, (_, _, _)) (E2 True) = 3
+
+f22 :: N -> R -> Int
+f22 (N _) _ = 0
+f22 _ _ = 1
+
+f23 :: ((P, E, Bool), E) -> Int
+f23 ((_, _, False), E1 _) = 0
+f23 _ = 1
+f23 _ = 2
+f23 _ = 3
+f23 _ = 4
+
+f24 :: E -> Int
+f24 _ = 0
+f24 E3 = 1
+f24 _ = 2
+f24 _ = 3
+f24 (E2 True) = 4
+
+f25 :: (Maybe (Maybe Bool)) -> [Int] -> Int
+f25 Nothing _ = 0
+f25 Nothing [_] = 1
+
+f26 :: Rec -> Rec -> Int -> Int
+f26 (Rec { rb = _ }) _ _ = 0
+
+f27 :: Bool -> (Either E N, (N, Int, Rec)) -> Int
+f27 False (Right (N _), (N _, _, (Rec { rb = _ }))) = 0
+f27 False (_, (N _, _, _)) = 1
+
+f28 :: Int -> Int
+f28 _ = 0
+f28 _ = 1
+
+f29 :: Int -> Int -> Int
+f29 _ _ = 0
+
+f30 :: (Either (Maybe R) Rec) -> [[D]] -> Int
+f30 (Right Other) [_] = 0
+f30 _ _ = 1
+f30 _ _ = 2
+f30 (Left (Just (_ :/: _))) [] = 3
+
+f31 :: Rec -> [R] -> Int
+f31 Other [(_ :/: (RL _)), (RZ :/: (_ :/: _))] = 0
+f31 _ _ = 1
+
+f32 :: R -> Int
+f32 (RL _) = 0
+f32 (RL True) = 1
+f32 _ = 2
+f32 _ = 3
+
+f33 :: (Maybe (D, E)) -> Bool -> Int
+f33 (Just (_, E2 _)) False = 0
+f33 (Just (D4, _)) False = 1
+
+f34 :: E -> E -> Int
+f34 (E1 _) (E2 True) = 0
+f34 (E2 False) _ = 1
+
+f35 :: (Either (Maybe D) [E]) -> Int
+f35 (Right []) = 0
+f35 _ = 1
+f35 (Right (_ : [_])) = 2
+
+f36 :: (Either [()] (Maybe P)) -> (Either (Maybe D) Rec) -> Int
+f36 _ (Left Nothing) = 0
+f36 (Right (Just _)) _ = 1
+f36 (Right _) (Left _) = 2
+f36 (Left (_ : (_ : _))) (Left Nothing) = 3
+f36 (Left (() : [_])) _ = 4
+
+f37 :: Int -> D -> Int
+f37 _ _ = 0
+f37 _ _ = 1
+
+f38 :: D -> D -> P -> Int
+f38 D3 _ _ = 0
+f38 D2 _ (True `Pair` D3) = 1
+
+f39 :: (Maybe (Maybe N)) -> Int
+f39 Nothing = 0
+f39 _ = 1
+f39 Nothing = 2
+f39 Nothing = 3
+
+f40 :: Int -> E -> Int
+f40 _ E3 = 0
+f40 _ (E2 False) = 1
+f40 _ _ = 2
+
+f41 :: P -> Rec -> R -> Int
+f41 _ (Rec { rb = True }) RZ = 0
+f41 Z (Rec (Just False) True) RZ = 1
+
+f42 :: Bool -> D -> ((), (Bool, P, E)) -> Int
+f42 True _ ((), _) = 0
+f42 False D2 ((), _) = 1
+f42 False D2 _ = 2
+
+f43 :: Bool -> (Maybe [N]) -> Int
+f43 False Nothing = 0
+f43 True (Just [N _]) = 1
+f43 True Nothing = 2
+f43 _ Nothing = 3
+f43 False _ = 4
+
+f44 :: Int -> Int
+f44 _ = 0
+
+f45 :: Int -> Bool -> Int
+f45 _ False = 0
+
+f46 :: E -> [Either Int Int] -> Int
+f46 (E2 True) (_ : [Right _]) = 0
+f46 (E2 _) _ = 1
+f46 (E2 _) _ = 2
+
+f47 :: (Maybe P, Maybe N, Either D Bool) -> Int
+f47 (Nothing, Nothing, Right _) = 0
+
+f48 :: (Either R (Either Int Int)) -> (Either D (), Bool) -> Int
+f48 (Right _) _ = 0
+
+f49 :: (Maybe R, Either P N) -> Int
+f49 (Nothing, Right _) = 0
+f49 (Just (RL _), _) = 1
+f49 (_, Right (N _)) = 2
+f49 (Nothing, _) = 3
+f49 (Nothing, Right (N _)) = 4
+
+f50 :: D -> Int
+f50 D4 = 0
+f50 _ = 1
+
+f51 :: E -> (Int, N) -> N -> Int
+f51 (E2 False) (_, N True) (N False) = 0
+f51 (E1 _) (_, N True) (N _) = 1
+f51 (E2 False) (_, N _) (N _) = 2
+f51 (E1 _) (_, _) (N False) = 3
+
+f52 :: ((Rec, D), Either R N) -> (Maybe (Maybe D)) -> Int
+f52 _ Nothing = 0
+f52 _ (Just Nothing) = 1
+f52 (_, Left (_ :/: _)) Nothing = 2
+f52 ((Rec _ _, D4), Right (N _)) _ = 3
+f52 (_, Right _) (Just (Just D4)) = 4
+
+f53 :: [Maybe ()] -> Int
+f53 _ = 0
+
+f54 :: P -> (Either E Int) -> () -> Int
+f54 _ (Right _) () = 0
+f54 Z (Right _) _ = 1
+
+f55 :: (Maybe Int, ((), E, Int), N) -> (Maybe R) -> Bool -> Int
+f55 (Nothing, ((), E3, _), N _) _ True = 0
+f55 _ (Just _) _ = 1
+f55 (Nothing, _, _) _ True = 2
+
+f56 :: (Either N (Maybe E)) -> Int
+f56 (Left (N False)) = 0
+f56 (Left _) = 1
+f56 (Right Nothing) = 2
+f56 (Left (N _)) = 3
+
+f57 :: [Rec] -> Int
+f57 [Rec _ False] = 0
+f57 [] = 1
+f57 _ = 2
+f57 ((Rec { rb = _ }) : (_ : [_])) = 3
+
+f58 :: Bool -> Int
+f58 True = 0
+f58 _ = 1
+f58 _ = 2
+
+f59 :: Bool -> (Maybe (Maybe R)) -> Int -> Int
+f59 _ _ _ = 0
+f59 True (Just (Just _)) _ = 1
+f59 True Nothing _ = 2
+f59 True Nothing _ = 3
+
+"#,
+            &[
+                ("f2", "Right _"),
+                ("f3", "Left _"),
+                ("f4", "((Right Other), _, _) _ _, ((Right (Rec _ _)), _, (Rec _ _)) _ _, ((Left _), Nothing, _) False _, ((Left _), (Just _), (Rec _ _)) False _, ..."),
+                ("f5", "(Nothing, _, _) _ _, ((Just _), (_ :+: _), _) _ _, ((Just _), (_ Pair _), _) _ _, ((Just _), Z, (D2, _)) _ _, ..."),
+                ("f6", "E1 _, E2 True"),
+                ("f11", "(RL _) _, RZ _, (_ :/: _ :/: _) _, (RL _ :/: _) _, ..."),
+                ("f12", "(Just _) _"),
+                ("f13", "(_:_)"),
+                ("f14", "(((_ Pair _), _, _), _, _) _, ((Z, _, _), _, _) _, (((_ :+: _), _, False), _, _) _, (((_ :+: _), _, True), (Left _), _) _"),
+                ("f15", "() ((Just _):_) _"),
+                ("f16", "_ :/: _ :/: _, RZ :/: _, RL True :/: _, RL False :/: RL _, ..."),
+                ("f18", "(Right (Rec _ _)) _ _, (Right Other) Nothing _, (Right Other) (Just _) Nothing, (Right Other) (Just _) (Just (Right _)), ..."),
+                ("f19", "() (_, _) (N True)"),
+                ("f20", "Nothing (Rec _ _)"),
+                ("f21", "((Right _), (_, _, _)) (E1 _), ((Right _), (_, _, _)) E3, ((Left (_ Pair _)), (_, _, _)) (E1 _), ((Left (_ Pair _)), (_, _, _)) E3, ..."),
+                ("f25", "(Just _) _"),
+                ("f26", "Other _ _"),
+                ("f27", "True _"),
+                ("f33", "Nothing _, (Just (D1, (E1 _))) _, (Just (D1, E3)) _, (Just (D2, (E1 _))) _, ..."),
+                ("f34", "E3 _, (E1 _) (E1 _), (E1 _) E3, (E1 _) (E2 False), ..."),
+                ("f36", "(Right Nothing) (Right _), (Left []) (Right _), (Left []) (Left (Just _)), (Left [()]) (Right _), ..."),
+                ("f38", "D1 _ _, D4 _ _, D5 _ _, D2 _ (_ :+: _), ..."),
+                ("f41", "(_ :+: _) Other _, (_ Pair _) Other _, (_ :+: _) (Rec _ False) _, (_ Pair _) (Rec _ False) _, ..."),
+                ("f42", "False D1 _, False D3 _, False D4 _, False D5 _"),
+                ("f43", "True (Just []), True (Just ((N _):_:_))"),
+                ("f45", "_ True"),
+                ("f46", "(E1 _) _, E3 _"),
+                ("f47", "((Just _), _, _), (Nothing, (Just _), _), (Nothing, Nothing, (Left _))"),
+                ("f48", "(Left _) _"),
+                ("f49", "((Just (_ :/: _)), (Left _)), ((Just RZ), (Left _))"),
+                ("f51", "E3 _ _, (E2 True) _ _, (E1 _) (_, (N False)) (N True)"),
+                ("f52", "((Other, _), (Left (RL _))) (Just (Just _)), ((Other, _), (Left RZ)) (Just (Just _)), ((Other, _), (Left (_ :/: _))) (Just (Just _)), (((Rec _ _), D1), (Left (RL _))) (Just (Just _)), ..."),
+                ("f54", "(_ :+: _) (Left _) _, (_ Pair _) (Left _) _, Z (Left _) _"),
+                ("f55", "((Just _), _, _) Nothing _, (Nothing, ((), (E1 _), _), _) Nothing False, (Nothing, ((), (E2 _), _), _) Nothing False, (Nothing, ((), E3, _), (N _)) Nothing False"),
+                ("f56", "Right (Just _)"),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// A match that is rejected for a constructor and also matches literals
+/// lists everything it leaves out, as GHC does: the values that are none
+/// of the literals as a variable with a `where` clause, a literal that was
+/// matched as itself (`(Just -1) False`: GHC writes no parentheses).
+#[test]
+fn rejected_match_with_literals_lists_ghcs_complete_list() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"data P = Int :+: Int | Z
+
+nm :: Int -> Int -> Bool -> Int
+nm 1 2 True = 0
+
+nn :: Maybe Int -> Bool -> Int
+nn (Just (-1)) True = 0
+
+no :: P -> Bool -> Int
+no (1 :+: (-2)) True = 0
+
+np :: [Int] -> Int
+np [1, _] = 0
+
+nu :: Maybe Int -> Maybe Int -> Int
+nu (Just 1) (Just 2) = 0
+nu Nothing Nothing = 1
+
+xa :: (Int, Bool) -> Int
+xa p = case p of
+  (1, True) -> 1
+  (2, True) -> 2
+
+xb :: Maybe Int -> Int
+xb m = case m of
+  Just 1 -> 1
+
+xc :: [Int] -> Int
+xc xs = case xs of
+  (1 : _) -> 1
+
+xd :: Maybe Number -> Int
+xd (Just 1.5) = 1
+
+xe :: Int -> Maybe Int -> Int
+xe 0 (Just _) = 0
+
+"#,
+            &[
+                ("nm", "p _ _ where p is not one of {1}, 1 p _ where p is not one of {2}, 1 2 False"),
+                ("nn", "Nothing _, (Just p) _ where p is not one of {-1}, (Just -1) False"),
+                ("no", "Z _, (p :+: _) _ where p is not one of {1}, (1 :+: p) _ where p is not one of {-2}, (1 :+: -2) False"),
+                ("np", "[], (p:_) where p is not one of {1}, [1], (1:_:_:_)"),
+                ("nu", "(Just p) _ where p is not one of {1}, (Just 1) Nothing, (Just 1) (Just p) where p is not one of {2}, Nothing (Just _)"),
+                ("xa", "(p, _) where p is not one of {1, 2}, (1, False), (2, False)"),
+                ("xb", "Nothing, Just p where p is not one of {1}"),
+                ("xc", "[], (p:_) where p is not one of {1}"),
+                ("xd", "Nothing, Just p where p is not one of {1.5}"),
+                ("xe", "p _ where p is not one of {0}, 0 Nothing"),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+}
+
+/// U19: the equations of a function and the alternatives of a case that
+/// carry pattern guards or `let` guards are rows of the match like any
+/// other. The parser lowers such a group to one row over fresh variables
+/// before the checker sees it; the check judges the rows as written
+/// (`Pattern::Lowered`), also where the group is an instance method, where
+/// only the tail of the group is lowered, and where the lowered patterns
+/// are record patterns, infix chains, lazy, bang and as-patterns. Each of
+/// these compiled before, and failed at run time for the value named.
+#[test]
+fn matches_with_pattern_guards_are_checked() {
+    let programs: &[(&str, &[(&str, &str)])] = &[
+        (
+            r#"data T = A | B Int | C
+
+ga :: Maybe Int -> Int
+ga (Just x) | Just y <- Just x = y
+
+gb :: Maybe Int -> Int
+gb m = case m of
+  Just x | Just y <- Just x -> y
+
+gf :: Maybe Int -> Int
+gf (Just x)
+  | x > 0 = x
+  | otherwise = 0
+
+gg :: Maybe Int -> Int
+gg (Just x)
+  | y <- x + 1 = y
+
+gh :: Maybe Int -> Int
+gh (Just x)
+  | let y = x + 1 = y
+
+gi :: Maybe Int -> Int
+gi (Just x)
+  | (a, b) <- (x, x) = a + b
+
+gj :: Maybe Int -> T -> Int
+gj (Just x) A | Just y <- Just x = y
+gj Nothing (B _) = 0
+
+gn :: T -> Int
+gn t = case t of
+  A | True -> 0
+  B n | n > 0, Just m <- Just n -> m
+  B n -> n
+
+gp :: T -> Maybe Int -> Int
+gp A _ = 0
+gp (B _) (Just x) | Just y <- Just x = y
+gp (B _) Nothing = 1
+
+gq :: T -> Int
+gq A | Just y <- Just 1 = y
+gq (B _) = 1
+
+gr :: T -> Int
+gr t = case t of
+  A -> 0
+  B _ | Just y <- Just 1 -> y
+
+"#,
+            &[
+                ("ga", "Nothing"),
+                ("gb", "Nothing"),
+                ("gf", "Nothing"),
+                ("gg", "Nothing"),
+                ("gh", "Nothing"),
+                ("gi", "Nothing"),
+                ("gj", "(Just _) (B _), (Just _) C, Nothing A, Nothing C"),
+                ("gn", "C"),
+                ("gp", "C _"),
+                ("gq", "C"),
+                ("gr", "C"),
+            ],
+        ),
+        (
+            r#"data R = R { ra :: Maybe Int, rb :: Bool } | Q
+data P = Int :+: P | Int `Pair` Int | Z
+infixr 5 :+:
+
+la :: R -> Int
+la R { ra = Just x } | Just y <- Just x = y
+la Q = 0
+
+lb :: P -> Int
+lb (a :+: b :+: _) | Just y <- Just a = y + b
+lb (a `Pair` b) | let s = a + b = s
+
+lc :: (Int, Int) -> Maybe Int -> Int
+lc ~(a, b) (Just x) | Just y <- Just x = a + b + y
+
+ld :: Maybe (Maybe Int) -> Bool -> Int
+ld m@(Just n@(Just _)) !b | Just y <- n = y
+ld Nothing True = 0
+
+le :: [Maybe Int] -> Int
+le xs = case xs of
+  [Just x] | Just y <- Just x -> y
+  [] -> 0
+  (Nothing : _) | let z = 1 -> z
+
+lg :: (Bool, P) -> Int
+lg (True, a :+: _) | Just y <- Just a = y
+lg (False, Z) = 0
+
+"#,
+            &[
+                ("la", "R Nothing _"),
+                ("lb", "Z, _ :+: _ Pair _, _ :+: Z"),
+                ("lc", "_ Nothing"),
+                ("ld", "(Just Nothing) _, Nothing False"),
+                ("le", "((Just _):_:_)"),
+                ("lg", "(True, (_ Pair _)), (True, Z), (False, (_ :+: _)), (False, (_ Pair _))"),
+            ],
+        ),
+    ];
+    for (decls, expected) in programs {
+        expect_missing_patterns(decls, expected);
+    }
+    // At the first equation of the function, and at the `case`.
+    expect_error_at(
+        "f :: Maybe Int -> Int\nf (Just x) | Just y <- Just x = y\n\nmain :: IO ()\nmain = print (f (Just 1))\n",
+        &[(2, 3)],
+        &["Non-exhaustive patterns in 'f': missing patterns for Nothing\n"],
+    );
+    expect_error_at(
+        "g :: Maybe Int -> Int\ng m = case m of\n  Just x | Just y <- Just x -> y\n\nmain :: IO ()\nmain = print (g (Just 1))\n",
+        &[(2, 7)],
+        &["Non-exhaustive patterns in case expression in 'g': missing patterns for Nothing\n"],
+    );
+    // An instance method's equations (GHC: "In an equation for 'k':
+    // Patterns of type 'Maybe a' not matched: Nothing").
+    expect_error_at(
+        "class K a where\n  k :: a -> Int\n\ninstance K (Maybe a) where\n  k (Just x) | Just y <- Just x = 1\n\nmain :: IO ()\nmain = print (k (Just 1))\n",
+        &[(5, 5)],
+        &["Non-exhaustive patterns in", "missing patterns for Nothing\n"],
+    );
+    // What is wrong with a pattern of a lowered row is reported once: the
+    // patterns the check reads are a second copy of the ones the lowered
+    // right-hand side matches.
+    let msg = expect_compile_error(
+        "f :: Maybe Int -> Int\nf (Foo x) | Just y <- Just x = y\nf _ = 0\n\nmain :: IO ()\nmain = print (f Nothing)\n",
+        &[],
+        &["Unknown constructor: Foo"],
+    );
+    assert_eq!(msg.matches("Unknown constructor").count(), 1, "{msg}");
+    let msg = expect_compile_error(
+        "data P = Int :+ Int | Int :* Int\ninfix 5 :+\ninfix 5 :*\nf :: P -> Int\nf (a :+ b :* c) | Just y <- Just a = y\nf _ = 0\n\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot mix ':+' and ':*' in one chain"],
+    );
+    assert_eq!(msg.matches("Cannot mix").count(), 1, "{msg}");
+}
+
+/// The one rule for guards (HASKDIFF, "Incomplete matches"): a row covers
+/// what its PATTERNS match, whatever its guards are — boolean, pattern or
+/// `let`. GHC follows the guards and also names the values a guard may
+/// refuse, so its list is longer here; each entry carries it.
+#[test]
+fn a_guarded_row_covers_what_its_patterns_match() {
+    let decls = r#"data T = A | B Int | C
+
+gc :: Maybe Int -> Int
+gc (Just x) | x > 0 = x
+
+gd :: T -> Int
+gd A | False = 0
+gd (B n) | n > 0 = n
+
+ge :: T -> Int
+ge t = case t of
+  A | False -> 0
+  B n | n > 0 -> n
+
+go :: T -> Int
+go t = case t of
+  B n | n > k -> n
+    where k = 3
+  A -> 0
+
+gs :: Maybe Int -> Int
+gs (Just x) | let y = x + 1, y > 0 = y
+
+gt :: Maybe Int -> Int
+gt (Just x) | Just y <- half x = y
+
+half :: Int -> Maybe Int
+half n = if even n then Just (n `div` 2) else Nothing
+
+gu :: Maybe Int -> Int
+gu m = case m of
+  Just x | Just y <- half x -> y
+"#;
+    expect_missing_patterns(decls, &[
+        ("gc", "Nothing"),  // GHC: Nothing, Just _
+        ("gd", "C"),        // GHC: C, A, B _
+        ("ge", "C"),        // GHC: C, A, B _
+        ("go", "C"),        // GHC: C, B _
+        ("gs", "Nothing"),  // GHC: Nothing, Just _
+        ("gt", "Nothing"),  // GHC: Nothing, Just _
+        ("gu", "Nothing"),  // GHC: Nothing, Just _
+    ]);
+    // Patterns that cover the type and guards that may all fail: accepted
+    // without a diagnostic, for every kind of guard (GHC warns `Just _`,
+    // `_`, `Just _`).
+    let quiet = r#"
+a :: Maybe Int -> Int
+a (Just x) | x > 0 = x
+a Nothing = 0
+
+b :: Int -> Int
+b n = case n of
+  m | Just k <- half m -> k
+
+c :: Maybe Int -> Int
+c (Just x) | Just y <- half x = y
+c Nothing = 0
+
+half :: Int -> Maybe Int
+half n = if even n then Just (n `div` 2) else Nothing
+
+main :: IO ()
+main = print (a (Just 1) + b 2 + c (Just 2))
+"#;
+    let result = compile(quiet, Path::new("."), &[]).expect("guards that may all fail are accepted");
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings.iter().map(|w| format!("{w}")).collect::<Vec<_>>());
+}
+
+/// The warning for literal columns without a catch-all lists what GHC
+/// lists (Q100): `Rect _ p _ where p is not one of {0}`. The literals of a
+/// `where` clause stand in the order GHC keeps them (`{1, 2}`, `{3, 1, 2}`),
+/// three at most and then `...`; each pattern of a list has its own `p`.
+#[test]
+fn literal_gap_warnings_are_ghcs() {
+    let programs: &[(&str, &str, &str)] = &[
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+na :: Shape -> Int
+na (Rect _ 0 _) = 0
+na Dot = 1
+
+"#,
+            "na",
+            "Rect _ p _ where p is not one of {0}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nb :: Int -> Int -> Int
+nb 0 1 = 0
+
+"#,
+            "nb",
+            "p _ where p is not one of {0}, 0 p where p is not one of {1}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nc :: Int -> Int
+nc 1 = 0
+nc 2 = 0
+nc 3 = 0
+nc 4 = 0
+nc 5 = 0
+
+"#,
+            "nc",
+            "p where p is not one of {5, 4, 3, ...}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nd :: Int -> Int
+nd (-1) = 0
+
+"#,
+            "nd",
+            "p where p is not one of {-1}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+ne :: Number -> Int
+ne 1.5 = 0
+
+"#,
+            "ne",
+            "p where p is not one of {1.5}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nf :: Maybe Int -> Int
+nf (Just 1) = 1
+nf Nothing = 0
+
+"#,
+            "nf",
+            "Just p where p is not one of {1}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+ng :: (Int, Bool) -> Int
+ng (1, True) = 1
+ng (2, True) = 2
+ng (_, False) = 3
+
+"#,
+            "ng",
+            "(p, True) where p is not one of {1, 2}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nh :: Int -> Bool -> String
+nh 1 True = "a"
+nh 2 False = "b"
+
+"#,
+            "nh",
+            "p _ where p is not one of {1, 2}, 1 False, 2 True",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+ni :: [Int] -> Int
+ni [] = 0
+ni (1 : _) = 1
+
+"#,
+            "ni",
+            "(p:_) where p is not one of {1}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nj :: Int -> Int
+nj n = case n of
+  1 -> 1
+  2 -> 2
+
+"#,
+            "nj",
+            "p where p is not one of {1, 2}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nk :: Integer -> Int
+nk 100000000000000000000 = 1
+
+"#,
+            "nk",
+            "p where p is not one of {100000000000000000000}",
+        ),
+        (
+            r#"data Shape = Rect Int Int Int | Dot
+
+nl :: Shape -> Shape -> Int
+nl (Rect 1 _ _) (Rect _ 2 _) = 0
+nl Dot _ = 1
+nl _ Dot = 2
+
+"#,
+            "nl",
+            "(Rect p _ _) (Rect _ _ _) where p is not one of {1}, (Rect 1 _ _) (Rect _ p _) where p is not one of {2}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+n3 :: Int -> Int
+n3 1 = 0
+n3 2 = 0
+n3 3 = 0
+
+"#,
+            "n3",
+            "p where p is not one of {3, 1, 2}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+n4 :: Int -> Int
+n4 1 = 0
+n4 2 = 0
+n4 3 = 0
+n4 4 = 0
+
+"#,
+            "n4",
+            "p where p is not one of {4, 3, 1, ...}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+n2 :: Int -> Int
+n2 7 = 0
+n2 3 = 0
+
+"#,
+            "n2",
+            "p where p is not one of {7, 3}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+nq :: Number -> Int
+nq 2.0 = 0
+nq 1.0e10 = 1
+nq 0.5 = 2
+
+"#,
+            "nq",
+            "p where p is not one of {0.5, 2.0, 1.0e10}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+nr :: (Int, Int) -> Int
+nr (1, 2) = 0
+
+"#,
+            "nr",
+            "(p, _) where p is not one of {1}, (1, p) where p is not one of {2}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+ns :: Int -> Int
+ns 1 = 0
+ns 1 = 1
+ns 2 = 2
+
+"#,
+            "ns",
+            "p where p is not one of {1, 2}",
+        ),
+        (
+            r#"data P = Int :+: Int | Z
+
+nt :: Int -> Int
+nt (-1) = 0
+nt 0 = 1
+
+"#,
+            "nt",
+            "p where p is not one of {-1, 0}",
+        ),
+    ];
+    for (decls, function, list) in programs {
+        let source = format!("{decls}{COVERAGE_MAIN}");
+        let result = compile(&source, Path::new("."), &[])
+            .unwrap_or_else(|e| panic!("a literal gap is a warning, not an error:\n{source}\n{e}"));
+        let rendered: Vec<String> = result.warnings.iter().map(|w| format!("{w}")).collect();
+        assert_eq!(rendered.len(), 1, "one warning for:\n{source}\n{rendered:?}");
+        let needle = format!("'{function}' have no catch-all: nothing matches {list}\n");
+        assert!(rendered[0].contains(&needle), "expected {needle:?} in:\n{}", rendered[0]);
+    }
+}
+
+/// A string is atomic here and a list of characters in GHC, whose checker
+/// spells a string literal out (`[]`, `(p:_) where p is not one of {'a'}`,
+/// `('a':_:_)`, `['a']`). mata-ll names a string as GHC names a literal of
+/// a type that is no list (HASKDIFF, "Incomplete matches"), escaped as
+/// `show` escapes it.
+#[test]
+fn string_literal_gaps_name_the_string() {
+    // GHC: [] _, (p:_) _ where p is not one of {'a'}, ('a':_:_) _, ['a'] Nothing
+    expect_missing_patterns(
+        "f :: String -> Maybe Int -> Int\nf \"a\" (Just x) = x\n",
+        &[("f", "p _ where p is not one of {\"a\"}, \"a\" Nothing")],
+    );
+    let source = format!("f :: String -> Int\nf \"a\" = 1\nf \"tab\\there \\\"q\\\"\\n\" = 2\nf \"\\1\" = 3\n{COVERAGE_MAIN}");
+    let result = compile(&source, Path::new("."), &[]).expect("a literal gap is a warning");
+    let rendered: Vec<String> = result.warnings.iter().map(|w| format!("{w}")).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(
+        rendered[0].contains("nothing matches p where p is not one of {\"\\SOH\", \"a\", \"tab\\there \\\"q\\\"\\n\"}\n"),
+        "{}", rendered[0],
+    );
+}
+
+/// U18: the list is a function of the program. The constructors of a type
+/// used to be read off the constructor table, a `HashMap`, so which four
+/// of the seven missing constructors were named, and in what order,
+/// changed from one compile to the next. This test would have caught it
+/// twice over. The text is asserted exactly: a pick by hash order is one
+/// of 840 ordered selections of four out of seven, so it matched GHC's
+/// `C2, C3, C4, C5, ...` once in 840 compiles. And every compile here
+/// runs on a thread of its own (`compile`'s calibrated stack is a fresh
+/// thread), where std seeds the hash keys of a thread from the operating
+/// system — the same source of difference as a new process —, so sixteen
+/// compiles of one source see sixteen table orders.
+#[test]
+fn missing_pattern_list_is_the_same_on_every_compile() {
+    let decls = "data C = C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8\n\n\
+                 f :: C -> Int\nf C1 = 1\n\n\
+                 g :: C -> C -> Int\ng C8 C8 = 1\n\n\
+                 h :: Maybe C -> Int\nh m = case m of {}\n\n\
+                 k :: [C] -> Int\nk xs = case xs of\n  (C3 : _) -> 1\n";
+    // GHC: C2 C3 C4 C5 ... / C1 _, C2 _, C3 _, C4 _ ... / Nothing, Just _ /
+    // [], (C1:_), (C2:_), (C4:_) ...
+    let first = expect_missing_patterns(decls, &[
+        ("f", "C2, C3, C4, C5, ..."),
+        ("g", "C1 _, C2 _, C3 _, C4 _, ..."),
+        ("h", "Nothing, Just _"),
+        ("k", "[], (C1:_), (C2:_), (C4:_), ..."),
+    ]);
+    for _ in 0..16 {
+        let source = format!("{decls}{COVERAGE_MAIN}");
+        let again = match compile(&source, Path::new("."), &[]) {
+            Err(e) => format!("{e}"),
+            Ok(_) => panic!("rejected the first time"),
+        };
+        assert_eq!(again, first, "the same source gives the same diagnostics");
+    }
+}
+
+/// Whether a match is complete is the coverage matrix's answer at every
+/// size; the list a diagnostic prints is computed GHC's way only while
+/// the list of uncovered refinements stays within a budget (256, where
+/// GHC's own checker stops being exact at 30). Nine rows that each test
+/// two of eighteen `Bool` columns leave 512 refinements: the match is
+/// rejected all the same, with the values the matrix found — exact, in
+/// the order of the types' declarations —, and with a catch-all it
+/// compiles. (GHC, at its default limit, lists patterns the match covers:
+/// `False _ False _ False _ False _ _ _ _ _ _ _ _ _ _ _` first. With the
+/// limit raised its first pattern is the first one here; the others
+/// follow in its own order.)
+#[test]
+fn a_match_past_the_refinement_budget_is_still_judged_exactly() {
+    let columns = 18;
+    let mut decls = format!("wide :: {} -> Int\n", vec!["Bool"; columns].join(" -> "));
+    for row in 0..columns / 2 {
+        let mut cells = vec!["_"; columns];
+        cells[2 * row] = "True";
+        cells[2 * row + 1] = "True";
+        decls.push_str(&format!("wide {} = {row}\n", cells.join(" ")));
+    }
+    expect_missing_patterns(&decls, &[(
+        "wide",
+        "False _ False _ False _ False _ False _ False _ False _ False _ False _, \
+         False _ False _ False _ False _ False _ False _ False _ False _ True False, \
+         False _ False _ False _ False _ False _ False _ False _ True False False _, \
+         False _ False _ False _ False _ False _ False _ False _ True False True False, ...",
+    )]);
+    let total = format!("{decls}wide {} = 9\n{COVERAGE_MAIN}", vec!["_"; columns].join(" "));
+    compile(&total, Path::new("."), &[]).expect("complete with a catch-all");
+}
+
+/// A GADT's index reaches the patterns below a constructor: the field of
+/// `Just` in a `Maybe (G Int)` is a `G Int`, and only the constructors of
+/// that index are asked for. (These were rejected for `Just (GB _)` and
+/// `(GI _ : _)`; GHC reports nothing.) A constructor of the index that is
+/// left out is still missing.
+#[test]
+fn gadt_index_reaches_nested_patterns() {
+    let gadt = "data G a where\n  GI :: Int -> G Int\n  GB :: Bool -> G Bool\n  GP :: Maybe a -> G a\n\n";
+    let complete = format!(
+        "{gadt}f :: Maybe (G Int) -> Int\nf (Just (GI _)) = 0\nf (Just (GP _)) = 1\nf Nothing = 2\n\n\
+         h :: [G Bool] -> Int\nh [] = 0\nh (GB _ : _) = 1\nh (GP _ : _) = 2\n\n\
+         p :: (G Int, Either (G Bool) ()) -> Int\np (GI _, Left (GB _)) = 0\np (GI _, Left (GP _)) = 1\np (GP _, Left _) = 2\np (_, Right ()) = 3\n\
+         {COVERAGE_MAIN}"
+    );
+    let result = compile(&complete, Path::new("."), &[]).expect("complete at the index");
+    assert!(result.warnings.is_empty());
+    // GHC: Just (GP _) / ((GP _):_)
+    expect_missing_patterns(
+        &format!(
+            "{gadt}f :: Maybe (G Int) -> Int\nf (Just (GI _)) = 0\nf Nothing = 2\n\n\
+             h :: [G Bool] -> Int\nh [] = 0\nh (GB _ : _) = 1\n"
+        ),
+        &[("f", "Just (GP _)"), ("h", "((GP _):_)")],
+    );
 }

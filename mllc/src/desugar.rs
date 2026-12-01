@@ -282,7 +282,7 @@ impl Desugar<'_> {
     /// every monad.
     fn pattern_irrefutable(&self, p: &Pattern) -> bool {
         match p {
-            Pattern::Var(_) | Pattern::Wildcard => true,
+            Pattern::Var(_) | Pattern::Wildcard | Pattern::Lowered { .. } => true,
             Pattern::LitPat(Literal::Unit) => true,
             Pattern::LitPat(_) => false,
             Pattern::Paren(inner)

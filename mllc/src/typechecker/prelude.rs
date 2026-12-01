@@ -365,17 +365,21 @@ impl Checker {
         self.env_scheme("drop", vec![a.clone()], Ty::fun(&[Ty::Con("Int".into()), Ty::list(ta.clone())], Ty::list(ta.clone())));
         self.env_scheme("zipWith", vec![a.clone(), b.clone(), c.clone()], Ty::fun(&[Ty::fun(&[ta.clone(), tb.clone()], tc.clone()), Ty::list(ta.clone()), Ty::list(tb.clone())], Ty::list(tc.clone())));
 
-        // Maybe
-        self.constructors.insert("Just".into(), ConInfo { type_name: "Maybe".into(), variant_index: 1, total_variants: 2, field_types: vec![ta.clone()], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], existential_constraints: vec![] });
-        self.constructors.insert("Nothing".into(), ConInfo { type_name: "Maybe".into(), variant_index: 2, total_variants: 2, field_types: vec![], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], existential_constraints: vec![] });
+        // Maybe, its constructors in the order of base's declaration
+        // (`data Maybe a = Nothing | Just a`): the order a diagnostic
+        // lists them in.
+        self.constructors.insert("Just".into(), ConInfo { type_name: "Maybe".into(), variant_index: 2, total_variants: 2, infix: false, field_types: vec![ta.clone()], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], existential_constraints: vec![] });
+        self.constructors.insert("Nothing".into(), ConInfo { type_name: "Maybe".into(), variant_index: 1, total_variants: 2, infix: false, field_types: vec![], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], existential_constraints: vec![] });
         self.env_scheme("Just", vec![a.clone()], Ty::arrow(ta.clone(), Ty::app(Ty::Con("Maybe".into()), ta.clone())));
         self.env_scheme("Nothing", vec![a.clone()], Ty::app(Ty::Con("Maybe".into()), ta.clone()));
         self.env.insert("True".into(), Scheme::mono(Ty::Con("Bool".into())));
         self.env.insert("False".into(), Scheme::mono(Ty::Con("Bool".into())));
 
-        // List constructors
+        // List constructors, in the order of the report's declaration
+        // (`data [a] = [] | a : [a]`).
         self.constructors.insert(":".into(), ConInfo {
-            type_name: "[]".into(), variant_index: 1, total_variants: 2,
+            type_name: "[]".into(), variant_index: 2, total_variants: 2,
+            infix: true,
             field_types: vec![ta.clone(), Ty::list(ta.clone())],
             type_vars: vec![a.clone()],
             result_type: Ty::list(ta.clone()),
@@ -383,7 +387,8 @@ impl Checker {
             existential_constraints: vec![],
         });
         self.constructors.insert("[]".into(), ConInfo {
-            type_name: "[]".into(), variant_index: 2, total_variants: 2,
+            type_name: "[]".into(), variant_index: 1, total_variants: 2,
+            infix: false,
             field_types: vec![],
             type_vars: vec![a.clone()],
             result_type: Ty::list(ta.clone()),

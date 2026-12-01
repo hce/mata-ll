@@ -2208,6 +2208,18 @@ impl Rename<'_> {
                 }
             }
             Pattern::Var(n) => Pattern::Var(self.local(n)),
+            // The written patterns name constructors and group their infix
+            // chains like any others: the coverage check reads them as the
+            // patterns of the program they are.
+            // (What is wrong with one of them — an infix chain that does
+            // not group — is reported where the lowered right-hand side
+            // matches the same pattern again, and only there.)
+            Pattern::Lowered { binder, written } => {
+                let reported = self.errors.borrow().len();
+                let written = written.iter().map(|w| self.pattern(w)).collect();
+                self.errors.borrow_mut().truncate(reported);
+                Pattern::Lowered { binder: self.local(binder), written }
+            }
             Pattern::Wildcard | Pattern::LitPat(_) => p.clone(),
         }
     }

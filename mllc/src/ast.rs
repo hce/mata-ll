@@ -751,6 +751,24 @@ pub enum Pattern {
     /// names ("In the pattern: Just q" for `\(Just q) -> …`). The marker
     /// is gone from the typed tree (`Checker::check_pattern`).
     Spanned(Span, Box<Pattern>),
+    /// A variable the parser's match lowering put where the program wrote
+    /// patterns. A group of equations or alternatives that the match
+    /// compiler cannot hold as rows — from the first one with a pattern
+    /// guard on (`Parser::lower_match_rows`) — becomes ONE row over fresh
+    /// variables whose right-hand side re-matches each written row in
+    /// turn. To everything that matches, types or compiles a pattern this
+    /// node IS the variable `binder`: it matches every value and binds
+    /// that name. `written` is the column of patterns the rows it stands
+    /// for wrote at this position, top to bottom — kept for the one reader
+    /// that must judge the match the program wrote and not the one the
+    /// parser made of it, the coverage check (`typechecker/coverage.rs`),
+    /// which would otherwise see a row of variables and call every such
+    /// match complete. The walks that rewrite patterns before the checker
+    /// reads them (constructor names and infix grouping in module
+    /// resolution, record patterns in the checker) rewrite `written` with
+    /// the rest; its variables are bound by the re-match in the row's
+    /// right-hand side and are no binders here.
+    Lowered { binder: String, written: Vec<Pattern> },
 }
 
 /// The body of `Pattern::OpChain`, shaped like `OpChain`. An operand
@@ -834,7 +852,7 @@ impl Pattern {
     /// once carried its own walk).
     pub fn for_each_var(&self, f: &mut impl FnMut(&str)) {
         match self {
-            Pattern::Var(n) => f(n),
+            Pattern::Var(n) | Pattern::Lowered { binder: n, .. } => f(n),
             Pattern::Wildcard | Pattern::LitPat(_) => {}
             Pattern::Constructor { args, .. } => {
                 for a in args {
@@ -879,6 +897,7 @@ impl Pattern {
             | Pattern::As(..)
             | Pattern::Bang(_)
             | Pattern::Lazy { .. }
+            | Pattern::Lowered { .. }
             | Pattern::Spanned(..) => self,
             Pattern::Constructor { .. }
             | Pattern::Record { .. }

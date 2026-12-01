@@ -4,6 +4,7 @@
 //! resolution identical.
 
 use super::*;
+use super::coverage::{type_head, written_rows};
 
 /// A `where`/`let` binding's declared type (C6), converted and freshened
 /// by `Checker::local_sig`.
@@ -17,674 +18,20 @@ pub(super) struct LocalSig {
     source_names: HashMap<String, String>,
 }
 
-impl Checker {
-    // --- Exhaustiveness checking ---
-
-    /// Check if a list of patterns exhaustively covers a data type.
-    /// Returns rendered witnesses of missing cases, or empty if exhaustive
-    /// (or undecidable — see `missing_witnesses`).
-    /// When `scrutinee_ty` is provided, GADT constructors whose return type
-    /// cannot unify with it are excluded (they are unreachable).
-    pub(super) fn check_exhaustiveness(&self, patterns: &[&Pattern], scrutinee_ty: Option<&Ty>) -> Vec<String> {
-        let rows: Vec<Vec<PatCell<'_>>> = patterns.iter()
-            .map(|p| vec![PatCell::P(p)])
-            .collect();
-        self.check_exhaustiveness_matrix(&rows, &[scrutinee_ty.cloned()])
-    }
-
-    /// Matrix (all-columns) entry: `rows` are the clauses' pattern rows,
-    /// `col_tys` the per-column scrutinee types where known. Returns each
-    /// missing-case witness as one rendered row ("Nothing", "True _",
-    /// "Just (Leaf _)").
-    pub(super) fn check_exhaustiveness_matrix(
-        &self,
-        rows: &[Vec<PatCell<'_>>],
-        col_tys: &[Option<Ty>],
-    ) -> Vec<String> {
-        self.missing_witnesses(rows, col_tys, WITNESS_CAP, Posture::Reject)
-            .into_iter()
-            .map(|w| {
-                let row: Vec<String> = w.into_iter().map(|c| c.text).collect();
-                row.join(" ")
-            })
-            .collect()
-    }
-
-    /// The WARNING posture of the matrix (G3): literal columns are treated
-    /// as open domains — a literal covers exactly itself, and the
-    /// infinitely many other values are covered only by a catch-all row —
-    /// instead of the hard checker's accept-everything over-approximation.
-    /// Returned witnesses are value shapes that reach the runtime
-    /// "Non-exhaustive patterns" error. Run it only when the hard checker
-    /// found nothing: its result is a warning (GHC's default is silent
-    /// here; -Wincomplete-patterns reports the same gap), never an error,
-    /// because completeness over an infinite domain is undecidable and the
-    /// fall-off may be the author's deliberate bottom.
-    pub(super) fn literal_fallthrough_witnesses(
-        &self,
-        rows: &[Vec<PatCell<'_>>],
-        col_tys: &[Option<Ty>],
-    ) -> Vec<String> {
-        self.missing_witnesses(rows, col_tys, WITNESS_CAP, Posture::Warn)
-            .into_iter()
-            .map(|w| {
-                let row: Vec<String> = w.into_iter().map(|c| c.text).collect();
-                row.join(" ")
-            })
-            .collect()
-    }
-
-    /// The G3 warning, shared by function-clause and case matches: when the
-    /// hard checker passed but the warning posture finds literal
-    /// fall-throughs, record a warning naming the unmatched shapes. The
-    /// `has_open_literal` gate keeps literal-free matches free of the
-    /// second matrix pass (without an open literal the postures cannot
-    /// differ).
-    fn warn_literal_fallthrough(
-        &mut self,
-        where_: &str,
-        ctx_fn: &str,
-        rows: &[Vec<PatCell<'_>>],
-        col_tys: &[Option<Ty>],
-        span: Option<Span>,
-    ) {
-        // Skip the whole pass inside the Prelude region — push_warning_span
-        // would drop the result anyway (Prelude-internal warnings are never
-        // the user's business), so the second matrix walk is pure waste.
-        if self.checking_prelude {
-            return;
-        }
-        let has_lit = rows.iter().flatten()
-            .any(|c| matches!(c, PatCell::P(p) if has_open_literal(p)));
-        if !has_lit {
-            return;
-        }
-        let open = self.literal_fallthrough_witnesses(rows, col_tys);
-        if open.is_empty() {
-            return;
-        }
-        self.push_warning_span(
-            DiagnosticKind::Other(format!(
-                "literal patterns in {} have no catch-all: nothing matches {}",
-                where_, open.join(", "))),
-            format!("definition of '{}'", ctx_fn),
-            span,
-            vec![
-                "a match on number or string literals can never be proven \
-                 complete (the type has infinitely many values), so the \
-                 unmatched values fail at runtime with 'Non-exhaustive \
-                 patterns'. Add a final catch-all clause (a variable or '_' \
-                 pattern) to cover them.".to_string(),
-                "GHC's default is silent here (-Wincomplete-patterns reports \
-                 the same gap); mata-ll warns by default, matching its \
-                 compile-time rejection of incomplete matches over \
-                 enumerable types.".to_string(),
-            ],
-        );
-    }
-
-    /// What a case WITHOUT alternatives (`case v of {}`, GHC's EmptyCase)
-    /// fails to match at scrutinee type `ty`: nothing exactly when `ty` is
-    /// a data type none of whose constructors can build a value of it — a
-    /// type declared without constructors (`data Void`), or a GADT index
-    /// no constructor returns. Otherwise one witness per constructor, or
-    /// `_` for a type that is not a data type (a number, a function, a
-    /// type variable: any value at all). The scrutinee is evaluated before
-    /// anything is matched, so the question is only about the type's OWN
-    /// constructor set: a type whose constructors exist but can never be
-    /// applied to defined arguments (a strict field or a newtype over an
-    /// empty type) counts as inhabited here, where GHC's checker looks
-    /// through the strictness (HASKDIFF, "Types without constructors").
-    pub(super) fn empty_case_witnesses(&self, ty: &Ty) -> Vec<String> {
-        let Ty::Con(type_name) = type_head(ty) else {
-            return vec!["_".to_string()];
-        };
-        // The constructors of the type, in declaration order. A built-in
-        // data type (`Maybe`, `Ordering`) is in the constructor table
-        // only; a declared one is in `type_cons` even when it has none.
-        let mut cons: Vec<(&String, &ConInfo)> = self.constructors.iter()
-            .filter(|(_, info)| info.type_name == *type_name)
-            .collect();
-        if cons.is_empty() && !self.type_cons.contains_key(type_name) {
-            return vec!["_".to_string()];
-        }
-        cons.sort_by_key(|(key, info)| (info.variant_index, key.as_str()));
-        cons.into_iter()
-            .filter(|(_, info)| self.gadt_reachable(&info.result_type, ty))
-            .take(WITNESS_CAP)
-            .map(|(key, info)| {
-                let args = vec![Witness::atomic("_"); info.field_types.len()];
-                Witness::of_con(key, &args).text
-            })
-            .collect()
-    }
-
-    /// Maranget-style usefulness of the all-wildcard row against `rows`:
-    /// the returned witnesses (capped at `cap`) are value shapes no row
-    /// matches — i.e. the match is NOT exhaustive. An empty result means
-    /// covered, or coverage was UNDECIDABLE: a non-Bool literal heads an
-    /// infinite domain (`f 0 = …; f 1 = …` can never be proven complete),
-    /// and mata-ll's NonExhaustive is a hard ERROR where GHC only warns —
-    /// so an undecidable column errs toward accepting: every row is kept
-    /// (as if the column matched anything) and checking continues in the
-    /// remaining columns. That is the `Reject` posture; `Warn` and `Prove`
-    /// decide the same question with less taken on trust (`Posture`).
-    /// Guards are the callers' business: every row passed counts as
-    /// covering what its patterns match. The rejecting and warning callers
-    /// pass guarded rows too (a guard chain's fall-off is a deliberate
-    /// runtime error — see non_exhaustive_live.mll); the proving caller
-    /// passes only the rows that cannot fall through
-    /// (`case_is_proven_total`).
-    ///
-    /// Bool literal patterns ARE decidable — `True`/`False` parse as
-    /// literals but form a two-constructor domain, and the old
-    /// top-constructor checker's literal bail left every Bool match
-    /// unchecked (F4). Tuples recurse into their components, constructor
-    /// arguments are checked recursively, and every clause column
-    /// participates (the old checker looked at column 0 only).
-    fn missing_witnesses(
-        &self,
-        rows: &[Vec<PatCell<'_>>],
-        col_tys: &[Option<Ty>],
-        cap: usize,
-        posture: Posture,
-    ) -> Vec<Vec<Witness>> {
-        if cap == 0 {
-            return Vec::new();
-        }
-        if col_tys.is_empty() {
-            // Width 0: the wildcard row is useful iff no row remains.
-            return if rows.is_empty() { vec![vec![]] } else { Vec::new() };
-        }
-        let rest_tys = &col_tys[1..];
-        let heads: Vec<Head<'_>> = rows.iter().map(|r| self.cell_head(r[0])).collect();
-
-        // Undecidable column. Hard posture: keep every row
-        // (over-approximate coverage — sound for a hard error) and continue
-        // right of it. Warning and proving postures: a literal covers
-        // exactly itself — specialize per distinct seen literal (a
-        // decidable gap BEHIND a literal is still found), then the
-        // complement, which only catch-all rows cover.
-        if heads.iter().any(|h| matches!(h, Head::OtherLit(_))) {
-            if posture == Posture::Reject {
-                let sub: Vec<Vec<PatCell<'_>>> = rows.iter().map(|r| r[1..].to_vec()).collect();
-                return prepend_witness(
-                    self.missing_witnesses(&sub, rest_tys, cap, posture),
-                    Witness::atomic("_"),
-                );
-            }
-            let mut seen: Vec<&Literal> = Vec::new();
-            for h in &heads {
-                if let Head::OtherLit(l) = h
-                    && !seen.iter().any(|s| same_literal(s, l))
-                {
-                    seen.push(l);
-                }
-            }
-            let mut out = Vec::new();
-            for lit in &seen {
-                if out.len() >= cap {
-                    break;
-                }
-                let sub_rows: Vec<Vec<PatCell<'_>>> = rows.iter().zip(&heads)
-                    .filter(|(_, h)| match h {
-                        Head::OtherLit(l) => same_literal(l, lit),
-                        Head::Wild => true,
-                        _ => false,
-                    })
-                    .map(|(r, _)| r[1..].to_vec())
-                    .collect();
-                let text = literal_witness_text(lit);
-                let w = Witness { atomic: !text.starts_with('-'), text };
-                out.extend(prepend_witness(
-                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture),
-                    w,
-                ));
-            }
-            if out.len() < cap {
-                let sub_rows: Vec<Vec<PatCell<'_>>> = rows.iter().zip(&heads)
-                    .filter(|(_, h)| matches!(h, Head::Wild))
-                    .map(|(r, _)| r[1..].to_vec())
-                    .collect();
-                let listed = seen.iter()
-                    .map(|l| literal_witness_text(l))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out.extend(prepend_witness(
-                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture),
-                    Witness::atomic(format!("(not one of {})", listed)),
-                ));
-            }
-            return out;
-        }
-
-        // Tuple column: one constructor, positional components.
-        if let Some(arity) = heads.iter().find_map(|h| match h {
-            Head::Tup(ps) => Some(ps.len()),
-            _ => None,
-        }) {
-            let comp_tys: Vec<Option<Ty>> = match col_tys[0].as_ref() {
-                Some(Ty::Tuple(ts)) if ts.len() == arity =>
-                    ts.iter().map(|t| Some(t.clone())).collect(),
-                _ => vec![None; arity],
-            };
-            let mut sub_tys = comp_tys;
-            sub_tys.extend(rest_tys.iter().cloned());
-            let mut sub_rows: Vec<Vec<PatCell<'_>>> = Vec::new();
-            for r in rows {
-                match self.cell_head(r[0]) {
-                    Head::Tup(ps) if ps.len() == arity => {
-                        let mut row: Vec<PatCell<'_>> =
-                            ps.iter().map(PatCell::P).collect();
-                        row.extend_from_slice(&r[1..]);
-                        sub_rows.push(row);
-                    }
-                    Head::Wild => {
-                        let mut row = vec![PatCell::Wild; arity];
-                        row.extend_from_slice(&r[1..]);
-                        sub_rows.push(row);
-                    }
-                    _ => {}
-                }
-            }
-            return self.missing_witnesses(&sub_rows, &sub_tys, cap, posture)
-                .into_iter()
-                .map(|mut w| {
-                    let comps: Vec<Witness> = w.drain(..arity).collect();
-                    let text = format!(
-                        "({})",
-                        comps.iter().map(|c| c.text.as_str())
-                            .collect::<Vec<_>>().join(", ")
-                    );
-                    let mut row = vec![Witness::atomic(text)];
-                    row.append(&mut w);
-                    row
-                })
-                .collect();
-        }
-
-        // Bool column: True/False are a complete two-constructor domain.
-        if heads.iter().any(|h| matches!(h, Head::BoolLit(_))) {
-            let mut out = Vec::new();
-            for want in [true, false] {
-                let sub_rows: Vec<Vec<PatCell<'_>>> = rows.iter().zip(&heads)
-                    .filter(|(_, h)| matches!(h, Head::BoolLit(b) if *b == want)
-                        || matches!(h, Head::Wild))
-                    .map(|(r, _)| r[1..].to_vec())
-                    .collect();
-                let name = if want { "True" } else { "False" };
-                out.extend(prepend_witness(
-                    self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture),
-                    Witness::atomic(name),
-                ));
-                if out.len() >= cap {
-                    break;
-                }
-            }
-            return out;
-        }
-
-        // Constructor column.
-        let first_con = heads.iter().find_map(|h| match h {
-            Head::Con(key, _) => Some(key.clone()),
-            _ => None,
-        });
-        if let Some(key0) = first_con
-            && let Some(info0) = self.constructors.get(&key0)
-        {
-            let type_name = info0.type_name.clone();
-            // All constructors of the column's type, GADT-filtered against
-            // the column type when known: a constructor is excluded only
-            // when its result type is definitely APART from the scrutinee
-            // type (gadt_reachable), not when unification fails — a RIGID
-            // scrutinee index (the skolem of `f :: G b -> …`) refuses to
-            // unify with every indexed result type, which silently dropped
-            // REQUIRED cases. The caller chooses `b`, so every constructor
-            // whose index b could be instantiated to is reachable.
-            let all: Vec<(String, ConInfo)> = self.constructors.iter()
-                .filter(|(_, info)| info.type_name == type_name)
-                .filter(|(_, info)| match col_tys[0].as_ref() {
-                    Some(sty) => self.gadt_reachable(&info.result_type, sty),
-                    None => true,
-                })
-                .map(|(n, i)| (n.clone(), i.clone()))
-                .collect();
-            let seen: Vec<&str> = heads.iter().filter_map(|h| match h {
-                Head::Con(k, _) => Some(k.as_str()),
-                _ => None,
-            }).collect();
-            // An INDEX-REFINED type (a GADT whose constructors return
-            // different indices — `VNil :: Vec Z a` vs `VCons :: Vec (S n)
-            // a`): matching one constructor refines the index, which can
-            // rule out constructors in nested positions and in SIBLING
-            // columns sharing the index (`vzip VNil VNil`). Deciding that
-            // requires propagating type refinement through specialization —
-            // a full GADT coverage engine. NonExhaustive is a hard error,
-            // so short of that engine a SEEN constructor of such a type
-            // counts as covering without recursion (never a false
-            // rejection); MISSING constructors are still reported, filtered
-            // by the column type as before (gadt_exhaustive_rigid).
-            // Computed over ALL of the type's constructors, not the
-            // column-filtered set — the filter can leave a single survivor
-            // (`Vec ('S ('S n))` keeps only VCons), which says nothing
-            // about whether the TYPE refines its index.
-            let peers: Vec<&ConInfo> = self.constructors.values()
-                .filter(|info| info.type_name == type_name)
-                .collect();
-            let index_refined = peers.iter().enumerate().any(|(i, a)| {
-                peers.iter().skip(i + 1).any(|b| {
-                    !self.gadt_reachable(&a.result_type, &b.result_type)
-                })
-            });
-            let mut out = Vec::new();
-            for (ckey, cinfo) in &all {
-                if out.len() >= cap {
-                    break;
-                }
-                let arity = cinfo.field_types.len();
-                if seen.contains(&ckey.as_str()) {
-                    // The proving posture takes nothing on trust: it
-                    // recurses as for any other type, which can only ask
-                    // for more than the refined index lets arrive.
-                    if index_refined && posture != Posture::Prove {
-                        continue;
-                    }
-                    // Specialize by this constructor and recurse into its
-                    // arguments. A field type participates only when it is
-                    // CLOSED — an open field (`a` in `Just a`) offers no
-                    // GADT filtering, and its column's constructor set is
-                    // recovered from the patterns themselves.
-                    let mut sub_tys: Vec<Option<Ty>> = cinfo.field_types.iter()
-                        .map(|t| if t.free_vars().is_empty() { Some(t.clone()) } else { None })
-                        .collect();
-                    sub_tys.extend(rest_tys.iter().cloned());
-                    let mut sub_rows: Vec<Vec<PatCell<'_>>> = Vec::new();
-                    for r in rows {
-                        match self.cell_head(r[0]) {
-                            Head::Con(k, args) if k == *ckey => {
-                                // A constructor written with fewer args
-                                // than fields is an arity error reported
-                                // elsewhere; pad to keep the matrix
-                                // rectangular.
-                                let mut row: Vec<PatCell<'_>> =
-                                    args.iter().map(PatCell::P).collect();
-                                row.resize(arity, PatCell::Wild);
-                                row.truncate(arity);
-                                row.extend_from_slice(&r[1..]);
-                                sub_rows.push(row);
-                            }
-                            Head::Wild => {
-                                let mut row = vec![PatCell::Wild; arity];
-                                row.extend_from_slice(&r[1..]);
-                                sub_rows.push(row);
-                            }
-                            _ => {}
-                        }
-                    }
-                    let sub = self.missing_witnesses(&sub_rows, &sub_tys, cap - out.len(), posture);
-                    out.extend(sub.into_iter().map(|mut w| {
-                        let args: Vec<Witness> = w.drain(..arity).collect();
-                        let mut row = vec![Witness::of_con(ckey, &args)];
-                        row.append(&mut w);
-                        row
-                    }));
-                } else {
-                    // Missing constructor: it is a real witness head only
-                    // if the default matrix (rows that match ANY value of
-                    // this column) fails to cover the rest.
-                    let sub_rows: Vec<Vec<PatCell<'_>>> = rows.iter().zip(&heads)
-                        .filter(|(_, h)| matches!(h, Head::Wild))
-                        .map(|(r, _)| r[1..].to_vec())
-                        .collect();
-                    let sub = self.missing_witnesses(&sub_rows, rest_tys, cap - out.len(), posture);
-                    out.extend(sub.into_iter().map(|mut w| {
-                        let args = vec![Witness::atomic("_"); arity];
-                        let mut row = vec![Witness::of_con(ckey, &args)];
-                        row.append(&mut w);
-                        row
-                    }));
-                }
-            }
-            return out;
-        }
-
-        // All-wildcard column: drop it.
-        let sub_rows: Vec<Vec<PatCell<'_>>> = rows.iter().zip(&heads)
-            .filter(|(_, h)| matches!(h, Head::Wild))
-            .map(|(r, _)| r[1..].to_vec())
-            .collect();
-        prepend_witness(
-            self.missing_witnesses(&sub_rows, rest_tys, cap, posture),
-            Witness::atomic("_"),
-        )
-    }
-
-    /// The head shape of a matrix cell, stripping `Paren`/`As` (an
-    /// as-pattern matches exactly when its inner pattern matches; the
-    /// binder adds nothing to coverage).
-    fn cell_head<'a>(&self, cell: PatCell<'a>) -> Head<'a> {
-        let mut p = match cell {
-            PatCell::Wild => return Head::Wild,
-            PatCell::P(p) => p,
-        };
-        loop {
-            match p {
-                Pattern::Paren(inner)
-                | Pattern::As(_, inner)
-                | Pattern::Bang(inner)
-                | Pattern::Spanned(_, inner) => p = inner.as_ref(),
-                Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
-                Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
-                // A record pattern still here has no positional form (see
-                // `lower_record_patterns`): inference reports why. As for
-                // an unregistered constructor below, it counts as a
-                // catch-all so no second error follows.
-                Pattern::Record { .. } => return Head::Wild,
-                Pattern::Var(_) | Pattern::Wildcard => return Head::Wild,
-                Pattern::Constructor { name, args } => {
-                    // An unregistered name is an error reported
-                    // elsewhere; count it as a catch-all so no spurious
-                    // second error follows.
-                    return if self.constructors.contains_key(name) {
-                        Head::Con(name.to_string(), args)
-                    } else {
-                        Head::Wild
-                    };
-                }
-                Pattern::Tuple(ps) => return Head::Tup(ps),
-                Pattern::LitPat(Literal::Bool(b)) => return Head::BoolLit(*b),
-                // `()` is the ONLY value of its type: the pattern matches
-                // everything that can arrive, exactly like a wildcard (and
-                // unlike every other literal, whose domain is infinite).
-                Pattern::LitPat(Literal::Unit) => return Head::Wild,
-                Pattern::LitPat(l) => return Head::OtherLit(l),
-            }
+/// The types of the first `width` arguments of the function type `ty`,
+/// `None` where it has no arrow left (an arity a type family hides).
+fn argument_types(ty: &Ty, width: usize) -> Vec<Option<Ty>> {
+    let mut col_tys = Vec::with_capacity(width);
+    let mut t = ty;
+    for _ in 0..width {
+        if let Ty::Arrow(a, to, _) = t {
+            col_tys.push(Some(a.as_ref().clone()));
+            t = to.as_ref();
+        } else {
+            col_tys.push(None);
         }
     }
-
-    /// Could a GADT constructor's result type and the scrutinee type be
-    /// EQUAL under some instantiation of their variables?  The negation is
-    /// apartness (the same notion the closed-type-family reduction uses):
-    /// only a definitely-apart constructor may be dropped from the required
-    /// set.  Skolems and variables are flexible — a rigid `b` in
-    /// `f :: G b -> …` is chosen by the CALLER, so a `MkInt :: G Int`
-    /// result is reachable — and a stuck type-family application could
-    /// reduce to anything, so it too is never apart.  Concrete mismatches
-    /// (`G Int` vs `MkBool :: G Bool`) are apart and stay excluded.
-    /// Unrecognized shape pairs fall back to the old unification probe,
-    /// which errs toward excluding (never toward a false missing-case
-    /// error — NonExhaustive is a hard error).
-    fn gadt_reachable(&self, con_result: &Ty, scrut: &Ty) -> bool {
-        // A stuck family application on either side is a wildcard.
-        let family_headed = |t: &Ty| {
-            let mut head = t;
-            while let Ty::App(f, _) = head {
-                head = f.as_ref();
-            }
-            matches!(head, Ty::Con(n) if self.is_type_family(n))
-        };
-        if family_headed(con_result) || family_headed(scrut) {
-            return true;
-        }
-        match (con_result, scrut) {
-            (Ty::Forall(_, x), _) => self.gadt_reachable(x, scrut),
-            (_, Ty::Forall(_, y)) => self.gadt_reachable(con_result, y),
-            (Ty::Skolem(..), _) | (_, Ty::Skolem(..)) => true,
-            (Ty::Var(_), _) | (_, Ty::Var(_)) => true,
-            (Ty::Con(x), Ty::Con(y)) => x == y,
-            (Ty::Promoted(x), Ty::Promoted(y)) => x == y,
-            (Ty::Unit, Ty::Unit) => true,
-            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
-                self.gadt_reachable(f1, f2) && self.gadt_reachable(a1, a2)
-            }
-            (Ty::List(x), Ty::List(y)) | (Ty::IO(x), Ty::IO(y)) => self.gadt_reachable(x, y),
-            (Ty::LuaIO(_, x), Ty::LuaIO(_, y)) => self.gadt_reachable(x, y),
-            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-                xs.iter().zip(ys).all(|(x, y)| self.gadt_reachable(x, y))
-            }
-            (Ty::Arrow(x1, y1, _), Ty::Arrow(x2, y2, _)) => {
-                self.gadt_reachable(x1, x2) && self.gadt_reachable(y1, y2)
-            }
-            _ => self.unify(con_result, scrut).is_ok(),
-        }
-    }
-
-}
-
-/// Witness cap per match: enough to show the shape of what is missing
-/// without exploding on wide types.
-const WITNESS_CAP: usize = 4;
-
-/// What the coverage matrix is asked (`Checker::missing_witnesses`). The
-/// three differ only where coverage cannot be decided, and each errs to
-/// the side its answer is used for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Posture {
-    /// May the match be REJECTED? A witness is a compile error, so what
-    /// cannot be decided counts as covered: a literal column matches
-    /// anything, and a seen constructor of an index-refined GADT covers
-    /// without a look at its arguments.
-    Reject,
-    /// Which values of a literal column does nothing match? A literal
-    /// covers exactly itself; a witness is a warning. Index-refined
-    /// constructors are trusted as in `Reject`, so no warning names a
-    /// value the index rules out.
-    Warn,
-    /// Is the match PROVEN total? Nothing is trusted: a literal covers
-    /// itself, and an index-refined constructor's arguments and sibling
-    /// columns are checked like any other's — asking for more than can
-    /// arrive, never for less. An empty answer is a proof; a witness only
-    /// says the proof was not found, and the match keeps its failing
-    /// alternative (`Checker::case_is_proven_total`).
-    Prove,
-}
-
-/// A cell of the coverage matrix: a borrowed source pattern, or a
-/// synthetic wildcard introduced when specialization expands a catch-all
-/// row into a constructor's argument columns.
-#[derive(Clone, Copy)]
-pub(super) enum PatCell<'a> {
-    P(&'a Pattern),
-    Wild,
-}
-
-/// The head shape of a matrix cell after stripping `Paren`/`As`.
-enum Head<'a> {
-    Wild,
-    /// Registered constructor key + its argument patterns.
-    Con(String, &'a [Pattern]),
-    Tup(&'a [Pattern]),
-    BoolLit(bool),
-    /// A non-Bool, non-Unit literal: infinite domain, undecidable column.
-    /// Carries the literal so the warning and proving postures can
-    /// specialize per distinct value and render the complement.
-    OtherLit(&'a Literal),
-}
-
-/// A rendered missing-case witness cell, tracking whether it needs parens
-/// when nested as a constructor argument.
-#[derive(Clone)]
-struct Witness {
-    text: String,
-    atomic: bool,
-}
-
-impl Witness {
-    fn atomic(text: impl Into<String>) -> Self {
-        Witness { text: text.into(), atomic: true }
-    }
-
-    fn of_con(name: &str, args: &[Witness]) -> Self {
-        if args.is_empty() {
-            return Witness::atomic(name);
-        }
-        // A constructor operator between its two arguments, as it is
-        // written and as GHC prints a missing pattern: `(_ :+: _)`, `(_ :
-        // _)`. The name is canonical here (`Shapes.:+:`), and its last
-        // part says whether it is an operator.
-        if let [lhs, rhs] = args
-            && crate::lexer::unqualified(name).starts_with(':')
-        {
-            // An operand that is a prefix application binds tighter
-            // than any operator (`Just _ : _`); a negative literal keeps
-            // its parentheses.
-            let operand = |w: &Witness| {
-                if w.text.starts_with('-') { format!("({})", w.text) } else { w.text.clone() }
-            };
-            return Witness::atomic(format!("({} {} {})", operand(lhs), name, operand(rhs)));
-        }
-        let mut text = String::from(name);
-        for a in args {
-            text.push(' ');
-            if a.atomic {
-                text.push_str(&a.text);
-            } else {
-                text.push('(');
-                text.push_str(&a.text);
-                text.push(')');
-            }
-        }
-        Witness { text, atomic: false }
-    }
-}
-
-/// Prepend `w` to every witness row.
-fn prepend_witness(rows: Vec<Vec<Witness>>, w: Witness) -> Vec<Vec<Witness>> {
-    rows.into_iter()
-        .map(|mut r| {
-            let mut row = vec![w.clone()];
-            row.append(&mut r);
-            row
-        })
-        .collect()
-}
-
-/// Literal identity for coverage: two literal patterns cover the same
-/// values iff they are the same literal. (An i64-range integer is never
-/// spelled as a `BigInteger` — the parser only falls back past i64 — so
-/// the cross-variant case cannot alias.)
-fn same_literal(a: &Literal, b: &Literal) -> bool {
-    match (a, b) {
-        (Literal::Integer(x), Literal::Integer(y)) => x == y,
-        (Literal::BigInteger(x), Literal::BigInteger(y)) => x == y,
-        (Literal::Number(x), Literal::Number(y)) => x == y,
-        (Literal::Str(x), Literal::Str(y)) => x == y,
-        (Literal::Bool(x), Literal::Bool(y)) => x == y,
-        (Literal::Unit, Literal::Unit) => true,
-        _ => false,
-    }
-}
-
-/// Witness text for a literal pattern (warning posture).
-fn literal_witness_text(l: &Literal) -> String {
-    match l {
-        Literal::Integer(n) => n.to_string(),
-        Literal::BigInteger(s) => s.clone(),
-        Literal::Number(x) => format!("{}", x),
-        Literal::Str(bytes) => format!("{:?}", String::from_utf8_lossy(bytes)),
-        Literal::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        Literal::Unit => "()".to_string(),
-    }
+    col_tys
 }
 
 /// The context line of a diagnostic inside a `where` binding. The
@@ -697,27 +44,6 @@ fn where_binding_context(name: &str, ctx: &str) -> String {
         format!("the match of a lazy pattern ({ctx})")
     } else {
         format!("the where-binding '{name}' ({ctx})")
-    }
-}
-
-/// Does this pattern (recursively) contain a literal the matrix treats as
-/// an open domain (non-Bool, non-Unit)? The cheap gate for the warning
-/// posture: without one, the warning pass cannot differ from the hard
-/// pass, so it is skipped.
-fn has_open_literal(p: &Pattern) -> bool {
-    match p {
-        Pattern::LitPat(Literal::Bool(_) | Literal::Unit) => false,
-        Pattern::LitPat(_) => true,
-        Pattern::Paren(inner)
-        | Pattern::As(_, inner)
-        | Pattern::Bang(inner)
-        | Pattern::Spanned(_, inner) => has_open_literal(inner),
-        Pattern::Lazy { .. } => unreachable!("the parser lowers every lazy pattern"),
-        Pattern::OpChain(_) => unreachable!("{}", crate::fixity::UNGROUPED),
-        Pattern::Constructor { args, .. } => args.iter().any(has_open_literal),
-        Pattern::Record { fields, .. } => fields.iter().any(|(_, p)| has_open_literal(p)),
-        Pattern::Tuple(ps) => ps.iter().any(has_open_literal),
-        Pattern::Var(_) | Pattern::Wildcard => false,
     }
 }
 
@@ -785,16 +111,6 @@ fn lower_match_failures(e: &mut TExpr) {
             *branches.last_mut().expect("checked non-empty") = TCaseBranch::match_failure(ty);
         }
     }
-}
-
-/// The head of a type application: `T` of `T a b`, the type itself when it
-/// is no application.
-fn type_head(ty: &Ty) -> &Ty {
-    let mut head = ty;
-    while let Ty::App(f, _) = head {
-        head = f.as_ref();
-    }
-    head
 }
 
 impl Checker {
@@ -1109,46 +425,28 @@ impl Checker {
         let span = clauses.first().map(|c| c.span).unwrap_or_default();
         self.discharge_wanted_constraints(
             name, span, &final_ty, &declared_cvars, &compound_givens, &overall_subst, &demote, &renames);
-        // Check exhaustiveness of the clauses' pattern matrix — every
-        // argument column, not just the first (F4). Only rows of the
-        // common arity participate (an arity mismatch is its own error).
+        // Coverage of the equations' patterns — every argument column, and
+        // the equations as the program wrote them (`written_rows`). Only
+        // rows of the common arity participate (an arity mismatch is its
+        // own error).
         if !clauses.is_empty() && !clauses[0].patterns.is_empty() {
             let width = clauses[0].patterns.len();
-            let rows: Vec<Vec<PatCell<'_>>> = clauses.iter()
-                .filter(|c| c.patterns.len() == width)
-                .map(|c| c.patterns.iter().map(PatCell::P).collect())
-                .collect();
-            // Argument types for GADT-aware exhaustiveness — from the
-            // DECLARED signature (fresh_ty): the caller chooses `b` in `f
-            // :: G b -> Int`, so the declared type is the set of values
-            // that can arrive and every index's constructors are required.
+            let rows = written_rows(
+                clauses.iter().filter(|c| c.patterns.len() == width).map(|c| c.patterns.as_slice()),
+            );
+            // Argument types for GADT-aware coverage — from the DECLARED
+            // signature (fresh_ty): the caller chooses `b` in `f :: G b ->
+            // Int`, so the declared type is the set of values that can
+            // arrive and every index's constructors are required.
             // (final_ty is that same type today — a clause's GADT
             // refinement is a given of the clause, not a binding — but the
             // declared type is what the rule is ABOUT, so it is named.)
-            let mut col_tys: Vec<Option<Ty>> = Vec::with_capacity(width);
-            let mut t = &fresh_ty;
-            for _ in 0..width {
-                if let Ty::Arrow(a, to, _) = t {
-                    col_tys.push(Some(a.as_ref().clone()));
-                    t = to.as_ref();
-                } else {
-                    col_tys.push(None);
-                }
-            }
-            let missing = self.check_exhaustiveness_matrix(&rows, &col_tys);
-            if !missing.is_empty() {
-                self.push_error_span(
-                    DiagnosticKind::NonExhaustive(format!(
-                        "'{}': missing patterns for {}", name, missing.join(", ")
-                    )),
-                    format!("definition of '{}'", name),
-                    clauses[0].span,
-                );
-            } else {
-                self.warn_literal_fallthrough(
-                    &format!("'{}'", name), name,
-                    &rows, &col_tys, Some(clauses[0].span));
-            }
+            let col_tys = argument_types(&fresh_ty, width);
+            self.report_coverage(
+                &format!("'{}'", name),
+                format!("definition of '{}'", name),
+                &rows, &col_tys, Some(clauses[0].span),
+            );
         }
 
         self.current_fn = None;
@@ -1252,13 +550,11 @@ impl Checker {
             let rty = sty.apply_subst(&overall_subst).demote_skolems(&demote);
             let missing = self.empty_case_witnesses(&rty);
             if !missing.is_empty() {
-                self.push_error_span(
-                    DiagnosticKind::NonExhaustive(format!(
-                        "case expression in '{}': missing patterns for {}",
-                        name, missing.join(", ")
-                    )),
+                self.report_missing_patterns(
+                    &format!("case expression in '{}'", name),
                     format!("definition of '{}'", name),
-                    use_span.unwrap_or(span),
+                    &missing,
+                    Some(use_span.unwrap_or(span)),
                 );
             }
         }
@@ -2434,7 +1730,10 @@ impl Checker {
         &mut self, pattern: &Pattern, expected: &Ty, env: &mut TypeEnv,
     ) -> Result<(TPattern, Subst, SkolemMap), DiagnosticKind> {
         match pattern {
-            Pattern::Var(name) => {
+            // (A variable of the parser's match lowering is a variable; the
+            // patterns it stands for are checked where the lowered
+            // right-hand side re-matches them.)
+            Pattern::Var(name) | Pattern::Lowered { binder: name, .. } => {
                 // Rank-2: if expected type is forall-quantified, bind as polymorphic scheme
                 let scheme = Self::forall_to_scheme(expected);
                 env.insert(name.clone(), scheme);
@@ -3450,52 +2749,42 @@ impl Checker {
             tbranches.push(TCaseBranch { pattern: tp, guards: tguards, body: tb });
         }
 
-        // Check exhaustiveness of case patterns
+        // Coverage of the alternatives, as the program wrote them
+        // (`written_rows`).
         let case_patterns: Vec<&Pattern> = branches.iter()
             .map(|b| &b.pattern)
             .collect();
         let resolved_scrut_ty = scrut_ty.apply_subst(&subst);
+        let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
+        let what = format!("case expression in '{}'", fn_name);
+        let ctx = format!("definition of '{}'", fn_name);
+        // At the `case`: the marked expression being inferred (for a case
+        // the compiler wrote, the construct it stands for — a lambda over
+        // a pattern is marked at its backslash).
+        let at = self.arising_at;
         // A case without alternatives has no pattern to read a constructor
         // set from: its coverage is a property of the scrutinee's TYPE
         // alone (`empty_case_witnesses`). A type inference has not fixed
         // yet is judged once the enclosing binding is solved.
-        let missing = if !written_empty {
-            self.check_exhaustiveness(&case_patterns, Some(&resolved_scrut_ty))
+        let rejected = if !written_empty {
+            let rows = written_rows(branches.iter().map(|b| std::slice::from_ref(&b.pattern)));
+            self.report_coverage(&what, ctx, &rows, &[Some(resolved_scrut_ty.clone())], at)
         } else if matches!(type_head(&resolved_scrut_ty), Ty::Var(_)) {
             self.empty_cases.push((resolved_scrut_ty.clone(), self.arising_at));
-            Vec::new()
+            false
         } else {
-            self.empty_case_witnesses(&resolved_scrut_ty)
-        };
-        if !missing.is_empty() {
-            let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
-            let kind = DiagnosticKind::NonExhaustive(format!(
-                "case expression in '{}': missing patterns for {}",
-                fn_name, missing.join(", ")
-            ));
-            let ctx = format!("definition of '{}'", fn_name);
-            // At the `case`: the marked expression being inferred (for a
-            // case the compiler wrote, the construct it stands for — a
-            // lambda over a pattern is marked at its backslash).
-            match self.arising_at {
-                Some(at) => self.push_error_span(kind, ctx, at),
-                None => self.push_error_ctx(kind, ctx),
+            let missing = self.empty_case_witnesses(&resolved_scrut_ty);
+            if !missing.is_empty() {
+                self.report_missing_patterns(&what, ctx, &missing, at);
             }
-        } else {
-            let fn_name = self.current_fn.clone().unwrap_or_else(|| "<expr>".into());
-            let warn_rows: Vec<Vec<PatCell<'_>>> = case_patterns.iter()
-                .map(|p| vec![PatCell::P(p)])
-                .collect();
-            self.warn_literal_fallthrough(
-                &format!("the case expression in '{}'", fn_name), &fn_name,
-                &warn_rows, &[Some(resolved_scrut_ty.clone())], self.arising_at);
-        }
+            !missing.is_empty()
+        };
 
         // Every case that leaves the checker is total (the invariant
         // `lower_match_failures` states): one that is not proven so gets
         // the alternative that fails. A rejected case needs none, and a
         // case without alternatives gets its own (`lower_match_failures`).
-        if missing.is_empty()
+        if !rejected
             && !written_empty
             && !self.case_is_proven_total(&case_patterns, &tbranches, &resolved_scrut_ty)
         {
@@ -3510,7 +2799,7 @@ impl Checker {
     }
 
     /// Is every value of `scrut_ty` matched by an alternative that then
-    /// yields a result? The `Prove` posture of the coverage matrix over
+    /// yields a result? The proving posture of the coverage matrix over
     /// the alternatives that cannot fall through: one without guards, or
     /// one whose guard chain holds a guard that is always true
     /// (`guard_always_holds`). An alternative whose guards may all fail
@@ -3529,11 +2818,11 @@ impl Checker {
         tbranches: &[TCaseBranch],
         scrut_ty: &Ty,
     ) -> bool {
-        let rows: Vec<Vec<PatCell<'_>>> = patterns.iter().zip(tbranches)
+        let rows: Vec<Vec<&Pattern>> = patterns.iter().zip(tbranches)
             .filter(|(_, b)| b.guards.is_empty() || b.guards.iter().any(|g| guard_always_holds(&g.condition)))
-            .map(|(p, _)| vec![PatCell::P(p)])
+            .map(|(p, _)| vec![*p])
             .collect();
-        self.missing_witnesses(&rows, &[Some(scrut_ty.clone())], 1, Posture::Prove).is_empty()
+        self.proven_total(&rows, &[Some(scrut_ty.clone())])
     }
 
     /// The deviation note for a branch body that failed against an

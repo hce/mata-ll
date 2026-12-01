@@ -44,6 +44,48 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **The coverage check sees every match the program writes, and names
+  what is missing as GHC does** (review ids U19, U18, U20; Q94, Q100,
+  Q102). *Matches with pattern guards are checked.* `f (Just x) | Just y
+  <- Just x = y` compiled, and `f Nothing` raised "Non-exhaustive
+  patterns in f" at run time; so did the `case` twin, an instance method,
+  an equation with a `let` guard, and a case alternative with guards
+  under its own `where` block. GHC warns `Nothing` for each; the
+  boolean-guard twin was already rejected. The parser lowers such a group
+  to one row over fresh variables before the checker reads it, and the
+  check saw that row — all variables, so complete. The variables now
+  carry the patterns they stand for (`Pattern::Lowered`), and the check
+  judges the rows as written. A row counts as covering what its patterns
+  match whatever its guards are, the rule boolean guards already had.
+  *The list is the same on every run.* For `data C = C1 | … | C8` and `f
+  C1 = 1`, three compiles named `C2, C3, C4, C5`, `C3, C4, C6, C7` and
+  `C7, C4, C8, C2`: a type's constructors were read off the constructor
+  table, a hash map. They are read in declaration order, and `Maybe` and
+  the list are registered in the order base declares them (`Nothing`
+  before `Just`, `[]` before `:`). *The list is GHC's.* Whether a match is
+  incomplete is still the coverage matrix's answer; what the diagnostic
+  lists is computed by the method of GHC's checker
+  (`typechecker/coverage.rs`), which gives GHC's selection and order — `(False, _)` before `(True, (Just _))`, the
+  first four patterns and then `...` — and written by GHC's rules: `[_,
+  _]` and `(_:_)` where it was `(_ : (_ : []))`; `_ Pair _` for a
+  constructor declared in backticks where it was `Pair _ _`, and `_ :+:
+  _` unparenthesised at the top; `(Just _) (Right _)` for two arguments
+  where it was `Just _ Right _`; `Rect _ p _ where p is not one of {0}`
+  in the literal warning where it was `Rect _ (not one of 0) _`; a case
+  without alternatives at `Bool`, a list, a tuple and `()` names their
+  constructors (`False, True`) where it said `_`. A match rejected for a
+  constructor that also matches literals lists GHC's complete list
+  (`Nothing, Just p where p is not one of {1}`). 144 lists are pinned
+  against GHC 9.14's, string for string. *A GADT's index reaches nested
+  patterns.* A complete match on a `Maybe (G Int)` or a `[G Bool]` was
+  rejected for a constructor of another index (`Just (GB _)`), which GHC
+  does not ask for: a field's type is now its declared type under the
+  type of the value it belongs to. Programs that compiled and are now
+  rejected are the pattern-guard groups above that leave a constructor
+  out; what differs from GHC's list — guards, strings, local functions —
+  is in HASKDIFF.md, "Incomplete matches". (Cases
+  `coverage_written_matches`; compile_errors "W88".)
+
 - **An IO action is a value, and a bound name is in scope only where
   Haskell puts it** (three miscompiles; review ids Q41, Q125, Q15, Q63).
   *Bind hands its continuation the action's result.* `pure (greet "a")
