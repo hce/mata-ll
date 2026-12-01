@@ -348,6 +348,16 @@ mll_test!(local_guard_fallthrough, "local_guard_fallthrough.mll");
 // every kind of group compile and evaluate as under GHC.
 mll_test!(local_function_coverage, "local_function_coverage.mll");
 mll_test!(where_fn_in_pattern_guard, "where_fn_in_pattern_guard.mll");
+// Q88/Q67: every block is the same block laid out or in explicit braces;
+// an empty `let` group; Q93: backtick type operators; U13: a forall
+// binder's kind is inferred and its context is the signature's; `import M
+// qualified`; Q96: `C {}` for a constructor without field names.
+mll_test!(explicit_layout_blocks, "explicit_layout_blocks.mll");
+mll_test!(layout_empty_let_group, "layout_empty_let_group.mll");
+mll_test!(backtick_type_operators, "backtick_type_operators.mll");
+mll_test!(forall_binder_kinds, "forall_binder_kinds.mll");
+mll_test!(import_qualified_post, "import_qualified_post.mll");
+mll_test!(record_braces_without_fields, "record_braces_without_fields.mll");
 mll_test!(gadt_pattern_guards, "gadt_pattern_guards.mll");
 mll_test!(coverage_written_matches, "coverage_written_matches.mll");
 mll_test!(gadt_case_refinement, "gadt_case_refinement.mll");

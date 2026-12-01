@@ -1931,9 +1931,8 @@ impl Checker {
                 ld.name, ld.name
             )));
         }
-        if let Type::Constrained { constraints, ty } = sig.unspanned()
-            && !constraints.is_empty()
-        {
+        let (constraints, ty) = sig.signature_context();
+        if !constraints.is_empty() {
             let ctx: Vec<String> = constraints
                 .iter()
                 .map(|c| format!("{} {}", c.class_name, paren_ty(&self.ast_type_to_ty(&c.type_arg))))
@@ -2743,46 +2742,10 @@ impl Checker {
                 if !self.constructors.contains_key(constructor) {
                     return Err(self.unbound_constructor(constructor));
                 }
-
-                // The CONSTRUCTOR's own fields in declaration order (see
-                // `records.rs`: a field's position belongs to a
-                // constructor, not to the field's name).
-                let con_key = constructor.to_string();
-                let field_order: Vec<(String, usize)> = self
-                    .con_record_fields
-                    .get(&con_key)
-                    .map(|names| names.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect())
-                    .unwrap_or_default();
-
-                // Build positional arguments in declaration order
-                let num_fields = field_order.len();
-                let mut ordered_args: Vec<Option<&Expr>> = vec![None; num_fields];
-                for (name, val) in fields {
-                    let pos = field_order.iter().position(|(n, _)| n == name);
-                    match pos {
-                        Some(i) => ordered_args[i] = Some(val),
-                        None => return Err(DiagnosticKind::Other(format!(
-                            "Unknown field '{}' for constructor '{}'",
-                            self.source_name(name), constructor
-                        ))),
-                    }
-                }
-
-                // Check all fields are provided
-                for (i, arg) in ordered_args.iter().enumerate() {
-                    if arg.is_none() {
-                        return Err(DiagnosticKind::Other(format!(
-                            "Missing field '{}' in constructor '{}'",
-                            field_order[i].0, constructor
-                        )));
-                    }
-                }
-
-                // Desugar to App(App(Con(name), arg1), arg2) ...
-                let desugared = ordered_args.iter().fold(
-                    Expr::Con(constructor.clone()),
-                    |acc, arg| Expr::App(Box::new(acc), Box::new(arg.unwrap().clone())),
-                );
+                let desugared = match self.con_record_fields.get(constructor).cloned() {
+                    Some(names) => self.record_construction(constructor, &names, fields)?,
+                    None => self.fieldless_construction(constructor, fields)?,
+                };
                 self.infer_expr(&desugared, env)
             }
             Expr::RecordUpdate { expr, updates } => self.record_update(expr, updates, env),

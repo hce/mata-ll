@@ -699,6 +699,11 @@ pub struct Checker {
     /// position per field NAME, which this replaced, was right only for
     /// the constructor it happened to be written for last.
     pub(super) con_record_fields: HashMap<String, Vec<String>>,
+    /// The strictness flags of each constructor's components, in
+    /// declaration order (`ast::Constructor::strict`) — only for the
+    /// constructors that have a strict one. Read where a construction may
+    /// leave components out (`fieldless_construction`).
+    pub(super) con_strict_fields: HashMap<String, Vec<bool>>,
     /// The constructors of each data type and newtype this module set
     /// declares, in declaration order.
     pub(super) type_cons: HashMap<String, Vec<String>>,
@@ -1027,6 +1032,7 @@ impl Checker {
             checked_instance_heads: HashSet::new(),
             record_fields: HashMap::new(),
             con_record_fields: HashMap::new(),
+            con_strict_fields: HashMap::new(),
             type_cons: HashMap::new(),
             luadict_types: HashSet::new(),
             luadict_record_keys: HashMap::new(),
@@ -1697,12 +1703,20 @@ impl Checker {
     /// constraints can be re-expressed over the freshened variables its
     /// caller-visible scheme actually uses.
     fn freshen_sig_type_mapped(&mut self, ty: &Ty) -> (Ty, HashMap<String, String>) {
-        // Strip forall and bind scope variables as rigid
+        // Strip forall and bind scope variables as rigid. A variable the
+        // signature binds with a written quantifier is renamed like one it
+        // binds implicitly, and the renaming says so: the signature's
+        // context is written over the same names (`forall a. Show a => …`)
+        // and is re-expressed through it. (The innermost binder of a name
+        // is the one the context and the body see.)
         let inner = match ty {
             Ty::Forall(v, inner) => {
                 let fresh = self.fresh_tyvar(&v.name);
+                let fresh_name = fresh.name.clone();
                 let subst = Subst::singleton(v.clone(), Ty::Var(fresh));
-                return self.freshen_sig_type_mapped(&inner.apply_subst(&subst));
+                let (ty, mut renames) = self.freshen_sig_type_mapped(&inner.apply_subst(&subst));
+                renames.entry(v.name.clone()).or_insert(fresh_name);
+                return (ty, renames);
             }
             other => other,
         };
@@ -2391,19 +2405,8 @@ impl Checker {
     /// that happens to share a header name but does not reach the result is
     /// existential all the same.
     fn analyze_gadt_signature(&mut self, gadt_ty: &Type) -> (Vec<Constraint>, Vec<Ty>, Ty, Vec<TyVar>) {
-        let mut core = gadt_ty;
-        let mut constraints: Vec<Constraint> = Vec::new();
-        loop {
-            match core {
-                Type::Forall { inner, .. } => core = inner,
-                Type::Paren(inner) | Type::Spanned(_, inner) => core = inner,
-                Type::Constrained { constraints: cs, ty } => {
-                    constraints.extend(cs.iter().cloned());
-                    core = ty;
-                }
-                _ => break,
-            }
-        }
+        let (constraints, core) = gadt_ty.signature_context();
+        let constraints: Vec<Constraint> = constraints.into_iter().cloned().collect();
         let full_ty = self.ast_type_to_ty(core);
         let mut args = Vec::new();
         let mut cur = full_ty;
@@ -2559,6 +2562,9 @@ impl Checker {
                 existential_constraints: ex_constraints,
             });
             self.env.insert(con_key, Scheme { vars: all_scheme_vars, mult_vars: vec![], ty: con_type });
+            if con.strict.iter().any(|s| *s) {
+                self.con_strict_fields.insert(con.name.clone(), con.strict.clone());
+            }
 
             // Register record field accessors
             if let ConstructorFields::Named(fields) = &con.fields {
@@ -3323,7 +3329,8 @@ impl Checker {
                     ffi_info.insert(name.clone(), info);
                 }
                 // Extract typeclass constraints before ast_type_to_ty discards them
-                if let Type::Constrained { constraints, .. } = ty.unspanned() {
+                {
+                    let (constraints, _) = ty.signature_context();
                     let declared: Vec<(String, Ty)> = constraints.iter()
                         .map(|c| (c.class_name.clone(), self.ast_type_to_ty(&c.type_arg)))
                         .collect();
@@ -3851,13 +3858,8 @@ impl Checker {
                     // which has no Lua representation. Reject it here where the
                     // declared context is visible (the resolved type has the
                     // context stripped). Peel a leading forall/parens first.
-                    let mut ctx_ty = ty;
-                    while let Type::Forall { inner, .. } | Type::Paren(inner) | Type::Spanned(_, inner) = ctx_ty {
-                        ctx_ty = inner;
-                    }
-                    if let Type::Constrained { constraints, .. } = ctx_ty
-                        && !constraints.is_empty()
-                    {
+                    let (constraints, _) = ty.signature_context();
+                    if !constraints.is_empty() {
                         constrained_exports.push(name.clone());
                         self.push_error_ctx(
                             DiagnosticKind::Other(format!(

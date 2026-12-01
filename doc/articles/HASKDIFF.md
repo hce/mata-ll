@@ -309,10 +309,12 @@ helper generalizes over `s` exactly as GHC's does and serves under
 ## A qualified import requires `as`
 
 mata-ll reads every import declaration of Haskell 2010 §5.3 — `import
-[qualified] Module [as M] [hiding] [(items)]` — with one exception:
-`import qualified Module` needs its alias (`import qualified Module as
-M`, used as `M.foo`); in Haskell the `as` is optional and the module's
-own name qualifies. The alias and the item list are independent of
+[qualified] Module [as M] [hiding] [(items)]`, and GHC's `import Module
+qualified …` with `qualified` after the module name (ImportQualifiedPost,
+part of its default language) — with one exception: `import qualified
+Module` needs its alias (`import qualified Module as M`, used as
+`M.foo`); in Haskell the `as` is optional and the module's own name
+qualifies. The alias and the item list are independent of
 `qualified` and of each other: `import qualified Data.Map as M (insert,
 Map)` and `import qualified M as X hiding (f)` restrict what the alias
 names, and `import Module as M` (with or without a list) brings the
@@ -494,7 +496,7 @@ is shown as `(:+) 1 2` and `(:+) {re = 1, im = 2}`. What differs:
   level) is reported as a signature without a definition, where GHC
   says "Invalid data constructor in type signature".
 
-## Records: as in GHC, with five gaps
+## Records: as in GHC, with four gaps
 
 A field is a component of a constructor, and every record construct is
 the positional form of the constructor it is used with (Haskell 2010
@@ -521,12 +523,17 @@ default language rejects it (RecordWildCards). What differs:
   the field's name is in scope unqualified: `import M (P(P))` followed
   by `P { px = a }` is accepted, where GHC says `px` is not in scope.
   (A record update's labels are looked up in scope, as in GHC.)
-- A record construction that leaves a field out is an error ("Missing
-  field"), where GHC warns and leaves the field undefined; so `C {}` as
-  an EXPRESSION is accepted only for a constructor without fields.
-- The field list of a record declaration, construction or update may
-  end in a comma (`P { px = 1, py = 2, }`), which GHC rejects. A record
-  pattern's may not.
+- A record construction that leaves a NAMED field out is an error
+  ("Missing field"), where GHC warns and leaves the field undefined
+  (and rejects only a missing strict field). For a constructor declared
+  without field names there is nothing to name, and `C {}` is GHC's:
+  the constructor applied to all its components, each undefined — a
+  value (`case Just {} of Just _ -> 1` is 1), with the warning "Fields
+  of 'Just' not initialised" (GHC's -Wmissing-fields), whose components
+  raise "Missing field in record construction" when used (GHC's text,
+  without its source span and without the space GHC leaves for the
+  field name); a strict component cannot be left out ("Constructor 'S'
+  does not have the required strict field(s)", as in GHC).
 - The constructors of built-in syntax take no record braces: `[] {}`,
   `() {}` and `(,) {}` are parse errors (`(:) {}` and `Just {}` are
   fine).
@@ -1017,10 +1024,15 @@ a :+: b = L1 a | R1 b`, `data (f :*: g) p = …`, `type a :-> b = a ->
 b`, `newtype a :~> b = Nat (a -> b)`) — and in use (`f :+: g`, or
 the prefix `(:+:) f g`), grouping by the fixity declared for the type the operator names in the
 using module's scope (as for value operators, with the same error for
-two operators of one precedence that do not chain). This exists chiefly for the generic
-representation combinators (`:+:`, `:*:`). Non-`:` type operators (a
-`TypeOperators`-style `data a + b`) are not supported, and a class is
-declared in prefix form.
+two operators of one precedence that do not chain). So is a name in
+backticks, as in GHC: a type constructor (``Int `Either` Bool``,
+``a `M.Map` b``) or a type variable (``a `f` b``), in use and in the
+head of a `data` or `type` declaration (``data a `Pair` b = …``), with
+the fixity declared for the name (``infixr 5 `Pair` ``; a variable has
+the default, infixl 9). This exists chiefly for the generic
+representation combinators (`:+:`, `:*:`). Non-`:` symbolic type
+operators (a `TypeOperators`-style `data a + b`) are not supported, and
+a class is declared in prefix form.
 
 ## Strictness annotations: `~p`, `!p` and `!T` as in GHC; `UNPACK` and `StrictData` are not
 
@@ -1162,7 +1174,7 @@ type without constructors has no Lua form. Four things differ:
 `\case` (GHC's LambdaCase, not in its default language) is not part of
 the language, so there is no `\case {}`.
 
-## Operators cannot begin with `@`; `do`/`where` have no explicit-brace layout
+## Operators cannot begin with `@`
 
 Two small syntactic gaps against Haskell 2010's grammar:
 
@@ -1175,16 +1187,6 @@ Two small syntactic gaps against Haskell 2010's grammar:
   token level for very little gain — `@`-headed operators are rare even
   in GHC code.
 
-- Explicit braces are supported for `case … of { p1 -> e1; p2 | g ->
-  e2 }` (guards, empty alternatives and the alternative-less `{}`
-  included) but not for `do { a; b }`, `let { … }` or `where { … }` —
-  the `where` of a function or of a case alternative, and the body of a
-  class or instance (`instance C T where {}` is `instance C T`); those
-  blocks are opened by indentation only. The `;` itself is not part of
-  the gap: it separates the items of every implicit block, as in GHC
-  (`let a = 1; b = 2 in …`, `do a; b`, `case m of Nothing -> 0; Just n
-  -> n`), and belongs to the innermost one.
-
 - There is no multi-way `if` (`if | c1 -> e1 | c2 -> e2`, GHC's
   MultiWayIf, not in its default language) and, as said above, no
   `\case`: write a guarded `case () of _ | c1 -> e1 | c2 -> e2` and `\x
@@ -1192,7 +1194,15 @@ Two small syntactic gaps against Haskell 2010's grammar:
   Haskell 2010's and are supported in full (SPEC.md, "Case
   expressions").
 
-All three are loud (a parse error at the exact token), not silent deviations.
+Both are loud (a parse error at the exact token), not silent deviations.
+
+Layout itself is Haskell 2010 §10.3 without a gap: every block — after
+`where` (of a function, a case alternative, a class, an instance, a
+GADT, a type family, the module), `let`, `do` and `of` — may be laid
+out or written with `{`, `;` and `}`, the two forms nest in either
+direction, and a written `;` separates the items of the innermost open
+block, laid out or not (`let a = 1; b = 2 in …`, `do a; b`, `case m of
+Nothing -> 0; Just n -> n`).
 
 Every other symbol character heads an operator as in GHC, the
 backslash included: `\\`, `/\`, `\/` are operator names, and a lambda's

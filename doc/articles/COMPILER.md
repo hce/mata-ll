@@ -50,7 +50,8 @@ Two ordering facts that are easy to get wrong and matter:
   items it is reading (the module's declarations, a class/instance body,
   a GADT's constructors, a type family's equations, a `where`/`let`
   group, a `do` block, a `case`'s alternatives) or none (the module
-  header, an explicit `case … of { … }`). Its token access (`peek`,
+  header, and the inside of any `{ … }` — a block written with explicit
+  braces as much as a record's). Its token access (`peek`,
   `advance`, `at`, `expect`, `nth`) reads a mark indented PAST the block's
   column as whitespace (Haskell 2010 §10.3's continuation case), so no
   parse site knows that a construct may span lines; `advance` on a `{`
@@ -61,8 +62,9 @@ Two ordering facts that are easy to get wrong and matter:
   loops read them (`skip_separators`, `at_block_end`), and the `}` stays
   in the stream for the enclosing context, which reads it as its own
   continuation, separator or closer — the report's `L` re-reading `<n>`
-  against the outer context. Every block construct parses its items
-  under `in_layout(Layout::Block(col), …)`, which restores the enclosing
+  against the outer context. A laid-out block's items are parsed
+  under `in_layout(Layout::Block(col), …)` (one place: `block_items`),
+  which restores the enclosing
   context on success and failure alike, and a `Checkpoint` carries the
   context so a failed speculative parse never leaves an inner block's
   column in force. A line whose first token no item of the block can
@@ -103,10 +105,51 @@ Two ordering facts that are easy to get wrong and matter:
   one operator), which cost `O.<+>`, `` `O.plus` `` and the alias that
   shares a constructor's name.
 
+- **There is one block, delimited three ways.** §10.3 defines layout
+  as the insertion of `{`, `;` and `}`, so a block written with those
+  tokens and a laid-out one are the same production, and the parser
+  has one reader for it. `Parser::open_block`, called after a layout
+  keyword (`where`, `let`, `do`, `of`), answers how the block is
+  delimited — `Block::Braces` (the next token is `{`, on this line or a
+  later one at any column; it is consumed, and `advance` makes the
+  context `Explicit` until the matching `}`), `Block::Implicit(col)`
+  (the column of the next token) or `Block::Empty` — and
+  `Parser::block_items` reads the items of all three with ONE loop
+  (`block_loop`) and the construct's item reader, a closure that reads
+  one item and says whether there was one: separators
+  (`skip_separators`), an item, then a separator or the end. The
+  delimitations differ only in what the end is. A laid-out block ends
+  at a line indented less, at the end of the file, and by the
+  parse-error(t) rule — a token no item begins with (the closure's
+  `Ok(false)`), a closer of an enclosing construct (`at_block_closer`),
+  or any token that follows a complete item without a separator; the
+  token is left for the enclosing construct. An explicit block ends at
+  its `}` and nowhere else (`close_braces`: anything else there is
+  "parse error on input", with a note naming the `{`; the end of the
+  file is GHC's "possibly incorrect indentation or mismatched
+  brackets"). Eight constructs go through `block_items` — a GADT's
+  constructors, class and instance bodies (`open_body_block`), a
+  family's equations, the local declarations of `where`/`let` (one
+  reader for a function's `where`, an alternative's, a let-expression,
+  a do-`let`, a guard's and a comprehension's `let`), `case`, `do`, and
+  the module's body in braces; the laid-out module calls `block_loop`
+  itself, because it alone recovers from a failed item and reads on
+  (in braces no line stands at a known column, so there the first
+  error is the report). Until 2026-12 these were nine hand-written
+  loops — eight laid-out ones and the braces of `case`, the only
+  explicit form there was — and no loop
+  asked for a separator after an item — `where a +++ b = a + b infixl 6
+  +++` read two items. Nesting needs no rule of its own: the context
+  is a single value that `advance` suspends at `{` and `in_layout`
+  restores, so a laid-out block inside braces has whatever column its
+  first item has (§10.3's context 0), and braces inside a laid-out
+  block hide every line start up to their `}`.
+
 - **A block may be empty, and a body may be absent.** `open_block`
-  returns no column when the token after a layout keyword is not
+  answers `Block::Empty` when the token after a layout keyword is not
   indented past the enclosing block — §10.3's `{}` — and every block
-  construct takes that as "no items". Three productions rest on it
+  construct takes that as "no items" (a `let` group included: `let in
+  e`, and a do-`let` followed by the block's next line, bind nothing). Three productions rest on it
   (2026-11): the body of a class or instance is the block after `where`
   *if there is one* (`Parser::open_body_block`; `instance C T`,
   `instance C T where` and `where` on its own line are one declaration,
@@ -114,9 +157,7 @@ Two ordering facts that are easy to get wrong and matter:
   the reason); a data declaration reads constructors only after an `=`
   (`data Void` has an empty `constructors` list, which `data V where`
   already produced); and a `case` keeps whatever alternatives its block
-  holds, none included. The alternatives of a layout block and of an
-  explicit `{ … }` are read by one function (`parse_case_alt`) — they
-  were two loops, and the braced one knew no guards. A syntax error on a
+  holds, none included. A syntax error on a
   line that follows a line-ending `case … of` gets a note saying that
   the case is empty and why (`empty_case_note`), since the token GHC and
   mata-ll both stop at (`->`) says nothing about indentation.
@@ -195,14 +236,12 @@ Two ordering facts that are easy to get wrong and matter:
   (`where_binds_stmts`).
 
 - **A written `;` is the layout `;`.** §10.3 only adds tokens, so a `;`
-  in the source separates the items of the implicit block it stands in.
-  `Parser::at_separator` answers yes for a line-start mark at the
-  block's column and for `Token::Semicolon` under `Layout::Block`, and
-  `skip_separators` — the first thing every block loop does — consumes
-  either; no loop has a `;` case of its own (the `let`/`where` loop had
-  one, and it was the only block that took the token). Under
-  `Layout::Explicit` the answer is no, and the braced `case` reads its
-  own separators. The `;` goes to the INNERMOST block, which is GHC's
+  in the source separates the items of the block it stands in.
+  `Parser::at_separator` answers yes for a line-start mark at an
+  implicit block's column and for `Token::Semicolon` under any context
+  — inside braces the written `;` is the only separator there is — and
+  `skip_separators`, the first thing the block loop does, consumes
+  either. The `;` goes to the INNERMOST block, which is GHC's
   reading and surprises in one-line code (`case x of { 1 -> do a; _ ->
   b }`): `skip_separators` records each written `;` an inner block took
   (`Parser::block_semicolons`), and a syntax error later on that line
@@ -347,8 +386,18 @@ Two ordering facts that are easy to get wrong and matter:
   order; a newtype's record constructor included), read through
   `field_position(con, field)`, and the four record constructs are the
   Report's translations over it (§3.15, §3.17.2):
-  - *Construction* `C { f = e }` → `C e1 … ek` (`Expr::RecordCon` in
-    `infer.rs`).
+  - *Construction* `C { f = e }` → `C e1 … ek` (`record_construction`,
+    called for `Expr::RecordCon` in `infer.rs`; every field has to be
+    given). A constructor declared WITHOUT field names has one such
+    form, `C {}`, and §3.15.2 gives it the same reading: `C` applied
+    to all its components, each one not mentioned undefined
+    (`fieldless_construction`: the saturated application to `error
+    "Missing field in record construction"` thunks —
+    `ast::MISSING_FIELD_FAILURE`, GHC's text — with GHC's
+    -Wmissing-fields warning; a strict component, read from
+    `con_strict_fields`, is GHC's "does not have the required strict
+    field(s)"). It is a value of the constructor's type; it was the
+    bare constructor, a function, for any arity above zero.
   - *Pattern* `C { f = p }` → `C p1 … pk`, `_` for every field not
     named, so `C {}` is `C _ … _` for any constructor
     (`record_pattern`). The parser reads the form as one alternative of
@@ -650,6 +699,31 @@ superclasses first. The parameters nothing constrained are remembered
 — a signature or an instance head using it at another kind — is a
 program GHC2021 accepts, and the diagnostic says so
 (`defaulted_kind_note`).
+
+A type VARIABLE has the kind its uses give it, within its scope
+(`KindCtx::vars`: a fresh kind variable at the first use, `Type` by
+default when nothing decides). A `forall` is a scope, not a use: the
+binder's variable starts from a kind variable of its own, the body is
+walked, and the enclosing binding of the name — an outer `forall`'s, the
+class variable's, a data parameter's — is back in force behind it
+(`infer_type_kind`, the `Type::Forall` arm). So `forall f a. Functor f
+=> f a -> f a` gives `f : Type -> Type`, and `forall f. (forall f. f ->
+f) -> f Int` has two variables `f` of two kinds. (Until 2026-12 the
+binder unified its variable with `Type` — the rule of the one binder
+the language was designed around, the scope variable of `forall s. … ->
+LuaIO s a` — and every higher-kinded `forall` was a kind error.)
+
+A signature's CONTEXT is read by one function, `ast::Type::
+signature_context`: a signature is `[forall vars.] [context =>] type`,
+either part written or not, and the function peels quantifiers,
+parentheses and position markers to the context(s) of that prefix. A
+function's signature (`fn_contexts`), a local binding's (which may
+carry none: `LocalSigConstrained`), a class method's own context, a
+GADT constructor's and an export's all call it; the first two looked
+at the top of the type only, so `sh :: forall a. Show a => a -> String`
+lost its context. `freshen_sig_type_mapped` reports the renaming of a
+quantified variable with that of the implicit ones, since the context
+is written over the same names.
 
 ### Module checking is multi-pass (`check_module`, `typechecker/mod.rs`)
 Order matters because later passes depend on earlier registrations:
@@ -2567,7 +2641,9 @@ apart is done entirely in `modules.rs`, before the merge
   `parser.rs` returns every infix expression as a flat chain
   (`Expr::OpChain`: operands, operators and prefix minuses in source
   order; `Expr::Section`; `Pattern::OpChain` for the constructor
-  operators of a pattern; `Type::OpChain` for `:`-operators in types).
+  operators of a pattern; `Type::OpChain` for the operators of a type:
+  `:`-operators and names in backticks, ``a `Either` b``, which
+  `parse_type_op` reads through `backtick_type_operator`).
   A `-` is read only there, as a chain operand's prefix minus
   (`parse_chain_operand`): Haskell has no negative literal, so `-N` is
   never an argument atom — `f -1` is `f - 1`, `x -3` is `x - 3`, and a
@@ -2611,7 +2687,11 @@ apart is done entirely in `modules.rs`, before the merge
   a chain of (`fixity::Chain`: `Expr`, `Pattern`, `Type`), so the three
   kinds of chain share the grouping and its conflict diagnostics: a
   pattern chain's nodes are `Pattern::Constructor`, a type chain's type
-  applications. The pattern parser (`parse_pattern_inner`) takes the
+  applications (of the type the operator names in scope, under that
+  type's fixity; of the variable, under the default fixity, when the
+  operator is a type variable in backticks — `fixity::is_type_variable`;
+  the head is marked with the operator's position, where an unknown
+  type is reported). The pattern parser (`parse_pattern_inner`) takes the
   constructor operators (`conop_here`) into the chain and leaves every
   other operator to its caller — at a declaration head that operator is
   the one being defined (`parse_lhs_inner`), and each constructor

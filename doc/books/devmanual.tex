@@ -242,16 +242,33 @@ the enclosing context to read in turn.  A block whose next line begins with a
 token no item can start with closes there (the parse-error(t) rule), and the
 token belongs to the enclosing construct.
 
+There is one block, delimited three ways.  \S10.3 defines the layout rule as
+the insertion of \texttt{\{}, \texttt{;} and \texttt{\}}, so a block
+written with those tokens is the block the rule would have made.
+\texttt{open\_block}, called after a layout keyword, says how the block is
+delimited --- \texttt{Block::Braces} (the next token is a \texttt{\{}, which
+it consumes; \texttt{advance} suspends the layout context until the matching
+\texttt{\}}), \texttt{Block::Implicit(col)} or \texttt{Block::Empty} --- and
+\texttt{block\_items} reads the items of all three with one loop
+(\texttt{block\_loop}) and the construct's item reader: separators, an item,
+then a separator or the end of the block.  A laid-out block ends at a line
+indented less and by the parse-error(t) rule (a token no item begins with, a
+closer of an enclosing construct, a token that follows an item without a
+separator); an explicit block ends at its \texttt{\}} and nowhere else
+(\texttt{close\_braces}).  A GADT's constructors, class and instance bodies,
+a family's equations, every \texttt{where} and \texttt{let} group,
+\texttt{case}, \texttt{do} and the module's body in braces go through
+\texttt{block\_items}; the laid-out module calls \texttt{block\_loop} itself,
+because it alone resumes after a failed item.
+
 A block may be empty wherever the grammar lets it: \texttt{open\_block}
-returns no column when the token after the layout keyword is not indented
-past the enclosing block (\S10.3 inserts \texttt{\{\}}).  The body of a class
+answers \texttt{Block::Empty} when the token after the layout keyword is not
+indented past the enclosing block (\S10.3 inserts \texttt{\{\}}).  The body of a class
 or instance is ``the block after \texttt{where}, if there is one''
 (\texttt{open\_body\_block}), so \texttt{instance C T}, \texttt{instance C T
 where} and a \texttt{where} with members are one production; a data
 declaration reads its constructors only after an \texttt{=}; and a
 \texttt{case} keeps whatever alternatives its block holds, none included.
-The alternatives of the layout block and of an explicit \texttt{\{ \ldots
-\}} are read by one function (\texttt{parse\_case\_alt}).
 
 A right-hand side is read by one function wherever it stands.  Haskell 2010
 gives a declaration (\S4.4.3) and a case alternative (\S3.13) the same

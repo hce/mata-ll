@@ -8060,16 +8060,16 @@ fn import_cycle_reported_as_chain() {
     );
 }
 
-/// F18: both documented syntactic gaps (HASKDIFF "Operators cannot begin
-/// with `@`…") fail LOUDLY at the exact token — they must never become
-/// silent misparses.
+/// F18: the documented syntactic gap (HASKDIFF "Operators cannot begin
+/// with `@`") fails LOUDLY at the exact token — it must never become a
+/// silent misparse. (The test's second half pinned the rejection of `do {
+/// a; b }`, which is Haskell 2010 and is accepted now: the accepted forms
+/// are the case explicit_layout_blocks.mll, the rejected ones
+/// `explicit_blocks_end_at_their_closing_brace` below.)
 #[test]
-fn at_operator_and_brace_do_fail_loudly() {
+fn at_operator_fails_loudly() {
     let source = "(@@) :: Int -> Int -> Int\nx @@ y = x + y\n\nmain :: IO ()\nmain = print (1 @@ 2)\n";
     expect_compile_error(source, &[], &["Parse error"]);
-
-    let source = "main :: IO ()\nmain = do { putStrLn \"a\"; putStrLn \"b\" }\n";
-    expect_compile_error(source, &[], &["Parse error", "parse error on input '{'", "not supported"]);
 }
 
 /// G7: the first-class-dict diagnosis is deferred to DCE reachability —
@@ -10176,8 +10176,10 @@ fn record_pattern_is_typed_as_its_positional_pattern() {
 
 /// `C { .. }` is GHC's RecordWildCards, which neither GHC's default
 /// language nor mata-ll has (GHC-37132: "Illegal `..' in record pattern");
-/// a field pattern list has no trailing comma, and a record pattern takes
-/// no second brace group.
+/// a field pattern list has no trailing comma (GHC: "parse error on input
+/// '}'" at 3:15), and a record pattern takes no second brace group (GHC-
+/// 08195: "Not a record constructor: P {px = a}" at 3:3, the pattern the
+/// group follows — Q98; it was "Expected '=', found '{'" at the brace).
 #[test]
 fn record_pattern_syntax_errors_are_located() {
     expect_compile_error(
@@ -10193,12 +10195,12 @@ fn record_pattern_syntax_errors_are_located() {
     expect_compile_error(
         "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = a, } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
         &[],
-        &["Expected field name, found '}'", "at 3:15"],
+        &["parse error on input '}'", "at 3:15", "the fields of a record pattern are separated by commas"],
     );
     expect_compile_error(
         "data P = P { px, py :: Int }\nf :: P -> Int\nf P { px = a } { py = b } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
         &[],
-        &["found '{'", "at 3:16"],
+        &["Not a record constructor: P {px = a}", "at 3:3", "ONE brace group"],
     );
     expect_compile_error(
         "data P = P { px, py :: Int }\nf :: P -> Int\nf P { 1 = a } = a\nmain :: IO ()\nmain = print (f (P 1 2))\n",
@@ -10361,25 +10363,27 @@ fn member_under_a_head_without_where_is_a_parse_error() {
     );
 }
 
-/// The explicit-brace body is the documented gap of every declaration
-/// block (HASKDIFF, "`do`/`where` have no explicit-brace layout"): GHC
-/// accepts `instance Tag Bool where {}`, mata-ll rejects both braced
-/// spellings at the brace, with the reason.
+/// The body of a class or instance in explicit braces is the body
+/// (Haskell 2010 §4.3.1, §4.3.2; it was the documented gap "`do`/`where`
+/// have no explicit-brace layout" and a parse error at the brace): GHC
+/// accepts each of these, and the empty braces are the empty body.
 #[test]
-fn braced_class_and_instance_bodies_fail_loudly() {
+fn braced_class_and_instance_bodies_are_the_bodies() {
     let class = "class Tag a where\n  tag :: a -> String\n  tag _ = \"default\"\n\n";
-    for body in ["{}", "{ tag _ = \"x\" }"] {
-        expect_compile_error(
-            &format!("{class}instance Tag Bool where {body}\n\nmain :: IO ()\nmain = putStrLn (tag True)\n"),
-            &[],
-            &["parse error on input '{'", "at 5:25", "by indentation only", "with or without `where`"],
+    for (body, expected) in [("{}", "default"), ("{ tag _ = \"x\" }", "x")] {
+        let source = format!(
+            "{class}instance Tag Bool where {body}\n\nmain :: IO ()\nmain = assert (tag True == \"{expected}\") \"braced instance body\"\n"
         );
+        let lua_code = compile(&source, Path::new("."), &[])
+            .unwrap_or_else(|e| panic!("a braced instance body compiles:\n{e}"))
+            .lua_code;
+        mlua::Lua::new().load(&lua_code).set_name("braced_instance").exec().expect("should run");
     }
-    expect_compile_error(
-        "class Tag a where { tag :: a -> String }\n\nmain :: IO ()\nmain = putStrLn \"x\"\n",
-        &[],
-        &["parse error on input '{'", "at 1:19", "by indentation only"],
-    );
+    let source = "class Tag a where { tag :: a -> String; tag _ = \"d\" }\n\ninstance Tag Bool\n\nmain :: IO ()\nmain = assert (tag True == \"d\") \"braced class body\"\n";
+    let lua_code = compile(source, Path::new("."), &[])
+        .unwrap_or_else(|e| panic!("a braced class body compiles:\n{e}"))
+        .lua_code;
+    mlua::Lua::new().load(&lua_code).set_name("braced_class").exec().expect("should run");
 }
 
 /// An instance that leaves out a method without a default is one instance
@@ -10722,7 +10726,10 @@ fn case_alternative_where_is_out_of_scope_in_other_alternatives() {
 /// `where` or `do` opened without braces inside a one-line case it
 /// continues THAT block, and the alternative meant to follow is read as
 /// its next binding or statement. GHC rejects each of these at the `->`;
-/// the note says how the `;` was read.
+/// the note says how the `;` was read. (In the third, the `do` block ends
+/// in front of the `_`, which no statement begins with, and the explicit
+/// block of the `case` reports it as every explicit block does: "parse
+/// error on input", GHC's words — it read "Expected '}', found '_'".)
 #[test]
 fn semicolon_after_an_inner_layout_block_continues_that_block() {
     let tail = "\nmain :: IO ()\nmain = print 1\n";
@@ -10740,7 +10747,7 @@ fn semicolon_after_an_inner_layout_block_continues_that_block() {
     expect_compile_error(
         &format!("f :: Int -> IO Int\nf x = case x of {{ 1 -> do return x; _ -> return 2 }}\n{tail}"),
         &[],
-        &["Expected '}', found '_'", "at 2:37", "the ';' at 2:35", note],
+        &["parse error on input '_'", "at 2:37", "the ';' at 2:35", note, "it ends at its '}' only"],
     );
 }
 
@@ -13646,4 +13653,423 @@ main = do
   print (f (Just v) + g (Just 2) + sum (h [Nothing, Just 3]))
 "#;
     compile(src, Path::new("."), &[]).expect("lambdas, pattern bindings, do-binds and generators are not under the check");
+}
+
+// ---------------------------------------------------------------------------
+// W91 — the parser accepts the Haskell GHC2021 accepts in these places and
+// rejects what it rejects: explicit braces and semicolons for every layout
+// block (Q88, Q67), backtick type operators (Q93), a `forall` over a
+// higher-kinded variable (U13), no trailing comma in record braces (Q95),
+// `C {}` for a constructor without field names (Q96), a second brace group
+// after a record pattern (Q98), `import M qualified`, a module header's
+// `where`.
+//
+// The accepted forms are the GHC-goldened cases explicit_layout_blocks.mll,
+// layout_empty_let_group.mll, backtick_type_operators.mll,
+// forall_binder_kinds.mll, import_qualified_post.mll and
+// record_braces_without_fields.mll. What follows is what GHC rejects — its
+// message and position (GHC 9.14.1, GHC2021) in the comment of each — and
+// the accepted forms no GHC twin can hold (a module body in braces: the twin
+// has a header of its own).
+// ---------------------------------------------------------------------------
+
+/// Compile `source` and run it; a failed `assert` in it fails the test.
+fn compile_and_run(source: &str, what: &str) {
+    let lua_code = compile(source, Path::new("."), &[])
+        .unwrap_or_else(|e| panic!("{what} compiles:\n{e}"))
+        .lua_code;
+    mlua::Lua::new()
+        .load(&lua_code)
+        .set_name(what)
+        .exec()
+        .unwrap_or_else(|e| panic!("{what} runs:\n{e}"));
+}
+
+/// An explicit block ends at its `}` and nowhere else: the tokens that end
+/// a laid-out block (the parse-error rule) are parse errors inside braces,
+/// as is the end of the file.
+#[test]
+fn explicit_blocks_end_at_their_closing_brace() {
+    let brace_note = "written with explicit braces";
+    // GHC-82311 "Empty 'do' block" at 2:8.
+    expect_compile_error(
+        "main :: IO ()\nmain = do {}\n",
+        &[],
+        &["Empty 'do' block", "at 2:8"],
+    );
+    // GHC: parse error on input ')' at 2:31.
+    expect_compile_error(
+        "main :: IO ()\nmain = (do { print 1; print 2 )\n",
+        &[],
+        &["parse error on input ')'", "at 2:31", brace_note, "the '{' at 2:12"],
+    );
+    // GHC: parse error on input ',' at 2:22.
+    expect_compile_error(
+        "main :: IO ()\nmain = do { print 1; , print 2 }\n",
+        &[],
+        &["parse error on input ','", "at 2:22", brace_note],
+    );
+    // GHC: parse error on input 'where' at 2:22.
+    expect_compile_error(
+        "main :: IO ()\nmain = do { print 1; where }\n",
+        &[],
+        &["parse error on input 'where'", "at 2:22", brace_note],
+    );
+    // GHC: parse error on input '}' at 2:25 (a `}` that closes nothing).
+    expect_compile_error(
+        "f :: Int -> Int\nf x = y where { y = x } }\n\nmain :: IO ()\nmain = print (f 1)\n",
+        &[],
+        &["parse error on input '}'", "at 2:25"],
+    );
+    // GHC: parse error on input '}' at 2:28 (a laid-out block has no `}`).
+    expect_compile_error(
+        "main :: IO ()\nmain = do print 1; print 2 }\n",
+        &[],
+        &["parse error on input '}'", "at 2:28"],
+    );
+    // GHC: "parse error (possibly incorrect indentation or mismatched
+    // brackets)" at 3:1, the end of the file.
+    expect_compile_error(
+        "f :: Int -> Int\nf x = y where { y = x\n",
+        &[],
+        &["parse error (possibly incorrect indentation or mismatched brackets)", "at 3:1",
+          "the '{' at 2:15", "The file ends before that '}'"],
+    );
+    // A new line separates nothing inside braces. GHC: parse error on
+    // input '=' at 4:3 (`g` continues the alternative `_ -> 3`).
+    expect_compile_error(
+        "f :: Int -> Int\nf x = case x of { 1 -> 2; _ -> 3\ng :: Int\ng = 1\n\nmain :: IO ()\nmain = print (f g)\n",
+        &[],
+        &["parse error on input '='", "at 4:3", brace_note, "the '{' at 2:17"],
+    );
+    // GHC: parse error on input 'y' at 2:21 (a let-expression's `in`).
+    expect_compile_error(
+        "f :: Int -> Int\nf x = let { y = x } y\n\nmain :: IO ()\nmain = print (f 1)\n",
+        &[],
+        &["Expected 'in', found 'y'", "at 2:21"],
+    );
+    // GHC: parse error on input 'in' at 2:28: the `;` ended the statement
+    // `let { x = 1 }`. (`do { let x = 1; in print x }` is fine — there the
+    // `;` belongs to the laid-out bindings; explicit_layout_blocks.mll.)
+    expect_compile_error(
+        "main :: IO ()\nmain = do { let { x = 1 }; in print x }\n",
+        &[],
+        &["parse error on input 'in'", "at 2:28"],
+    );
+    // GHC: parse error on input 'instance' at 1:40 — two declarations of a
+    // laid-out block on one line need the `;`.
+    expect_compile_error(
+        "class Sh a where { sh :: a -> String } instance Sh Int where { sh _ = \"i\" }\n\nmain :: IO ()\nmain = putStrLn (sh (1 :: Int))\n",
+        &[],
+        &["parse error on input 'instance'", "at 1:40"],
+    );
+    // After an item comes a separator or the end of the block, laid out
+    // or not: both of these compiled, the fixity declaration read as a
+    // second item. GHC: parse error on input 'infixl' at 2:37 and at 1:31.
+    expect_compile_error(
+        "f :: Int -> Int\nf x = x +++ 1 where a +++ b = a + b infixl 6 +++\n\nmain :: IO ()\nmain = print (f 1)\n",
+        &[],
+        &["parse error on input 'infixl'", "at 2:37"],
+    );
+    expect_compile_error(
+        "class C a where c :: a -> Int infixl 6 +++\n\n(+++) :: Int -> Int -> Int\na +++ b = a + b\n\nmain :: IO ()\nmain = print (1 +++ 2)\n",
+        &[],
+        &["parse error on input 'infixl'", "at 1:31"],
+    );
+    // GHC-55814 "The last statement in a 'do' block must be an expression".
+    expect_compile_error(
+        "main :: IO ()\nmain = do { print 1; x <- pure 2 }\n",
+        &[],
+        &["The last statement in a 'do' block must be an expression, not a '<-' bind"],
+    );
+    expect_compile_error(
+        "main :: IO ()\nmain = do { print 1; let {} }\n",
+        &[],
+        &["The last statement in a 'do' block must be an expression, not 'let'"],
+    );
+}
+
+/// The module's body is a block like the others (Haskell 2010 §5.1 `body →
+/// { impdecls ; topdecls }`): with a header or without one, on one line or
+/// several, at any column — and for an imported module as for the program.
+#[test]
+fn a_module_body_may_be_written_in_braces() {
+    compile_and_run(
+        "module Main where { main :: IO (); main = assert (f 1 == 2) \"one line\"; f :: Int -> Int; f x = x + 1 }\n",
+        "a one-line module body",
+    );
+    compile_and_run(
+        "{ main :: IO (); main = assert (f 1 == 2) \"no header\"\n; f :: Int -> Int\n; f x = x + 1\n}\n",
+        "a headerless module body in braces",
+    );
+    compile_and_run(
+        "module Main where\n{\nimport Data.List (intersperse);\nmain :: IO ();\nmain = do { assert (intersperse 0 [3, 1 :: Int] == [3, 0, 1]) \"imports\"; assert (c B == 2) \"instance\" };\ndata T = A | B;\nclass C a where { c :: a -> Int };\ninstance C T where { c A = 1; c B = 2 };\n}\n",
+        "a module body in braces over several lines",
+    );
+    // Written `;` at the top level of a laid-out module, too.
+    compile_and_run(
+        "f :: Int -> Int\nf x = y where { y = x }; g :: Int; g = f 2\n\nmain :: IO ()\nmain = do { assert (g == 2) \"g\" }; h :: Int; h = 3\n",
+        "declarations separated by ';' in a laid-out module",
+    );
+
+    let dir = std::env::temp_dir().join(format!("mll_braced_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::write(
+        dir.join("Braced.mll"),
+        "module Braced (twice) where { twice :: Int -> Int; twice x = hidden x * 2; hidden :: Int -> Int; hidden x = x }\n",
+    ).expect("write Braced");
+    let imported = compile(
+        "import Braced\n\nmain :: IO ()\nmain = assert (twice 2 == 4) \"imported\"\n",
+        &dir,
+        &[],
+    );
+    let hidden = compile(
+        "import Braced\n\nmain :: IO ()\nmain = print (hidden 2)\n",
+        &dir,
+        &[],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let lua_code = imported.unwrap_or_else(|e| panic!("a braced module is imported:\n{e}")).lua_code;
+    mlua::Lua::new().load(&lua_code).set_name("braced_import").exec().expect("should run");
+    assert!(hidden.is_err(), "the export list of a braced module is its export list");
+
+    // GHC: parse error on input 'f' at 2:1 — nothing follows the body.
+    expect_compile_error(
+        "module Main where { main :: IO (); main = print 1 }\nf :: Int\nf = 2\n",
+        &[],
+        &["parse error on input 'f'", "at 2:1", "nothing follows a module's body"],
+    );
+}
+
+/// A module header ends in `where` (Haskell 2010 §5.1); without it GHC
+/// reports the token that stands where the `where` has to be, or the end
+/// of the file. The header used to be accepted without it.
+#[test]
+fn a_module_header_requires_where() {
+    // GHC: parse error on input 'main' at 2:1.
+    expect_compile_error(
+        "module Main (main)\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["parse error on input 'main'", "at 2:1", "module Name [(exports)] where"],
+    );
+    // GHC: parse error on input 'f' at 3:1.
+    expect_compile_error(
+        "module Main\n\nf :: Int\nf = 1\n",
+        &[],
+        &["parse error on input 'f'", "at 3:1"],
+    );
+    // GHC: "parse error (possibly incorrect indentation or mismatched
+    // brackets)" at 2:1.
+    expect_compile_error(
+        "module Main\n",
+        &[],
+        &["parse error (possibly incorrect indentation or mismatched brackets)",
+          "the module header has no 'where'", "at 2:1"],
+    );
+}
+
+/// The fields in record braces are separated by commas; a list cannot end
+/// in one (Q95). GHC: "parse error on input '}'" at the brace, for each of
+/// the five lists; the first three used to compile.
+#[test]
+fn record_braces_take_no_trailing_comma() {
+    let main = "\nmain :: IO ()\nmain = print 1\n";
+    let message = "parse error on input '}'";
+    // GHC at 1:36.
+    expect_compile_error(
+        &format!("data P = P {{ px :: Int, py :: Int, }}\n{main}"),
+        &[],
+        &[message, "at 1:36", "the fields of a record declaration are separated by commas"],
+    );
+    // GHC at 1:28.
+    expect_compile_error(
+        &format!("newtype N = N {{ un :: Int, }}\n{main}"),
+        &[],
+        &[message, "at 1:28", "record declaration"],
+    );
+    // GHC at 3:25.
+    expect_compile_error(
+        &format!("data P = P {{ px :: Int, py :: Int }}\np :: P\np = P {{ px = 1, py = 2, }}\n{main}"),
+        &[],
+        &[message, "at 3:25", "record construction"],
+    );
+    // GHC at 3:19.
+    expect_compile_error(
+        &format!("data P = P {{ px :: Int, py :: Int }}\nf :: P -> P\nf r = r {{ px = 1, }}\n{main}"),
+        &[],
+        &[message, "at 3:19", "record update"],
+    );
+    // GHC at 3:15.
+    expect_compile_error(
+        &format!("data P = P {{ px :: Int, py :: Int }}\nf :: P -> Int\nf P {{ px = a, }} = a\n{main}"),
+        &[],
+        &[message, "at 3:15", "record pattern"],
+    );
+    // A leading comma was never accepted. GHC: parse error on input ','.
+    expect_compile_error(
+        &format!("data P = P {{ , px :: Int }}\n{main}"),
+        &[],
+        &["found ','", "at 1:14"],
+    );
+    // What is wrong inside the braces of an update is reported there (the
+    // update used to be abandoned and the `{` reported). GHC-20825 "Empty
+    // record update" at 3:7.
+    expect_compile_error(
+        &format!("data P = P {{ px :: Int, py :: Int }}\nf :: P -> P\nf r = r {{}}\n{main}"),
+        &[],
+        &["Empty record update", "at 3:7"],
+    );
+}
+
+/// A record pattern takes one brace group (Q98). GHC-08195: "Not a record
+/// constructor: P {px = a}", at the pattern the second group follows —
+/// wherever a pattern stands. It was "Expected '=', found '{'" (or '->').
+#[test]
+fn a_second_brace_group_after_a_record_pattern_is_reported_at_the_pattern() {
+    let decl = "data P = P { px :: Int, py :: Int }\n";
+    let message = "Not a record constructor: P {px = a}";
+    // GHC at 3:3.
+    expect_compile_error(
+        &format!("{decl}f :: P -> Int\nf P {{ px = a }} {{ py = b }} = a + b\nmain :: IO ()\nmain = print (f (P 1 2))\n"),
+        &[],
+        &[message, "at 3:3", "ONE brace group"],
+    );
+    // GHC at 3:4.
+    expect_compile_error(
+        &format!("{decl}f :: P -> Int\nf (P {{ px = a }} {{ py = b }}) = a + b\nmain :: IO ()\nmain = print (f (P 1 2))\n"),
+        &[],
+        &[message, "at 3:4"],
+    );
+    // GHC at 5:5.
+    expect_compile_error(
+        &format!("{decl}main :: IO ()\nmain = do\n  case P 1 2 of\n    P {{ px = a }} {{ py = b }} -> print (a + b)\n"),
+        &[],
+        &[message, "at 5:5"],
+    );
+    // GHC at 3:11.
+    expect_compile_error(
+        &format!("{decl}g :: P -> Int\ng r = let P {{ px = a }} {{ py = b }} = r in a + b\nmain :: IO ()\nmain = print (g (P 1 2))\n"),
+        &[],
+        &[message, "at 3:11"],
+    );
+    // An EXPRESSION takes any number: construction, then updates.
+    compile_and_run(
+        &format!("{decl}main :: IO ()\nmain = assert (py (P {{ px = 1, py = 2 }} {{ py = 3 }}) == 3) \"construction, then update\"\n"),
+        "a record construction followed by an update",
+    );
+}
+
+/// `C {}` for a constructor declared without field names (Q96): GHC
+/// accepts it with the warning -Wmissing-fields ("Fields of 'Just' not
+/// initialised"), a component raises "Missing field in record
+/// construction" when it is used, and a strict component cannot be left
+/// out (GHC-95909). A label is not in scope for such a constructor.
+#[test]
+fn empty_braces_on_a_constructor_without_field_names() {
+    let src = r#"data T = N | U Int | B Int Bool
+
+firstOf :: T -> Int
+firstOf (B a _) = a
+firstOf _ = 0
+
+main :: IO ()
+main = do
+  assert (length [Just {}, Nothing {}] == 2) "values, not functions"
+  r <- try (pure $! firstOf (B {}))
+  assert (r == Left "Missing field in record construction") "the text of a missing component"
+  s <- try (pure $! (case N {} of { N -> 1; _ -> 0 }))
+  assert (s == Right 1) "a constructor without components"
+"#;
+    let result = compile(src, Path::new("."), &[]).unwrap_or_else(|e| panic!("C {{}} compiles:\n{e}"));
+    let warnings: Vec<String> = result.warnings.iter().map(|w| format!("{}", w)).collect();
+    // One warning per construction that leaves a component out: `Just {}`
+    // at 9:19 (GHC: 9:19) and `B {}` at 10:30 (GHC: 10:30); `Nothing {}`
+    // and `N {}` have none to leave out.
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("Fields of 'Just' not initialised") && warnings[0].contains("9:19"), "{warnings:?}");
+    assert!(warnings[1].contains("Fields of 'B' not initialised") && warnings[1].contains("10:30"), "{warnings:?}");
+    assert!(warnings[1].contains("-Wmissing-fields"), "{warnings:?}");
+    mlua::Lua::new().load(&result.lua_code).set_name("empty_braces").exec().expect("should run");
+
+    // GHC-95909 "Constructor 'S' does not have the required strict
+    // field(s)" at 3:20.
+    expect_compile_error(
+        "data S = S !Int Bool\nmain :: IO ()\nmain = print (case S {} of { S {} -> 1 })\n",
+        &[],
+        &["Constructor 'S' does not have the required strict field(s)", "at 3:20"],
+    );
+    // GHC-76037 "Not in scope: 'x'" at 3:24 (mata-ll: at the construction).
+    expect_compile_error(
+        "data T = U Int\nmain :: IO ()\nmain = print (case U { x = 1 } of { U n -> n })\n",
+        &[],
+        &["Not in scope: record field 'x'", "'U' is declared without field names"],
+    );
+}
+
+/// A type operator in backticks is resolved and grouped like a symbolic
+/// one (Q93): an unknown name is GHC-76037 "Not in scope: type constructor
+/// or class 'Foo'" at the backtick (5:10), and two non-associative
+/// operators do not chain (GHC-88747 "Precedence parsing error", which GHC
+/// puts at the first operator, 4:10, and mata-ll — as in an expression —
+/// at the second).
+#[test]
+fn backtick_type_operators_are_resolved_and_grouped() {
+    expect_compile_error(
+        "f :: Int -> Int\nf x = x\n\ng :: Int `Foo` Bool -> Int\ng _ = 1\n\nmain :: IO ()\nmain = print (f 1)\n",
+        &[],
+        &["Unknown type 'Foo'", "at 4:10"],
+    );
+    expect_compile_error(
+        "infix 5 `P`\ndata P a b = P a b\n\nf :: Int `P` Bool `P` Int -> Int\nf _ = 1\n\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot chain `P`: it is non-associative (infix 5)", "at 4:19"],
+    );
+    // GHC-83865 "Couldn't match expected type 'Int' with actual type
+    // 'Either Int Bool'": the type is printed prefix, as GHC prints an
+    // alphanumeric type constructor however it was written.
+    expect_compile_error(
+        "f :: Int `Either` Bool -> Int\nf x = x\n\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Cannot unify 'Either Int Bool' with 'Int'", "at 2:7"],
+    );
+}
+
+/// A `forall` binder's variable has the kind its uses give it (U13); used
+/// at two kinds it is the kind error it is without the binder, at the
+/// conflicting use. GHC-83865 "Expecting one more argument to 'f'" at 1:27.
+/// The context behind a quantifier is the signature's context wherever one
+/// is read: on a local binding it is the documented restriction, as without
+/// the quantifier.
+#[test]
+fn a_forall_binder_does_not_fix_its_variables_kind() {
+    let diags = expect_compile_error(
+        "bad :: forall f. f Int -> f\nbad x = x\n\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Kind error: 'f' has kind Type -> Type", "at 1:27"],
+    );
+    assert_eq!(diags.matches("Kind error").count(), 1, "one kind error, at the conflicting use:\n{diags}");
+    expect_compile_error(
+        "f :: Int -> String\nf n = go n\n  where\n    go :: forall a. Show a => a -> String\n    go x = show x\n\nmain :: IO ()\nmain = putStrLn (f 1)\n",
+        &[],
+        &["The type signature for the local binding 'go' has a class context ('Show a => a -> String')", "at 4:5"],
+    );
+    // An export's context was found behind a quantifier already; the body
+    // was then checked without it and a second, false error followed.
+    let diags = expect_compile_error(
+        "export pick :: forall a. Show a => a -> String\npick x = show x\n\nmain :: IO ()\nmain = putStrLn (pick 1)\n",
+        &[],
+        &["Export 'pick' has a class constraint in its type", "at 1:8"],
+    );
+    assert!(!diags.contains("No instance for"), "the context is the signature's:\n{diags}");
+}
+
+/// `qualified` is written once in an import, before the module name or
+/// after it. GHC-05661 "Multiple occurrences of 'qualified'" at 1:28.
+#[test]
+fn import_qualified_is_written_once() {
+    expect_compile_error(
+        "import qualified Data.List qualified as L\n\nmain :: IO ()\nmain = print 1\n",
+        &[],
+        &["Multiple occurrences of 'qualified'", "at 1:28"],
+    );
 }

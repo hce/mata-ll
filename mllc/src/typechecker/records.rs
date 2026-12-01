@@ -7,7 +7,9 @@
 //! the positional form of the constructor it is used with (§3.15, §3.17.2):
 //!
 //!   * construction `C { f = e }` is `C e1 … ek` with each `e` at its
-//!     field's position in `C` (`Expr::RecordCon`, in `infer.rs`);
+//!     field's position in `C` (`record_construction`; for a constructor
+//!     declared without field names, whose one form is `C {}`,
+//!     `fieldless_construction`);
 //!   * the pattern `C { f = p }` is `C p1 … pk`, `p` at the position of `f`
 //!     in `C` and `_` everywhere else — so `C {}` matches any value built
 //!     with `C`, record constructor or not (`record_pattern`);
@@ -81,6 +83,104 @@ impl Checker {
             format!("Not in scope: record field '{label}'")
         };
         DiagnosticKind::Scope { message, notes: vec![declared] }
+    }
+
+    /// The positional application the record construction `con { fields }`
+    /// stands for, `con` a constructor declared with the field names
+    /// `names` (Haskell 2010 §3.15.2): each field's value at the field's
+    /// position in the constructor. Every field has to be given (HASKDIFF:
+    /// GHC accepts an omitted lazy field with a warning and leaves it
+    /// undefined).
+    pub(super) fn record_construction(
+        &self,
+        con: &str,
+        names: &[String],
+        fields: &[(String, Expr)],
+    ) -> Result<Expr, DiagnosticKind> {
+        let mut args: Vec<Option<&Expr>> = vec![None; names.len()];
+        for (label, value) in fields {
+            match names.iter().position(|n| n == label) {
+                Some(i) => args[i] = Some(value),
+                None => return Err(DiagnosticKind::Other(format!(
+                    "Unknown field '{}' for constructor '{}'",
+                    self.source_name(label), con
+                ))),
+            }
+        }
+        if let Some(i) = args.iter().position(|a| a.is_none()) {
+            return Err(DiagnosticKind::Other(format!(
+                "Missing field '{}' in constructor '{}'",
+                names[i], con
+            )));
+        }
+        Ok(args.into_iter().flatten().fold(Expr::Con(con.to_string()), |acc, arg| {
+            Expr::App(Box::new(acc), Box::new(arg.clone()))
+        }))
+    }
+
+    /// The positional application the record construction `con { fields }`
+    /// stands for, `con` a constructor declared WITHOUT field names. It has
+    /// no label to give, so the one form is `con {}`, and §3.15.2 reads it
+    /// like any other construction: the constructor applied to all its
+    /// components, each one not mentioned being undefined — `Just {}` is
+    /// `Just ⊥`, a VALUE of the constructor's type (`case Just {} of Just
+    /// _ -> 1` is 1), never the constructor function. Forcing such a
+    /// component raises GHC's "Missing field in record construction"; a
+    /// STRICT component cannot be left out (§3.15.2: a compile-time error,
+    /// GHC's "does not have the required strict field(s)"). GHC warns
+    /// about the construction (-Wmissing-fields), and so does this.
+    pub(super) fn fieldless_construction(
+        &mut self,
+        con: &str,
+        fields: &[(String, Expr)],
+    ) -> Result<Expr, DiagnosticKind> {
+        if let Some((label, _)) = fields.first() {
+            return Err(self.no_such_field(con, label));
+        }
+        let arity = self.con_arity(con).unwrap_or(0);
+        let shown = self.source_name(con).to_string();
+        let strict = self.con_strict_fields.get(con).cloned().unwrap_or_default();
+        if strict.iter().take(arity).any(|s| *s) {
+            return Err(DiagnosticKind::Scope {
+                message: format!("Constructor '{shown}' does not have the required strict field(s)"),
+                notes: vec![format!(
+                    "'{shown} {{}}' builds a '{shown}' whose components are all left \
+                     undefined, and a strict component ('!') is evaluated when the value \
+                     is built — so the construction could only fail. Apply '{shown}' to \
+                     its arguments instead (GHC rejects this construction too)."
+                )],
+            });
+        }
+        if arity > 0 {
+            let message = format!("Fields of '{shown}' not initialised");
+            let at = self.arising_at;
+            let repeated = self.warnings.iter().any(|w| {
+                w.span == at && matches!(&w.kind, DiagnosticKind::Other(m) if *m == message)
+            });
+            if !repeated {
+                let ctx = self.ctx_stack.last().cloned().unwrap_or_default();
+                self.push_warning_span(
+                    DiagnosticKind::Other(message),
+                    ctx,
+                    at,
+                    vec![format!(
+                        "'{shown} {{}}' is '{shown}' applied to {arity} undefined \
+                         component{}: the value is built, and using a component raises \
+                         \"{}\" at run time. GHC accepts the construction with this same \
+                         warning (-Wmissing-fields).",
+                        if arity == 1 { "" } else { "s" },
+                        crate::ast::MISSING_FIELD_FAILURE,
+                    )],
+                );
+            }
+        }
+        let missing = Expr::App(
+            Box::new(Expr::Var(WiredIn::Error.name().to_string())),
+            Box::new(Expr::Lit(Literal::Str(crate::ast::MISSING_FIELD_FAILURE.as_bytes().to_vec()))),
+        );
+        Ok((0..arity).fold(Expr::Con(con.to_string()), |acc, _| {
+            Expr::App(Box::new(acc), Box::new(missing.clone()))
+        }))
     }
 
     /// The positional pattern the record pattern `name { fields }` stands

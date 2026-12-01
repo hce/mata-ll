@@ -921,9 +921,16 @@ otherwise separate by lines --- \texttt{do print 1; print 2}, \texttt{let
 a = 1; b = 2 in a + b}, \texttt{where a = 1; b = 2} --- and it always
 belongs to the innermost block that is open.  In \texttt{case x of \{ 1 ->
 do a; \_ -> b \}} that is the \texttt{do} block, which makes \texttt{\_ ->
-b} a (malformed) statement; write \texttt{(do a)}, or use lines.  Braces
-are available for \texttt{case} only; \texttt{do}, \texttt{let} and
-\texttt{where} blocks are opened by indentation.
+b} a (malformed) statement; write \texttt{(do a)}, or use lines.
+
+Braces are available for every block, as in Haskell 2010: \texttt{do \{
+a; b \}}, \texttt{let \{ a = 1; b = 2 \} in a + b}, \texttt{where \{ y
+= x \}}, the body of a class, an instance, a GADT or a type family, and
+the body of the module itself (\texttt{module M where \{ f = 1; g = 2
+\}}).  Inside braces the layout rule is switched off: a line may start
+at any column, and only a semicolon separates the items.  The two forms
+may be mixed and nested freely; a block written with braces ends at its
+closing brace and nowhere else.
 
 A case may have no alternatives at all: \texttt{case v of \{\}}.  It
 evaluates \texttt{v} and has any result type, and it compiles exactly
@@ -1323,7 +1330,9 @@ import Data.List as L hiding (head)
 
 The forms combine as in Haskell 2010: \texttt{qualified}, the alias
 and the item list are independent of each other, except that
-\texttt{qualified} requires \texttt{as}.
+\texttt{qualified} requires \texttt{as}.  \texttt{qualified} may be
+written after the module name instead, as in GHC: \texttt{import
+Data.Map qualified as M}.
 
 Modules map to file paths: \texttt{Data.List} resolves to
 \texttt{Data/List.mll} relative to source or library directories.

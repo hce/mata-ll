@@ -168,7 +168,11 @@ stands wherever a pattern stands: function heads, `case`, lambdas,
 `let`/`where` pattern bindings, do-binds, generators, nested, under
 `!`, `~` and `@`, as an operand of an infix pattern. `C {}` matches any
 value built with `C`, whether or not `C` was declared with field names
-and whatever its arity. A field written without a pattern is a pun: `C
+and whatever its arity. (As an expression, `C {}` for a constructor
+declared without field names is `C` applied to undefined components —
+a value, with a warning; HASKDIFF.md, "Records".) The fields of a
+declaration, a construction, an update and a pattern are separated by
+commas; none of the lists may end in one. A field written without a pattern is a pun: `C
 { f }` binds the variable `f` to the field `f` (in construction and
 update, `C { f }` gives the field the value of the variable `f`):
 
@@ -1775,11 +1779,27 @@ The alternatives may be written in explicit braces, separated by `;`
 with guards as in the layout form; an alternative may be empty (`;;`, a
 leading or trailing `;`). Without braces a `;` separates them as well:
 `(case m of Nothing -> 0; Just n -> n) + 1`. A written `;` is the
-separator of the innermost implicit block it stands in — the module's
+separator of the innermost block it stands in — the module's
 declarations, a class or instance body, a `where` or `let` group, a
 `do` block, a case's alternatives — exactly like the one the layout
 rule inserts at a line start (§10.3), so `do print 1; print 2` and `f x
-= a + b where a = 1; b = 2` are one-line blocks. "Innermost" is strict,
+= a + b where a = 1; b = 2` are one-line blocks.
+
+Every one of these blocks has the explicit form the case has (Haskell
+2010 §10.3 defines layout as the insertion of these very tokens): `do {
+a; b }`, `let { a = 1; b = 2 } in a + b`, `f x = y where { y = x }`,
+`class C a where { m :: a -> Int }`, `instance C T where { m _ = 1 }`,
+`data E a where { I :: Int -> E Int }`, `type family F a where { F Int
+= Bool }`, and the module's body, `module M where { f = 1; g = 2 }`.
+Inside the braces the layout rule is off: a line may start at any
+column, the first included, and only a `;` separates items. The two
+forms nest in either direction — a laid-out block inside braces opens
+at the column of its first item, whatever encloses the braces — and
+`{}` is the empty block wherever one is legal (`where {}`, `let {} in
+e`, `case v of {}`; an empty `do` is an error either way). An explicit
+block ends at its `}` and nowhere else, so a token that would have
+ended a laid-out block (a `)`, a `,`, an `in`, the next declaration) is
+a parse error inside braces. "Innermost" is strict,
 as in GHC: in `case x of { 1 -> do a; _ -> b }` and `case x of { 1 -> y
 where y = 1; _ -> 2 }` the `;` continues the `do` block and the `where`
 block, and both are parse errors at the `->`; parenthesise the inner
@@ -2150,7 +2170,8 @@ The grammar is Haskell 2010's (§5.3), `import [qualified] Module [as A]
 [hiding] [(items)]`, except that `qualified` requires `as`: an item
 list after an alias restricts what the alias names, and an alias
 without `qualified` brings the names into scope both bare and as
-`A.name`.
+`A.name`. `qualified` may also stand after the module name, as in GHC:
+`import Data.Tree qualified as T` is `import qualified Data.Tree as T`.
 
 That will look for Data/Tree.mll in the project's and the compiler's
 default library directory.

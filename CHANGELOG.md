@@ -44,6 +44,124 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **Every block may be written with braces and semicolons, and it is the
+  same block** (Q88, Q67). `let { a = 1; b = 2 } in a + b`, `where { y =
+  x; z = 2 }`, `do { print (f 1); print 2 }`, a class, instance, GADT or
+  type-family body in braces and a module body in braces (`module M
+  where { f = 1; g = 2 }`, or the braces alone) were parse errors on the
+  `{`; only `case … of { … }` had an explicit form, read by a loop of
+  its own. Haskell 2010 §10.3 DEFINES layout as the insertion of `{`,
+  `;` and `}`, so GHC reads the two spellings as one, mixed and nested
+  in either direction. They are one now: `Parser::open_block` reads
+  what follows a layout keyword as one of three delimitations of the
+  same block (`Block::Braces`, `Implicit(column)`, `Empty`) and
+  `block_items` reads the items of all three with ONE loop
+  (`block_loop`) and the item reader of the construct — there were nine
+  hand-written loops (the module, a GADT's constructors, class and
+  instance bodies, a family's equations, `where`/`let` groups, `do`,
+  and two for `case`), one of which took braces. Inside braces the
+  layout rule is off (a line may start at any column, column 1
+  included; a written `;` is the only separator; items may be empty,
+  `{ ; a;; b; }`), a laid-out block nested in braces opens at any
+  column past the first and an explicit one nested in a laid-out block
+  suspends it; `then`/`else` may follow a `;` (§3.6), `where {}` and
+  `let {} in e` bind nothing, `do {}` is GHC's "Empty 'do' block". An
+  explicit block ends at its `}` only: a token that would have ended a
+  laid-out block by the parse-error rule (`)`, `,`, `in`, `where`, the
+  next line) is "parse error on input …" with a note naming the `{`,
+  and the end of the file inside braces is GHC's "parse error (possibly
+  incorrect indentation or mismatched brackets)". The block loop also
+  enforces what the nine did not: after an item comes a separator or
+  the end of the block — two items of one block on one line without a
+  `;` are a parse error at the second, as in GHC. The same reader makes
+  an empty laid-out `let` group legal (`let` followed by a line that is
+  not indented past the enclosing block, `let in e`: §10.3's `{}`),
+  which was "Expected a binding after `let`". (GHC-goldened cases
+  `explicit_layout_blocks`, `layout_empty_let_group`; `compile_errors`
+  `explicit_blocks_end_at_their_closing_brace`,
+  `a_module_body_may_be_written_in_braces`; the parser fuzz now writes
+  each generated block program laid out and with braces and requires
+  one parse tree.)
+- **A name in backticks is an infix operator in a type** (Q93). ``f ::
+  Int `Either` Bool -> Int`` was a parse error on the backtick. GHC
+  reads a type constructor (qualified or not) and a type variable in
+  backticks as a type operator wherever a type stands, grouped by the
+  fixity declared for the name (``infixr 5 `Pair` ``, default infixl 9).
+  `parse_type_op` now takes the three tokens as an operator of the
+  type's infix chain, which module resolution groups with the one
+  fixity algorithm (`fixity::group`) under the fixity of the type the
+  name denotes in scope — a variable has the default — and builds as
+  the application it stands for (``a `Either` b`` is `Either a b`;
+  ``a `f` b`` applies the variable). So: signatures (top-level, local,
+  class method), data fields, instance heads, synonyms, family
+  equations; and the head of a declaration (``data a `Pair` b = …``,
+  ``type a `Fn` b = …``). An unknown name is reported at the backtick,
+  as GHC reports it; a diagnostic prints the type prefix (`Either Int
+  Bool`), as GHC prints an alphanumeric constructor. (GHC-goldened case
+  `backtick_type_operators`.)
+- **A `forall` binder does not fix its variable's kind, and the context
+  behind it is the signature's context** (U13). `app :: forall f a.
+  Functor f => f a -> f a` was two kind errors ("'f' has kind Type"):
+  kind inference unified every `forall`-bound variable with `Type` at
+  the binder (a rule written for the scope variable of `forall s. … ->
+  LuaIO s a`). The variable now has the kind its uses in the body give
+  it, like one quantified implicitly, and the binder opens a scope: it
+  shadows an outer variable of its name at a kind of its own; a
+  variable used at two kinds is the kind error it was, at the
+  conflicting use. With the kinds right the signature still failed —
+  "No instance for 'Functor f'" in the body — for a second reason, and
+  the same one made `sh :: forall a. Show a => a -> String` fail before:
+  the context of a signature was looked for at the top of the type
+  only, so one written behind a quantifier was dropped (a function's,
+  and a local binding's, where it slipped past the documented "a local
+  signature carries no class context" check), and where it was found
+  (class methods, exports, GADT constructors — three loops of their
+  own) the freshened signature did not rename the quantified variable
+  in it. One reader now (`ast::Type::signature_context`) for all five,
+  and `freshen_sig_type_mapped` reports the renaming of a quantified
+  variable like that of an implicit one. (GHC-goldened case
+  `forall_binder_kinds`.)
+- **`C {}` for a constructor without field names is a value, not the
+  constructor function** (Q96). `Just {}` in an expression was `Just`
+  itself: `length [Just {}]` counted a function, and `case Just {} of
+  Just _ -> 1` was the type error "Cannot unify 'a -> Maybe a' with
+  'Maybe b'". Haskell 2010 §3.15.2 reads `C {}` as `C` applied to all
+  its components, each left undefined, and GHC accepts it with the
+  warning -Wmissing-fields; a component raises "Missing field in record
+  construction" when it is used, and a strict component cannot be left
+  out. That is what `Checker::fieldless_construction` builds now: the
+  saturated application to `error "Missing field in record
+  construction"` thunks (GHC's text without its source span, like
+  every other failure text), the warning "Fields of 'Just' not
+  initialised" at the construction, and for a constructor with a strict
+  component the error "Constructor 'S' does not have the required
+  strict field(s)" (GHC-95909). A label written in such braces is "Not
+  in scope: record field 'x'" (it was "Unknown field"), the text a
+  record pattern gives. A constructor declared WITH field names is
+  unchanged: leaving one of its fields out stays an error (HASKDIFF).
+  (GHC-goldened case `record_braces_without_fields`.)
+- **A second brace group after a record pattern is reported as what it
+  is, where it is** (Q98). `f P { px = a } { py = b } = …` was "Expected
+  '=', found '{'" at the second brace. GHC-08195: "Not a record
+  constructor: P {px = a}" at the pattern the group follows; the same
+  message and position now, in an equation, a case alternative and a
+  pattern binding, with a note saying that a record pattern takes one
+  group.
+- **`import M qualified as X`** — `qualified` after the module name
+  (GHC's ImportQualifiedPost, part of its default language) was a parse
+  error. It is the prefix form's flag read at a second place
+  (`parse_import_decl`), with an item list or a `hiding` list as
+  before; written at both places it is GHC's "Multiple occurrences of
+  'qualified'". (GHC-goldened case `import_qualified_post`.)
+- **What is wrong inside the braces of a record update is reported
+  there.** The update was read speculatively and abandoned on any
+  error, so `r { px = 1, }`, `r {}` and `r { px 1 }` were all "parse
+  error on input '{'" at the opening brace. A `{` directly after an
+  expression is nothing but an update (a block's brace follows its
+  keyword), so the reader commits: the error is the field list's, at
+  its token, and `r {}` is GHC's "Empty record update" at the
+  expression.
+
 - **An export list and an import list are checked item by item against
   what exists, as GHC checks them** (Q92, and the two things the
   diagnostics change left open: export-list entries carried no positions,
@@ -4084,6 +4202,33 @@ API of the `mllc` library crate.)
   `module_reexport{,_chain,_alias}.mll`.
 
 ### Changed
+
+- **A field list in record braces cannot end in a comma** (breaking for
+  a program that wrote one; Q95). `data P = P { px :: Int, py :: Int,
+  }`, `P { px = 1, py = 2, }` and `r { px = 1, }` compiled; a record
+  pattern's trailing comma was already an error. Haskell 2010's lists
+  are `item1 , … , itemn` and GHC rejects all of these with "parse error
+  on input '}'". So do the five readers now, through one check
+  (`Parser::no_trailing_comma`), at the `}`, with a note that says to
+  remove the comma. No program of the test corpus, the examples, the
+  experiments or the libraries had one.
+- **A module header ends in `where`** (breaking for a module that left
+  it out). `module M (f)` followed by declarations was accepted — the
+  parser took the `where` if it was there. Haskell 2010 §5.1 has no
+  such form and GHC reports the token that stands where the `where`
+  has to be ("parse error on input 'f'"), or the end of the file. The
+  same error now, with a note giving the header's form. No program of
+  the corpus, the examples, the experiments or the libraries lacked it.
+- **Two items of a block on one line need their `;`** (breaking for a
+  program that relied on the gap). A block's item loop went on to the
+  next item whenever the token after an item could begin one, without
+  asking for a separator: `f x = x +++ 1 where a +++ b = a + b infixl 6
+  +++` and `class C a where c :: a -> Int infixl 6 +++` compiled, the
+  fixity declaration read as a second item. A laid-out block now ends
+  in front of such a token (the parse-error rule) and the token is the
+  enclosing construct's: GHC's "parse error on input 'infixl'", at
+  GHC's position. No program of the corpus, the examples, the
+  experiments or the libraries changed its reading.
 
 - **A local function is coverage-checked like a top-level one, and an
   incomplete one is rejected** (breaking for a program with a local

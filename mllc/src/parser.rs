@@ -243,8 +243,9 @@ enum Layout {
     Block(usize),
     /// No implicit block is open: the module header before its `where`,
     /// and the inside of any `{ … }` pair — a record construction, update
-    /// or declaration body as much as an explicit `case … of { … }` —
-    /// where line starts mean nothing at all. Haskell 2010 §10.3 pushes
+    /// or declaration body as much as a block written with explicit
+    /// braces (`do { … }`, `where { … }`, `case … of { … }`) — where line
+    /// starts mean nothing at all. Haskell 2010 §10.3 pushes
     /// the context 0 on every `{` (`L ({ : ts) ms = { : L ts (0 : ms)`),
     /// since the lexer cannot tell a record brace from a layout brace, and
     /// inserts no `;` or `}` until the matching `}` pops it; that is what
@@ -253,12 +254,26 @@ enum Layout {
     Explicit,
 }
 
+/// How a block — the items after `where`, `let`, `do` or `of`, and the
+/// module's body — is delimited (Haskell 2010 §10.3). See
+/// `Parser::open_block`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Block {
+    /// Written with `{`, `;` and `}`; the token index of the `{`.
+    Braces(usize),
+    /// Laid out: the items start at this 0-based column.
+    Implicit(usize),
+    /// Laid out and without items: the token after the keyword is not
+    /// indented past the enclosing block (the rule's `{}`).
+    Empty,
+}
+
 struct Parser {
     tokens: Vec<Located>,
     pos: usize,
-    /// The innermost layout context; see [`Layout`]. Every construct that
-    /// opens an implicit block sets it for the block's extent and restores
-    /// the enclosing context afterwards (`in_layout`); a `{` consumed by
+    /// The innermost layout context; see [`Layout`]. A laid-out block
+    /// sets it for the block's extent and restores the enclosing context
+    /// afterwards (`block_items`, through `in_layout`); a `{` consumed by
     /// `advance` makes it `Explicit` until the matching `}`.
     layout: Layout,
     /// The contexts suspended by the `{` tokens currently open, innermost
@@ -632,9 +647,9 @@ impl Parser {
 
     /// Consume the current token. A `{` suspends the layout context until
     /// the matching `}` (see [`Layout::Explicit`]); every brace the parser
-    /// reads — record construction, update and declaration bodies, an
-    /// explicit `case` block — passes through here, so no parse site has
-    /// to know. An unmatched `}` (an error the caller reports) leaves the
+    /// reads — record construction, update and declaration bodies, the
+    /// braces of an explicit block — passes through here, so no parse
+    /// site has to know. An unmatched `}` (an error the caller reports) leaves the
     /// context as it is.
     fn advance(&mut self) -> &Token {
         let i = self.cur();
@@ -662,9 +677,9 @@ impl Parser {
     }
 
     /// Run `f` under the layout context `layout`, restoring the enclosing
-    /// context afterwards whether `f` succeeds or fails — the block
-    /// constructs all go through here, so an error inside a block never
-    /// leaves its column in force for what follows.
+    /// context afterwards whether `f` succeeds or fails — every laid-out
+    /// block goes through here (`block_items`), so an error inside a
+    /// block never leaves its column in force for what follows.
     fn in_layout<T>(
         &mut self,
         layout: Layout,
@@ -983,27 +998,32 @@ impl Parser {
         matches!(self.peek(), Token::EOF)
     }
 
-    /// Is the current token a `;` of the innermost implicit block? Either
-    /// the one the layout rule puts there — the start of a line at exactly
-    /// the block's column — or one written out: Haskell 2010 §10.3 only
-    /// ADDS braces and semicolons to the token stream, so a `;` in the
-    /// source separates the items of the implicit block it stands in just
-    /// as an inserted one does (`case m of Nothing -> 0; Just n -> n`,
-    /// `do a; b`, `where a = 1; b = 2`). It belongs to the INNERMOST open
-    /// block, whatever the writer meant — the rule GHC applies too. Inside
-    /// an explicit `{ … }` no implicit block is open and the construct
-    /// that owns the braces reads its own `;`.
+    /// Is the current token a `;` of the innermost block? Either the one
+    /// the layout rule puts there — the start of a line at exactly an
+    /// implicit block's column — or one written out: Haskell 2010 §10.3
+    /// only ADDS braces and semicolons to the token stream, so a `;` in the
+    /// source separates the items of the block it stands in, implicit or
+    /// explicit, just as an inserted one does (`case m of Nothing -> 0;
+    /// Just n -> n`, `do a; b`, `where { a = 1; b = 2 }`). It belongs to
+    /// the INNERMOST open block, whatever the writer meant — the rule GHC
+    /// applies too. Inside an explicit `{ … }` the layout rule inserts
+    /// nothing, so there the written `;` is the only separator. (Braces
+    /// that are no block — a record's — hold no `;` in any valid program,
+    /// and nothing asks this question there but the `[;]` of an
+    /// `if … [;] then … [;] else`, which Haskell 2010 §3.6 allows
+    /// wherever the `if` stands.)
     fn at_separator(&self) -> bool {
         match (self.peek(), self.layout) {
             (Token::Indent(n), Layout::Block(col)) => *n == col,
-            (Token::Semicolon, Layout::Block(_)) => true,
+            (Token::Semicolon, _) => true,
             _ => false,
         }
     }
 
     /// Consume the `;`s before the block's next item, if the current
-    /// token is one (an item may be empty: `a;; b`). Only the block loops call this; everything else sees
-    /// the mark as the token it is and stops in front of it.
+    /// token is one (an item may be empty: `a;; b`). Only the block loop
+    /// calls this (and the `[;]` of an `if`); everything else sees the
+    /// mark as the token it is and stops in front of it.
     fn skip_separators(&mut self) {
         while self.at_separator() {
             if let (Token::Semicolon, Layout::Block(col)) = (self.peek(), self.layout)
@@ -1065,25 +1085,135 @@ impl Parser {
         self.at_separator().then(|| &self.nth(1).token)
     }
 
-    /// Open the implicit block that follows a layout keyword (`where`,
-    /// `let`, `do`, `of`), the keyword already consumed. Haskell 2010
-    /// §10.3: the block's column is the column of the next token, provided
-    /// that token is indented past the enclosing block's column — on the
-    /// keyword's own line it always is; on a later line the layout context
-    /// has already decided: a continuation mark (read as whitespace) means
-    /// the token is indented past the enclosing block, while a visible
-    /// mark means it is not, and the block is EMPTY (`{}`), the line
-    /// belonging to the enclosing context. So an empty `class C a where`
-    /// does not swallow the following declarations as methods, and a
-    /// `where` alone on its line does not swallow the next definition as a
-    /// binding. Returns the block's column — the caller parses the block's
-    /// items under `in_layout(Layout::Block(col), …)` — or `None` for an
-    /// empty block.
-    fn open_block(&self) -> Option<usize> {
-        if self.at_block_end() {
-            return None;
+    /// Does an explicit `{` follow, the token after a layout keyword? It
+    /// may stand on a later line at ANY column — Haskell 2010 §10.3 opens
+    /// an implicit block only "if the lexeme after the keyword is not `{`",
+    /// before any indentation is looked at — so a line-start mark in front
+    /// of it is skipped whatever the context makes of the mark.
+    fn brace_follows(&self) -> Option<usize> {
+        let mut i = self.pos;
+        if matches!(self.tokens[i].token, Token::Indent(_)) {
+            i += 1;
         }
-        Some(self.peek_loc().col.saturating_sub(1))
+        matches!(self.tokens[i].token, Token::LeftBrace).then_some(i)
+    }
+
+    /// Open the block that follows a layout keyword (`where`, `let`, `do`,
+    /// `of`), the keyword already consumed. Haskell 2010 §10.3 defines the
+    /// layout rule as the insertion of braces and semicolons, so there is
+    /// ONE kind of block and three ways it is delimited ([`Block`]):
+    ///
+    /// * the next token is `{`: the block is explicit. The brace is
+    ///   consumed here; `advance` suspends the layout context until the
+    ///   matching `}`, so inside it line starts mean nothing and only a
+    ///   written `;` separates the items.
+    /// * otherwise the block is implicit and its column is the column of
+    ///   the next token, provided that token is indented past the
+    ///   enclosing block's column — on the keyword's own line it always
+    ///   is; on a later line the layout context has already decided: a
+    ///   continuation mark (read as whitespace) means the token is
+    ///   indented past the enclosing block,
+    /// * while a visible mark means it is not, and the block is EMPTY
+    ///   (`{}`), the line belonging to the enclosing context. So an empty
+    ///   `class C a where` does not swallow the following declarations as
+    ///   methods, and a `where` alone on its line does not swallow the
+    ///   next definition as a binding.
+    ///
+    /// The items are then read by `block_items`, the same reader for all
+    /// three.
+    fn open_block(&mut self) -> Block {
+        if let Some(brace) = self.brace_follows() {
+            self.pos = brace;
+            self.advance();
+            return Block::Braces(brace);
+        }
+        if self.at_block_end() {
+            return Block::Empty;
+        }
+        Block::Implicit(self.peek_loc().col.saturating_sub(1))
+    }
+
+    /// Read the items of the block `block` (`open_block`) with `item`, up
+    /// to and including the block's end. `item` reads one item and says
+    /// whether there was one: `Ok(false)` when the current token begins no
+    /// item of this block.
+    ///
+    /// The loop is Haskell 2010 §10.3's block, `{ item ; … ; item }` with
+    /// empty items allowed: separators, then an item, then either a
+    /// separator or the end of the block. What ends the block is the only
+    /// thing the two delimitations differ in:
+    ///
+    /// * an implicit block ends at a line indented less than its column,
+    ///   at the end of the file, and by the parse-error(t) rule — at any
+    ///   token that cannot continue it: one no item begins with, or one
+    ///   that follows a complete item without a separator. The token is
+    ///   left for the enclosing construct, which reports it if nothing
+    ///   there takes it either.
+    /// * an explicit block ends at its `}` and nowhere else; a token that
+    ///   would have closed an implicit block is GHC's `parse error on
+    ///   input` here.
+    fn block_items(
+        &mut self,
+        block: Block,
+        mut item: impl FnMut(&mut Self) -> PResult<bool>,
+    ) -> PResult<()> {
+        match block {
+            Block::Empty => Ok(()),
+            Block::Implicit(col) => {
+                self.in_layout(Layout::Block(col), |p| p.block_loop(&mut item))
+            }
+            Block::Braces(open) => {
+                self.block_loop(&mut item)?;
+                self.close_braces(open)
+            }
+        }
+    }
+
+    /// The item loop of `block_items`, under the block's layout context.
+    fn block_loop(
+        &mut self,
+        item: &mut dyn FnMut(&mut Self) -> PResult<bool>,
+    ) -> PResult<()> {
+        loop {
+            self.skip_separators();
+            if self.at_block_end() || self.at_block_closer() {
+                return Ok(());
+            }
+            if !item(self)? || !self.at_separator() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Consume the `}` of the explicit block whose `{` is the token at
+    /// index `open`, or report the token that stands where it has to be.
+    fn close_braces(&mut self, open: usize) -> PResult<()> {
+        if self.at(&Token::RightBrace) {
+            self.advance();
+            return Ok(());
+        }
+        let opened = self.span_of(open);
+        let (mut diag, found) = if self.at_eof() {
+            (
+                self.err_here(
+                    "parse error (possibly incorrect indentation or mismatched brackets): \
+                     the file ends inside a `{ … }` block"
+                        .to_string(),
+                ),
+                "The file ends before that '}'.",
+            )
+        } else {
+            (
+                self.err_here(format!("parse error on input {}", self.peek())),
+                "This token is neither, and it cannot continue the item before it.",
+            )
+        };
+        diag.notes.push(format!(
+            "the block opened by the '{{' at {opened} is written with explicit braces, so \
+             the layout rule is off inside it: its items are separated by ';' only — a \
+             new line separates nothing — and it ends at its '}}' only. {found}"
+        ));
+        Err(diag)
     }
 
     /// Add to a syntax error the note that explains a lambda backslash
@@ -1155,17 +1285,17 @@ impl Parser {
 
     /// The optional body of a class or instance declaration (`what` names
     /// which): consume a `where` if the head is followed by one and open
-    /// its block (`open_block`). `None` when there is no `where` or its
-    /// block is empty — the two spell one declaration, a body without
-    /// members. Without a `where` the declaration ends with its head, so
-    /// the next token must start the enclosing block's next item; one
-    /// that continues the head's line instead (a method indented under a
-    /// head that lacks its `where`) is GHC's parse error, reported here
-    /// where the reason can be said.
-    fn open_body_block(&mut self, what: &str) -> PResult<Option<usize>> {
+    /// its block (`open_block`). `Block::Empty` when there is no `where` —
+    /// that and a `where` with an empty block spell one declaration, a
+    /// body without members. Without a `where` the declaration ends with
+    /// its head, so the next token must start the enclosing block's next
+    /// item; one that continues the head's line instead (a method indented
+    /// under a head that lacks its `where`) is GHC's parse error, reported
+    /// here where the reason can be said.
+    fn open_body_block(&mut self, what: &str) -> PResult<Block> {
         if !self.at(&Token::Where) {
-            if self.at_block_end() {
-                return Ok(None);
+            if self.at_block_end() || self.at_separator() || self.at(&Token::RightBrace) {
+                return Ok(Block::Empty);
             }
             let mut diag = self.parse_error_on_input();
             diag.notes.clear();
@@ -1184,27 +1314,17 @@ impl Parser {
             return Err(diag);
         }
         self.advance();
-        if self.at(&Token::LeftBrace) {
-            let mut diag = self.err_here("parse error on input '{'".to_string());
-            diag.notes.push(
-                "mata-ll lays out the members of a class or instance body by \
-                 indentation only; the explicit brace-and-semicolon form `where { a; \
-                 b }` of Haskell 2010 is not supported (an explicit `case … of { … }` \
-                 is). Put each member on its own line, indented under the head; a \
-                 body without members is the head alone, with or without `where`."
-                    .to_string(),
-            );
-            return Err(diag);
-        }
         Ok(self.open_block())
     }
 
     /// Is the next token one that ends an implicit layout block from
     /// INSIDE its line — the closing bracket of an enclosing paren/list/
-    /// record, the separator of an enclosing tuple/list, or the keyword of
-    /// an enclosing construct? Haskell's layout algorithm closes the block
-    /// on the parse error such a token would cause (the `parse-error(t)`
-    /// rule); the block loops test for these explicitly, so `(do a; b, 2)`,
+    /// record or explicit block, the separator of an enclosing tuple/list,
+    /// or the keyword of an enclosing construct? Haskell's layout
+    /// algorithm closes the block on the parse error such a token would
+    /// cause (the `parse-error(t)` rule); the block loop tests for these
+    /// explicitly (in an explicit block they end nothing, and
+    /// `close_braces` reports them), so `(do a; b, 2)`,
     /// `[do …, …]`, `if c then do … else …` and `let x = do … in …` end
     /// the block where GHC does — also when the token stands at the
     /// block's own column, where the layout `;` precedes it (`let x = 1`
@@ -1249,62 +1369,127 @@ impl Parser {
                 let items = self.parse_export_list().map_err(|d| vec![*d])?;
                 module_exports = Some(ModuleExports { items });
             }
-            if self.at(&Token::Where) {
-                self.advance();
+            // Haskell 2010 §5.1: `module modid [exports] where body` —
+            // the `where` is part of the header, not optional.
+            if !self.at(&Token::Where) {
+                let mut diag = if self.at_eof() {
+                    self.err_here(
+                        "parse error (possibly incorrect indentation or mismatched \
+                         brackets): the module header has no 'where'"
+                            .to_string(),
+                    )
+                } else {
+                    self.err_here(format!("parse error on input {}", self.peek()))
+                };
+                diag.notes.push(
+                    "a module header is `module Name [(exports)] where`, and the module's \
+                     declarations follow the 'where'. A file without a header is the \
+                     module Main, exporting main."
+                        .to_string(),
+                );
+                return Err(vec![*diag]);
             }
+            self.advance();
         }
 
-        // The module's block opens at the first declaration's column
-        // (Haskell 2010 §10.3: the token after `where`, or the module's
-        // first token when it has no header) — column 0 in practice.
-        let top = if self.at_eof() { 0 } else { self.peek_loc().col.saturating_sub(1) };
-        self.layout = Layout::Block(top);
-        self.module_col = top;
-
-        // Parse declarations, recovering at declaration boundaries: a failed
-        // declaration records its diagnostic and parsing resumes at the next
-        // line at the declaration column that can start a declaration, so
-        // one run reports every independent syntax error instead of only
-        // the first.
         let mut errors: Vec<Diagnostic> = Vec::new();
-        loop {
-            self.skip_separators();
-            if self.at_eof() {
-                break;
-            }
-            let started_at = self.cur();
-            self.pattern_binders.clear();
-            let result = self.parse_decl().and_then(|parsed| {
-                // The declaration is complete. The next token must begin a
-                // new line at the declaration column (the block's `;`) or
-                // end the file; anything else stands on a continuation
-                // line that the declaration has no grammar left for —
-                // GHC's parse error on that token.
-                if self.at_eof() || self.at_separator() {
-                    Ok(parsed)
-                } else {
-                    Err(self.parse_error_on_input())
+        if let Some(brace) = self.brace_follows() {
+            // The body in explicit braces, `module M where { d1; d2 }` or
+            // a headerless `{ d1; d2 }` (Haskell 2010 §5.1 `body`): the
+            // same block as the laid-out one, read by the same reader. No
+            // line of it stands at a known column, so there is no next
+            // declaration to resume at after an error: the first one is
+            // the report.
+            self.pos = brace;
+            self.advance();
+            let body = self.block_items(Block::Braces(brace), |p| {
+                let started_at = p.cur();
+                p.pattern_binders.clear();
+                for decl in p.parse_decl()? {
+                    p.push_decl(&mut decls, decl, started_at);
                 }
+                Ok(true)
             });
-            match result {
-                Ok(parsed) => {
-                    for decl in parsed {
-                        self.push_decl(&mut decls, decl, started_at);
+            let body = body.and_then(|()| {
+                if self.at_eof() {
+                    return Ok(());
+                }
+                let mut diag = self.err_here(format!("parse error on input {}", self.peek()));
+                diag.notes.push(format!(
+                    "the module's body is the block in braces that opens at {} and it \
+                     ended at the '}}' before this token; nothing follows a module's \
+                     body. Declarations belong inside the braces, separated by ';'.",
+                    self.span_of(brace),
+                ));
+                Err(diag)
+            });
+            if let Err(mut e) = body {
+                self.glued_backslash_note(&mut e);
+                self.inner_semicolon_note(&mut e);
+                errors.push(*e);
+            }
+        } else {
+            // The module's implicit block opens at the first declaration's
+            // column (Haskell 2010 §10.3: the token after `where`, or the
+            // module's first token when it has no header) — column 0 in
+            // practice.
+            let top = if self.at_eof() { 0 } else { self.peek_loc().col.saturating_sub(1) };
+            self.layout = Layout::Block(top);
+            self.module_col = top;
+
+            // Parse declarations, recovering at declaration boundaries: a
+            // failed declaration records its diagnostic and parsing resumes
+            // at the next line at the declaration column that can start a
+            // declaration, so one run reports every independent syntax
+            // error instead of only the first. The block reader stops in
+            // front of a token that ends an implicit block; nothing
+            // encloses the module's, so that token is an error of its own
+            // and reading resumes behind it the same way.
+            loop {
+                let mut failed: Option<(Box<Diagnostic>, usize)> = None;
+                let read = self.block_loop(&mut |p| {
+                    let started_at = p.cur();
+                    p.pattern_binders.clear();
+                    let result = p.parse_decl().and_then(|parsed| {
+                        // The declaration is complete. The next token must
+                        // begin a new line at the declaration column (the
+                        // block's `;`) or end the file; anything else
+                        // stands on a continuation line that the
+                        // declaration has no grammar left for — GHC's
+                        // parse error on that token.
+                        if p.at_eof() || p.at_separator() {
+                            Ok(parsed)
+                        } else {
+                            Err(p.parse_error_on_input())
+                        }
+                    });
+                    match result {
+                        Ok(parsed) => {
+                            for decl in parsed {
+                                p.push_decl(&mut decls, decl, started_at);
+                            }
+                        }
+                        Err(e) => failed = Some((e, started_at)),
                     }
-                }
-                Err(mut e) => {
-                    self.glued_backslash_note(&mut e);
-                    self.empty_case_note(&mut e);
-                    self.inner_semicolon_note(&mut e);
-                    errors.push(*e);
-                    // The context is the module's again: every block parses
-                    // its items under `in_layout`, which restores the
-                    // enclosing context on the error path too; a brace the
-                    // failed declaration left open is forgotten with it.
-                    self.layout = Layout::Block(top);
-                    self.brace_stack.clear();
-                    self.recover_to_next_decl(started_at, top);
-                }
+                    Ok(failed.is_none())
+                });
+                debug_assert!(read.is_ok(), "the declaration reader reports through `failed`");
+                let (mut e, started_at) = match failed {
+                    Some(failed) => failed,
+                    None if self.at_eof() => break,
+                    None => (self.parse_error_on_input(), self.cur()),
+                };
+                self.glued_backslash_note(&mut e);
+                self.empty_case_note(&mut e);
+                self.inner_semicolon_note(&mut e);
+                errors.push(*e);
+                // The context is the module's again: every block parses
+                // its items under `in_layout`, which restores the
+                // enclosing context on the error path too; a brace the
+                // failed declaration left open is forgotten with it.
+                self.layout = Layout::Block(top);
+                self.brace_stack.clear();
+                self.recover_to_next_decl(started_at, top);
             }
         }
         if !errors.is_empty() {
@@ -1476,60 +1661,53 @@ impl Parser {
             // GADT constructors: each is `Con :: type`, with the full
             // signature kept in `gadt_type` (the typechecker derives the
             // fields, result-type indices and existentials from it). They
-            // form an implicit layout block like a class body's members.
+            // form a block like a class body's members.
             let mut constructors = Vec::new();
-            if let Some(col) = self.open_block() {
-                self.in_layout(Layout::Block(col), |p| {
-                    loop {
-                        p.skip_separators();
-                        if p.at_block_end() || p.at_block_closer() {
-                            break;
-                        }
-                        // A line at the constructors' column that is not a
-                        // constructor signature closes the block (GHC's
-                        // parse-error(t) rule) — a `deriving` clause, say.
-                        // A constructor is named by an identifier or by
-                        // an operator in parentheses (`(:+:) :: E -> E ->
-                        // E`), as in every prefix use of one.
-                        let con_at = p.span_of(p.cur());
-                        let con_name = match p.bare_paren_conop() {
-                            Some(op) => {
-                                p.advance();
-                                p.declares_no_cons(&op)?;
-                                p.advance();
-                                p.advance();
-                                op
-                            }
-                            None if matches!(p.peek(), Token::UpperIdent(_)) => {
-                                p.expect_upper_ident()?
-                            }
-                            None => break,
-                        };
-                        p.expect(&Token::DblColon)?;
-                        // The arguments of a constructor signature may
-                        // carry strictness flags (`MkT :: !Int -> T`);
-                        // the arrow parser collects them along the
-                        // signature's own arrows (`gadt_strict`).
-                        p.gadt_strict = Some(Vec::new());
-                        let ty = p.parse_type();
-                        let strict = p.gadt_strict.take().unwrap_or_default();
-                        let ty = ty?;
-                        constructors.push(Constructor {
-                            name: con_name,
-                            external_name: None,
-                            fields: ConstructorFields::Positional(vec![]),
-                            gadt_type: Some(ty),
-                            existential_vars: vec![],
-                            existential_constraints: vec![],
-                            strict,
-                            declared_infix: false,
-                            fixity: None,
-                            span: Some(con_at),
-                        });
+            let block = self.open_block();
+            self.block_items(block, |p| {
+                // A line at the constructors' column that is not a
+                // constructor signature closes the block (GHC's
+                // parse-error(t) rule) — a `deriving` clause, say.
+                // A constructor is named by an identifier or by
+                // an operator in parentheses (`(:+:) :: E -> E ->
+                // E`), as in every prefix use of one.
+                let con_at = p.span_of(p.cur());
+                let con_name = match p.bare_paren_conop() {
+                    Some(op) => {
+                        p.advance();
+                        p.declares_no_cons(&op)?;
+                        p.advance();
+                        p.advance();
+                        op
                     }
-                    Ok(())
-                })?;
-            }
+                    None if matches!(p.peek(), Token::UpperIdent(_)) => {
+                        p.expect_upper_ident()?
+                    }
+                    None => return Ok(false),
+                };
+                p.expect(&Token::DblColon)?;
+                // The arguments of a constructor signature may
+                // carry strictness flags (`MkT :: !Int -> T`);
+                // the arrow parser collects them along the
+                // signature's own arrows (`gadt_strict`).
+                p.gadt_strict = Some(Vec::new());
+                let ty = p.parse_type();
+                let strict = p.gadt_strict.take().unwrap_or_default();
+                let ty = ty?;
+                constructors.push(Constructor {
+                    name: con_name,
+                    external_name: None,
+                    fields: ConstructorFields::Positional(vec![]),
+                    gadt_type: Some(ty),
+                    existential_vars: vec![],
+                    existential_constraints: vec![],
+                    strict,
+                    declared_infix: false,
+                    fixity: None,
+                    span: Some(con_at),
+                });
+                Ok(true)
+            })?;
 
             let deriving = self.parse_deriving()?;
             return Ok(Decl::DataDef {
@@ -1572,35 +1750,46 @@ impl Parser {
     /// and the type variables the head has already bound. The name is an
     /// `UpperIdent`, a type operator in prefix form (`data (:+:) a b`), or
     /// a type operator written between its two parameters — `data a :+: b`,
-    /// `data (f :*: g) p` (GHC's TypeOperators, on in its default
-    /// language) — which is the same declaration as the prefix form.
+    /// `data (f :*: g) p`, ``data a `Pair` b`` (GHC's TypeOperators, on in
+    /// its default language) — which is the same declaration as the prefix
+    /// form.
     fn parse_type_decl_head(&mut self) -> PResult<(String, usize, Vec<String>)> {
-        let infix_at = |p: &Self, k: usize| -> Option<(String, String, String)> {
-            match (&p.nth(k).token, &p.nth(k + 1).token, &p.nth(k + 2).token) {
-                (Token::Ident(a), Token::Operator(op), Token::Ident(b))
-                    if Self::is_type_operator(op) =>
-                {
-                    Some((a.clone(), op.clone(), b.clone()))
-                }
-                _ => None,
-            }
+        // The infix head starting `k` tokens ahead: its two parameters,
+        // the name, and how many tokens spell the operator — one for a
+        // symbolic operator, three for a name in backticks.
+        let infix_at = |p: &Self, k: usize| -> Option<(String, String, String, usize)> {
+            let Token::Ident(a) = &p.nth(k).token else { return None };
+            let (op, len) = match (&p.nth(k + 1).token, &p.nth(k + 2).token, &p.nth(k + 3).token) {
+                (Token::Operator(op), _, _) if Self::is_type_operator(op) => (op.clone(), 1),
+                (Token::Backtick, Token::UpperIdent(name), Token::Backtick) => (name.clone(), 3),
+                _ => return None,
+            };
+            let Token::Ident(b) = &p.nth(k + 1 + len).token else { return None };
+            Some((a.clone(), op, b.clone(), len))
         };
-        if let Some((a, op, b)) = infix_at(self, 0) {
-            self.advance();
-            let name_tok = self.cur();
-            self.advance();
-            self.advance();
+        // Consume an infix head whose left parameter is the current token;
+        // the name's token is the result.
+        let take = |p: &mut Self, len: usize| -> usize {
+            p.advance();
+            if len == 3 {
+                p.advance();
+            }
+            let name_tok = p.cur();
+            for _ in 0..len.div_ceil(2) + 1 {
+                p.advance();
+            }
+            name_tok
+        };
+        if let Some((a, op, b, len)) = infix_at(self, 0) {
+            let name_tok = take(self, len);
             return Ok((op, name_tok, vec![a, b]));
         }
         if self.at(&Token::LeftParen)
-            && let Some((a, op, b)) = infix_at(self, 1)
-            && self.nth(4).token == Token::RightParen
+            && let Some((a, op, b, len)) = infix_at(self, 1)
+            && self.nth(3 + len).token == Token::RightParen
         {
             self.advance();
-            self.advance();
-            let name_tok = self.cur();
-            self.advance();
-            self.advance();
+            let name_tok = take(self, len);
             self.advance();
             return Ok((op, name_tok, vec![a, b]));
         }
@@ -1909,6 +2098,7 @@ impl Parser {
                 }
                 if self.at(&Token::Comma) {
                     self.advance();
+                    self.no_trailing_comma("record declaration")?;
                 } else {
                     break;
                 }
@@ -2118,6 +2308,9 @@ impl Parser {
                 // the first's signature (`{ a, b :: T }`) or has its own
                 // (`{ a :: T, b :: U }`).
                 let one_field = |p: &Self| -> PResult<()> {
+                    if p.at(&Token::Comma) && p.nth(1).token == Token::RightBrace {
+                        return Err(Self::trailing_comma_error(p.nth(1), "record declaration"));
+                    }
                     if p.at(&Token::Comma) {
                         return Err(p.err_here(format!(
                             "A newtype has exactly one field, so 'newtype {} = \
@@ -2185,18 +2378,35 @@ impl Parser {
     fn parse_import_decl(&mut self) -> PResult<Decl> {
         self.expect(&Token::Import)?;
 
-        let qualified = if self.at(&Token::Qualified) {
+        // `qualified` stands before the module name (Haskell 2010 §5.3) or
+        // after it (GHC's ImportQualifiedPost, part of its default
+        // language): one flag, read at either place — and at one of them
+        // only, as in GHC.
+        let mut qualified = false;
+        if self.at(&Token::Qualified) {
             self.advance();
-            true
-        } else {
-            false
-        };
+            qualified = true;
+        }
 
         // The import stands at its module name: an error about the
         // module, or about a name the import asks of it, points there.
         let span = self.span_of(self.cur());
         let module_path: Vec<String> =
             self.expect_module_name()?.split('.').map(str::to_string).collect();
+        if self.at(&Token::Qualified) {
+            if qualified {
+                let mut diag = self.err_here(
+                    "Multiple occurrences of 'qualified' in one import".to_string());
+                diag.notes.push(
+                    "'qualified' is written once: before the module name ('import \
+                     qualified M as X') or after it ('import M qualified as X')."
+                        .to_string(),
+                );
+                return Err(diag);
+            }
+            self.advance();
+            qualified = true;
+        }
 
         // `as X` — 'as' is not a keyword, so it is read as an identifier.
         // Haskell 2010 §5.3: `impdecl → import [qualified] modid [as modid]
@@ -2773,9 +2983,7 @@ impl Parser {
         // block (§10.3: the next line is not indented past the enclosing
         // block) are the same declaration: a class with no methods.
         let mut methods = Vec::new();
-        let Some(method_col) = self.open_body_block("class")? else {
-            return Ok(vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods, span }]);
-        };
+        let body = self.open_body_block("class")?;
 
         // The head token of each method's first default equation, and the
         // method whose default equations the previous member line belonged
@@ -2787,80 +2995,74 @@ impl Parser {
         // methods (Haskell 2010 §4.3.1 `cdecl`); they govern the module
         // like top-level ones.
         let mut fixities: Vec<Decl> = Vec::new();
-        self.in_layout(Layout::Block(method_col), |p| {
-            loop {
-                p.skip_separators();
-                if p.at_block_end() || p.at_block_closer() {
-                    break;
-                }
-                if matches!(p.peek(), Token::Infixl | Token::Infixr | Token::Infix) {
-                    fixities.extend(p.parse_fixity_decl()?);
-                    continue;
-                }
-
-                // A token no member begins with closes the body (the
-                // parse-error(t) rule); the declaration loop reports it.
-                if !p.starts_member() {
-                    break;
-                }
-                // A member is a declaration like any other (Haskell 2010
-                // §4.3.1 `cdecl → gendecl | (funlhs | var) rhs`): a
-                // signature line declares methods, a function head defines
-                // a method's default, prefix or infix alike.
-                let head_tok = p.cur();
-                let (name, clause) = match p.parse_decl_head()? {
-                    DeclHead::Signature(names) => {
-                        p.expect(&Token::DblColon)?;
-                        let ty = p.parse_type()?;
-                        for (i, (name, tok)) in names.into_iter().enumerate() {
-                            let at = if i == 0 { head_tok } else { tok };
-                            p.declare(&name, DeclaredAs::Method(class_name.clone()), at);
-                            methods.push(ClassMethod {
-                                name,
-                                ty: ty.clone(),
-                                default_clauses: None,
-                                span: Some(p.span_of(at)),
-                            });
-                        }
-                        open_default = None;
-                        continue;
-                    }
-                    DeclHead::Function(lhs) => (lhs.name.clone(), p.finish_clause(lhs, head_tok)?),
-                    DeclHead::Pattern(_) => {
-                        return Err(p.pattern_binding_in_body_error(head_tok, p.cur(), "class"));
-                    }
-                };
-
-                // Attach to the matching method signature
-                let Some(m) = methods.iter_mut().find(|m| m.name == name) else {
-                    return Err(Box::new(Diagnostic::parse_at(format!(
-                        "Default implementation for '{}' has no preceding type signature in class '{}'",
-                        name, class_name
-                    ), clause.span)));
-                };
-                match &mut m.default_clauses {
-                    Some(clauses)
-                        if open_default.as_deref() == Some(name.as_str())
-                            && clauses.first().is_some_and(|c| !c.patterns.is_empty()) =>
-                    {
-                        clauses.push(clause)
-                    }
-                    Some(_) => {
-                        return Err(p.conflicting_method_err(
-                            &name,
-                            default_toks[&name],
-                            head_tok,
-                            &format!("class '{}'", class_name),
-                        ));
-                    }
-                    None => {
-                        m.default_clauses = Some(vec![clause]);
-                        default_toks.insert(name.clone(), head_tok);
-                    }
-                }
-                open_default = Some(name);
+        self.block_items(body, |p| {
+            if matches!(p.peek(), Token::Infixl | Token::Infixr | Token::Infix) {
+                fixities.extend(p.parse_fixity_decl()?);
+                return Ok(true);
             }
-            Ok(())
+
+            // A token no member begins with closes the body (the
+            // parse-error(t) rule); the declaration loop reports it.
+            if !p.starts_member() {
+                return Ok(false);
+            }
+            // A member is a declaration like any other (Haskell 2010
+            // §4.3.1 `cdecl → gendecl | (funlhs | var) rhs`): a
+            // signature line declares methods, a function head defines
+            // a method's default, prefix or infix alike.
+            let head_tok = p.cur();
+            let (name, clause) = match p.parse_decl_head()? {
+                DeclHead::Signature(names) => {
+                    p.expect(&Token::DblColon)?;
+                    let ty = p.parse_type()?;
+                    for (i, (name, tok)) in names.into_iter().enumerate() {
+                        let at = if i == 0 { head_tok } else { tok };
+                        p.declare(&name, DeclaredAs::Method(class_name.clone()), at);
+                        methods.push(ClassMethod {
+                            name,
+                            ty: ty.clone(),
+                            default_clauses: None,
+                            span: Some(p.span_of(at)),
+                        });
+                    }
+                    open_default = None;
+                    return Ok(true);
+                }
+                DeclHead::Function(lhs) => (lhs.name.clone(), p.finish_clause(lhs, head_tok)?),
+                DeclHead::Pattern(_) => {
+                    return Err(p.pattern_binding_in_body_error(head_tok, p.cur(), "class"));
+                }
+            };
+
+            // Attach to the matching method signature
+            let Some(m) = methods.iter_mut().find(|m| m.name == name) else {
+                return Err(Box::new(Diagnostic::parse_at(format!(
+                    "Default implementation for '{}' has no preceding type signature in class '{}'",
+                    name, class_name
+                ), clause.span)));
+            };
+            match &mut m.default_clauses {
+                Some(clauses)
+                    if open_default.as_deref() == Some(name.as_str())
+                        && clauses.first().is_some_and(|c| !c.patterns.is_empty()) =>
+                {
+                    clauses.push(clause)
+                }
+                Some(_) => {
+                    return Err(p.conflicting_method_err(
+                        &name,
+                        default_toks[&name],
+                        head_tok,
+                        &format!("class '{}'", class_name),
+                    ));
+                }
+                None => {
+                    m.default_clauses = Some(vec![clause]);
+                    default_toks.insert(name.clone(), head_tok);
+                }
+            }
+            open_default = Some(name);
+            Ok(true)
         })?;
 
         let mut decls = vec![Decl::ClassDecl { name: class_name, type_var, superclasses, methods, span }];
@@ -2902,79 +3104,70 @@ impl Parser {
         // instance defines no method: every method is the class's default.
         // The following declarations are NOT its methods.
         let mut methods = Vec::new();
-        let Some(method_col) = self.open_body_block("instance")? else {
-            return Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods, span }]);
-        };
+        let body = self.open_body_block("instance")?;
 
         // The head token of each method's first equation, parallel to
         // `methods`.
         let mut method_toks: Vec<usize> = Vec::new();
-        self.in_layout(Layout::Block(method_col), |p| {
-            loop {
-                p.skip_separators();
-                if p.at_block_end() || p.at_block_closer() {
-                    break;
+        self.block_items(body, |p| {
+            // A token no method begins with closes the body (the
+            // parse-error(t) rule); the declaration loop reports it.
+            if !p.starts_member() {
+                return Ok(false);
+            }
+            // A method definition is a function binding like any other
+            // (Haskell 2010 §4.3.2 `idecl → (funlhs | var) rhs`), read
+            // by the one declaration-head parser: `show x = …`, `x <> y
+            // = …`, `V a b == V c d = …`, `A == A = True`.
+            let head_tok = p.cur();
+            let (name, clause) = match p.parse_decl_head()? {
+                DeclHead::Function(lhs) => (lhs.name.clone(), p.finish_clause(lhs, head_tok)?),
+                DeclHead::Signature(_) => {
+                    let mut diag = Diagnostic::parse_at(
+                        format!(
+                            "Illegal type signature in instance declaration: '{} :: …'",
+                            p.source_text(head_tok, p.cur())
+                        ),
+                        p.span_of(head_tok),
+                    );
+                    diag.notes.push(
+                        "a method's type is declared once, in its class; an instance \
+                         only defines it. Remove the signature line. (GHC accepts a \
+                         signature here under its InstanceSigs extension, which its \
+                         default language enables; mata-ll does not have it.)"
+                            .to_string(),
+                    );
+                    return Err(Box::new(diag));
                 }
-
-                // A token no method begins with closes the body (the
-                // parse-error(t) rule); the declaration loop reports it.
-                if !p.starts_member() {
-                    break;
+                DeclHead::Pattern(_) => {
+                    return Err(p.pattern_binding_in_body_error(head_tok, p.cur(), "instance"));
                 }
-                // A method definition is a function binding like any other
-                // (Haskell 2010 §4.3.2 `idecl → (funlhs | var) rhs`), read
-                // by the one declaration-head parser: `show x = …`, `x <> y
-                // = …`, `V a b == V c d = …`, `A == A = True`.
-                let head_tok = p.cur();
-                let (name, clause) = match p.parse_decl_head()? {
-                    DeclHead::Function(lhs) => (lhs.name.clone(), p.finish_clause(lhs, head_tok)?),
-                    DeclHead::Signature(_) => {
-                        let mut diag = Diagnostic::parse_at(
-                            format!(
-                                "Illegal type signature in instance declaration: '{} :: …'",
-                                p.source_text(head_tok, p.cur())
-                            ),
-                            p.span_of(head_tok),
-                        );
-                        diag.notes.push(
-                            "a method's type is declared once, in its class; an instance \
-                             only defines it. Remove the signature line. (GHC accepts a \
-                             signature here under its InstanceSigs extension, which its \
-                             default language enables; mata-ll does not have it.)"
-                                .to_string(),
-                        );
-                        return Err(Box::new(diag));
-                    }
-                    DeclHead::Pattern(_) => {
-                        return Err(p.pattern_binding_in_body_error(head_tok, p.cur(), "instance"));
-                    }
-                };
+            };
 
-                // The equations of one method group like a top-level
-                // function's (`push_decl`): an equation continues the method
-                // the previous line was defining, or starts a method — which
-                // must then be one this body has not defined yet.
-                match methods.last_mut() {
-                    Some(InstanceMethod { name: last, clauses })
-                        if *last == name && clauses.first().is_some_and(|c| !c.patterns.is_empty()) =>
-                    {
-                        clauses.push(clause)
+            // The equations of one method group like a top-level
+            // function's (`push_decl`): an equation continues the method
+            // the previous line was defining, or starts a method — which
+            // must then be one this body has not defined yet.
+            match methods.last_mut() {
+                Some(InstanceMethod { name: last, clauses })
+                    if *last == name && clauses.first().is_some_and(|c| !c.patterns.is_empty()) =>
+                {
+                    clauses.push(clause)
+                }
+                _ => {
+                    if let Some(i) = methods.iter().position(|m| m.name == name) {
+                        return Err(p.conflicting_method_err(
+                            &name,
+                            method_toks[i],
+                            head_tok,
+                            &format!("this instance of '{}'", class_name),
+                        ));
                     }
-                    _ => {
-                        if let Some(i) = methods.iter().position(|m| m.name == name) {
-                            return Err(p.conflicting_method_err(
-                                &name,
-                                method_toks[i],
-                                head_tok,
-                                &format!("this instance of '{}'", class_name),
-                            ));
-                        }
-                        methods.push(InstanceMethod { name, clauses: vec![clause] });
-                        method_toks.push(head_tok);
-                    }
+                    methods.push(InstanceMethod { name, clauses: vec![clause] });
+                    method_toks.push(head_tok);
                 }
             }
-            Ok(())
+            Ok(true)
         })?;
 
         Ok(vec![Decl::InstanceDecl { class_name, target_type, context, methods, span }])
@@ -3069,62 +3262,55 @@ impl Parser {
 
         self.expect(&Token::Where)?;
 
-        // The equations form an implicit layout block; an empty one
-        // (`type family F a where` followed by the next declaration) is
+        // The equations form a block; an empty one (`type family F a
+        // where` followed by the next declaration, or `where {}`) is
         // legal — an open family with no equations.
         let mut equations = Vec::new();
-        if let Some(col) = self.open_block() {
-            self.in_layout(Layout::Block(col), |p| {
-                loop {
-                    p.skip_separators();
-                    if p.at_block_end() || p.at_block_closer() {
+        let block = self.open_block();
+        self.block_items(block, |p| {
+            // Each equation: FamilyName argType... = resultType. A
+            // token no equation begins with closes the block (the
+            // parse-error(t) rule); the declaration loop reports it.
+            let Token::UpperIdent(eq_name) = p.peek().clone() else { return Ok(false) };
+            if eq_name != name {
+                return Err(p.err_here(format!(
+                    "Expected an equation of type family '{}' (each line of its \
+                     block begins with the family's name), found '{}'",
+                    name, eq_name
+                )));
+            }
+            let eq_at = p.span_of(p.cur());
+            p.advance(); // consume family name
+            let mut args = Vec::new();
+            // The patterns may hold wildcards; the result may not
+            // (it has to name a type).
+            p.family_wildcards = Some(0);
+            let mut parsed_args: PResult<()> = Ok(());
+            while !p.at(&Token::Eq) && !p.at_eof() {
+                match p.parse_type_atom() {
+                    Ok(arg) => args.push(arg),
+                    Err(e) => {
+                        parsed_args = Err(e);
                         break;
                     }
-                    // Each equation: FamilyName argType... = resultType. A
-                    // token no equation begins with closes the block (the
-                    // parse-error(t) rule); the declaration loop reports it.
-                    let Token::UpperIdent(eq_name) = p.peek().clone() else { break };
-                    if eq_name != name {
-                        return Err(p.err_here(format!(
-                            "Expected an equation of type family '{}' (each line of its \
-                             block begins with the family's name), found '{}'",
-                            name, eq_name
-                        )));
-                    }
-                    let eq_at = p.span_of(p.cur());
-                    p.advance(); // consume family name
-                    let mut args = Vec::new();
-                    // The patterns may hold wildcards; the result may not
-                    // (it has to name a type).
-                    p.family_wildcards = Some(0);
-                    let mut parsed_args: PResult<()> = Ok(());
-                    while !p.at(&Token::Eq) && !p.at_eof() {
-                        match p.parse_type_atom() {
-                            Ok(arg) => args.push(arg),
-                            Err(e) => {
-                                parsed_args = Err(e);
-                                break;
-                            }
-                        }
-                    }
-                    p.family_wildcards = None;
-                    parsed_args?;
-                    p.expect(&Token::Eq)?;
-                    if p.at(&Token::Underscore) {
-                        return Err(p.err_here(format!(
-                            "A wildcard '_' cannot be the result of a type family equation: \
-                             the result is the type an application of '{}' stands for, so it \
-                             has to name one (a wildcard is a pattern: it may stand for an \
-                             argument on the left of '=')",
-                            name
-                        )));
-                    }
-                    let result = p.parse_type()?;
-                    equations.push(TypeFamilyEq { args, result, span: Some(eq_at) });
                 }
-                Ok(())
-            })?;
-        }
+            }
+            p.family_wildcards = None;
+            parsed_args?;
+            p.expect(&Token::Eq)?;
+            if p.at(&Token::Underscore) {
+                return Err(p.err_here(format!(
+                    "A wildcard '_' cannot be the result of a type family equation: \
+                     the result is the type an application of '{}' stands for, so it \
+                     has to name one (a wildcard is a pattern: it may stand for an \
+                     argument on the left of '=')",
+                    name
+                )));
+            }
+            let result = p.parse_type()?;
+            equations.push(TypeFamilyEq { args, result, span: Some(eq_at) });
+            Ok(true)
+        })?;
 
         Ok(vec![Decl::TypeFamily { name, params, equations, span }])
     }
@@ -4282,18 +4468,16 @@ impl Parser {
         }
         self.advance();
 
-        // Bindings must be indented past the enclosing block's column, or
-        // the `where` is empty and the next line is the next definition.
-        let Some(where_col) = self.open_block() else {
-            return Ok(Vec::new());
-        };
-
-        self.parse_local_decls(where_col, "__wtup_")
+        // Laid-out bindings must be indented past the enclosing block's
+        // column, or the `where` is empty and the next line is the next
+        // definition.
+        let block = self.open_block();
+        self.parse_local_decls(block, "__wtup_")
     }
 
     /// The declarations of a local binding group — a `where` block or the
-    /// bindings of a `let` (Haskell 2010 §4.4.3 `decls`), whose implicit
-    /// block starts at column `col` — up to the token that ends the block.
+    /// bindings of a `let` (Haskell 2010 §4.4.3 `decls`), whose block
+    /// `block` has just been opened — up to and including the block's end.
     /// Each is read by the one declaration-head parser (`parse_decl_head`),
     /// so a local group takes every form the top level takes: signatures
     /// (`h :: T`, `(<+>) :: T`, `a, b :: T`), fixity declarations,
@@ -4304,97 +4488,91 @@ impl Parser {
     /// group, whose operator shadows an outer one of the same name with
     /// its own type and fixity. `fresh_prefix` names the scrutinee
     /// bindings of the group's pattern bindings.
-    fn parse_local_decls(&mut self, col: usize, fresh_prefix: &str) -> PResult<Vec<LocalDef>> {
+    fn parse_local_decls(&mut self, block: Block, fresh_prefix: &str) -> PResult<Vec<LocalDef>> {
         let mut fresh_counter = 0usize;
         let mut sigs: Vec<(String, Type, Span)> = Vec::new();
         let mut fixities: Vec<(String, (Assoc, u8), Span)> = Vec::new();
         let mut entries: Vec<LocalEntry> = Vec::new();
-        self.in_layout(Layout::Block(col), |p| {
-            loop {
-                p.skip_separators();
-                // `in` at the bindings' own column closes a let group by
-                // the parse-error(t) rule (it is in `at_block_closer`), as
-                // do a comprehension's `,` and `]`.
-                if p.at_block_end() || p.at_block_closer() {
-                    break;
+        // `in` at the bindings' own column closes an implicit let group by
+        // the parse-error(t) rule (it is in `at_block_closer`), as do a
+        // comprehension's `,` and `]`.
+        self.block_items(block, |p| {
+            if matches!(p.peek(), Token::Infixl | Token::Infixr | Token::Infix) {
+                let (assoc, prec, ops) = p.parse_fixity_ops()?;
+                for (op, tok) in ops {
+                    fixities.push((op, (assoc, prec), p.span_of(tok)));
                 }
-                if matches!(p.peek(), Token::Infixl | Token::Infixr | Token::Infix) {
-                    let (assoc, prec, ops) = p.parse_fixity_ops()?;
-                    for (op, tok) in ops {
-                        fixities.push((op, (assoc, prec), p.span_of(tok)));
+                return Ok(true);
+            }
+            // A qualified name begins no binding, and nothing outside
+            // the block could take it either: say why here.
+            if let Token::QualIdent(name) = p.peek().clone() {
+                return Err(p.qualified_binder_error(&name));
+            }
+            // A token no declaration begins with closes the block (the
+            // parse-error(t) rule) — a guard's `=` or `->` right after
+            // a `let` qualifier's last binding (`| let d = v - n = …`),
+            // an operator at the bindings' column. The enclosing
+            // construct reads it next and reports it if nothing there
+            // takes it either.
+            if !p.starts_binding() {
+                return Ok(false);
+            }
+            let head_tok = p.cur();
+            let span = p.span_of(head_tok);
+            match p.parse_decl_head()? {
+                // A signature line: recorded now, attached to its
+                // equations when the block closes.
+                DeclHead::Signature(names) => {
+                    p.expect(&Token::DblColon)?;
+                    let ty = p.parse_type()?;
+                    for (name, _) in names {
+                        sigs.push((name, ty.clone(), span));
                     }
-                    continue;
                 }
-                // A qualified name begins no binding, and nothing outside
-                // the block could take it either: say why here.
-                if let Token::QualIdent(name) = p.peek().clone() {
-                    return Err(p.qualified_binder_error(&name));
+                DeclHead::Function(lhs) => {
+                    if p.at(&Token::DblColon) {
+                        return Err(Self::signature_with_arguments_error(&lhs, span));
+                    }
+                    p.check_linear(head_tok, &format!("an equation for '{}'", lhs.name))?;
+                    let mut lhs = lhs;
+                    let lazy = p.take_lazy_patterns(&mut lhs.patterns);
+                    // The guard chain is kept raw for
+                    // `close_local_group`, which knows the next
+                    // equation to fall through to.
+                    let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
+                    let where_binds = Self::under_patterns(lazy, where_binds);
+                    entries.push(LocalEntry::Equation(LocalEquation {
+                        name: lhs.name,
+                        patterns: lhs.patterns,
+                        rhs,
+                        where_binds,
+                        span,
+                        operand_cons: lhs.operand_cons,
+                    }));
                 }
-                // A token no declaration begins with closes the block (the
-                // parse-error(t) rule) — a guard's `=` or `->` right after
-                // a `let` qualifier's last binding (`| let d = v - n = …`),
-                // an operator at the bindings' column. The enclosing
-                // construct reads it next and reports it if nothing there
-                // takes it either.
-                if !p.starts_binding() {
-                    break;
-                }
-                let head_tok = p.cur();
-                let span = p.span_of(head_tok);
-                match p.parse_decl_head()? {
-                    // A signature line: recorded now, attached to its
-                    // equations when the block closes.
-                    DeclHead::Signature(names) => {
-                        p.expect(&Token::DblColon)?;
-                        let ty = p.parse_type()?;
-                        for (name, _) in names {
-                            sigs.push((name, ty.clone(), span));
-                        }
+                DeclHead::Pattern(pattern) => {
+                    let text = p.pattern_text(head_tok, p.cur(), &pattern);
+                    p.expect_pattern_binding_rhs(head_tok)?;
+                    p.check_linear(head_tok, "a pattern binding")?;
+                    let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
+                    let body = p.rhs_expr(rhs, where_binds, crate::ast::GUARDED_BINDING_FAILURE);
+                    let fresh = format!("{fresh_prefix}{fresh_counter}");
+                    fresh_counter += 1;
+                    let (strict, mut pattern) = Self::binding_root(pattern);
+                    let lazy = p.take_lazy_patterns(std::slice::from_mut(&mut pattern));
+                    let mut defs = Self::local_pattern_binding(pattern, body, fresh, &text, strict, lazy);
+                    // Every binding the pattern binding lowers to
+                    // stands for it, at its position.
+                    for d in &mut defs {
+                        d.span = Some(span);
                     }
-                    DeclHead::Function(lhs) => {
-                        if p.at(&Token::DblColon) {
-                            return Err(Self::signature_with_arguments_error(&lhs, span));
-                        }
-                        p.check_linear(head_tok, &format!("an equation for '{}'", lhs.name))?;
-                        let mut lhs = lhs;
-                        let lazy = p.take_lazy_patterns(&mut lhs.patterns);
-                        // The guard chain is kept raw for
-                        // `close_local_group`, which knows the next
-                        // equation to fall through to.
-                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
-                        let where_binds = Self::under_patterns(lazy, where_binds);
-                        entries.push(LocalEntry::Equation(LocalEquation {
-                            name: lhs.name,
-                            patterns: lhs.patterns,
-                            rhs,
-                            where_binds,
-                            span,
-                            operand_cons: lhs.operand_cons,
-                        }));
-                    }
-                    DeclHead::Pattern(pattern) => {
-                        let text = p.pattern_text(head_tok, p.cur(), &pattern);
-                        p.expect_pattern_binding_rhs(head_tok)?;
-                        p.check_linear(head_tok, "a pattern binding")?;
-                        let (rhs, where_binds) = p.parse_rhs(&Token::Eq)?;
-                        let body = p.rhs_expr(rhs, where_binds, crate::ast::GUARDED_BINDING_FAILURE);
-                        let fresh = format!("{fresh_prefix}{fresh_counter}");
-                        fresh_counter += 1;
-                        let (strict, mut pattern) = Self::binding_root(pattern);
-                        let lazy = p.take_lazy_patterns(std::slice::from_mut(&mut pattern));
-                        let mut defs = Self::local_pattern_binding(pattern, body, fresh, &text, strict, lazy);
-                        // Every binding the pattern binding lowers to
-                        // stands for it, at its position.
-                        for d in &mut defs {
-                            d.span = Some(span);
-                        }
-                        let bound =
-                            Self::user_names(&defs).map(|v| (v.to_string(), span)).collect();
-                        entries.push(LocalEntry::Lowered { defs, bound });
-                    }
+                    let bound =
+                        Self::user_names(&defs).map(|v| (v.to_string(), span)).collect();
+                    entries.push(LocalEntry::Lowered { defs, bound });
                 }
             }
-            Ok(())
+            Ok(true)
         })?;
         self.close_local_group(entries, sigs, fixities)
     }
@@ -4602,12 +4780,16 @@ impl Parser {
         }
     }
 
-    /// Infix type operators (`f :+: g`, `f :*: g`), sitting between the arrow
-    /// layer (looser) and application (tighter). Only symbolic operators that
-    /// begin with `:` are type operators — a type-level operator is a type
-    /// CONSTRUCTOR, exactly as `:`-leading value operators are data
-    /// constructors — which keeps `%` (multiplicity), `.` (forall / qualifier)
-    /// and `..` out. The chain is returned flat (`Type::OpChain`): its
+    /// Infix type operators (`f :+: g`, `f :*: g`, ``a `Either` b``), sitting
+    /// between the arrow layer (looser) and application (tighter). Of the
+    /// symbolic operators only those that begin with `:` are type operators
+    /// — a type-level operator is a type CONSTRUCTOR, exactly as `:`-leading
+    /// value operators are data constructors — which keeps `%`
+    /// (multiplicity), `.` (forall / qualifier) and `..` out; a name in
+    /// backticks is an operator in a type as it is in an expression
+    /// (Haskell 2010 §4.1.2 with GHC's TypeOperators, on in its default
+    /// language): a type constructor, qualified or not, or a type variable
+    /// (`backtick_type_operator`). The chain is returned flat (`Type::OpChain`): its
     /// grouping depends on the fixity of the TYPE each operator names in the
     /// module's scope (a module's `infixr 6 :*:` / `infixr 5 :+:` group
     /// `a :+: b :*: c` as `a :+: (b :*: c)`), which module resolution
@@ -4616,16 +4798,37 @@ impl Parser {
         op.starts_with(':') && op.len() > 1
     }
 
+    /// The name of the backtick operator the current token opens in a
+    /// type — `` `Either` ``, `` `M.Map` ``, `` `f` `` — three tokens; `None`
+    /// when the backtick opens no such operator (it then belongs to
+    /// whatever encloses the type: the constructor of an infix constructor
+    /// declaration is read before any type sees it).
+    fn backtick_type_operator(&self) -> Option<String> {
+        if !self.at(&Token::Backtick) || self.nth(2).token != Token::Backtick {
+            return None;
+        }
+        match &self.nth(1).token {
+            Token::UpperIdent(n) | Token::QualUpperIdent(n) | Token::Ident(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
     fn parse_type_op(&mut self) -> PResult<Type> {
         let first = self.parse_type_app()?;
         let mut rest: Vec<(ChainOp, Type)> = Vec::new();
         loop {
-            let op = match self.peek() {
-                Token::Operator(o) if Self::is_type_operator(o) => o.clone(),
+            let (op, tokens) = match self.peek() {
+                Token::Operator(o) if Self::is_type_operator(o) => (o.clone(), 1),
+                Token::Backtick => match self.backtick_type_operator() {
+                    Some(name) => (name, 3),
+                    None => break,
+                },
                 _ => break,
             };
             let span = self.span_of(self.cur());
-            self.advance();
+            for _ in 0..tokens {
+                self.advance();
+            }
             let operand = self.parse_type_app()?;
             rest.push((ChainOp { name: op, span }, operand));
         }
@@ -5099,16 +5302,14 @@ impl Parser {
     /// the guard qualifier and the comprehension qualifier so they bind
     /// identically.
     fn parse_let_binds(&mut self) -> PResult<Vec<LocalDef>> {
-        // The first binding's column is the group's layout block: a later
-        // line at that column is the next binding, a line indented less
-        // closes the group (so a do-block's next statement, at the `let`
-        // line's own indent, is never read as a binding). An empty group
-        // (`let` followed by a line at or left of the enclosing block's
-        // column) is reported by the caller.
-        let Some(let_col) = self.open_block() else {
-            return Ok(Vec::new());
-        };
-        self.parse_local_decls(let_col, "__tup_")
+        // Laid out, the first binding's column is the group's block: a
+        // later line at that column is the next binding, a line indented
+        // less closes the group (so a do-block's next statement, at the
+        // `let` line's own indent, is never read as a binding). A group
+        // may be empty: `let {}`, or a `let` followed by a line at or left
+        // of the enclosing block's column.
+        let block = self.open_block();
+        self.parse_local_decls(block, "__tup_")
     }
 
     /// The body of a let-expression, the `in` already consumed: `let binds
@@ -5312,23 +5513,24 @@ impl Parser {
         // indented past the enclosing block's column (a continuation line,
         // like an application argument's); a brace at or left of the block
         // column stands behind the block's `;` and is never seen here.
+        // A `{` directly after an expression is nothing else (Haskell 2010
+        // §3: `aexp → aexp⟨qcon⟩ { fbind1 , … , fbindn }`; a block's brace
+        // follows its keyword), so what is wrong inside the braces is
+        // reported there.
         while self.at(&Token::LeftBrace) {
-            let save_pos = self.checkpoint();
-            if let Ok(updates) = self.try_parse_record_update() {
-                expr = Expr::RecordUpdate {
-                    expr: Box::new(expr),
-                    updates,
-                };
-            } else {
-                self.rewind(save_pos);
-                break;
-            }
+            let updates = self.parse_record_update(at)?;
+            expr = Expr::RecordUpdate {
+                expr: Box::new(expr),
+                updates,
+            };
         }
 
         Ok(expr)
     }
 
-    fn try_parse_record_update(&mut self) -> PResult<Vec<(String, Expr)>> {
+    /// The brace group of a record update, `{ f1 = e1, … }`; `record_at`
+    /// is where the updated expression begins.
+    fn parse_record_update(&mut self, record_at: Span) -> PResult<Vec<(String, Expr)>> {
         self.expect(&Token::LeftBrace)?;
         let mut updates = Vec::new();
         loop {
@@ -5344,12 +5546,21 @@ impl Parser {
             updates.push((field_name, value));
             if self.at(&Token::Comma) {
                 self.advance();
+                self.no_trailing_comma("record update")?;
             } else {
                 break;
             }
         }
         if updates.is_empty() {
-            return Err(self.err_here("Empty record update".to_string()));
+            // At the expression, as GHC reports it.
+            let mut diag = Diagnostic::parse_at("Empty record update".to_string(), record_at);
+            diag.notes.push(
+                "braces after an expression update the record it evaluates to, and an \
+                 update names at least one field: 'r { field = value }'. ('C {}' is \
+                 a construction: it follows a constructor.)"
+                    .to_string(),
+            );
+            return Err(Box::new(diag));
         }
         self.expect(&Token::RightBrace)?;
         Ok(updates)
@@ -5748,60 +5959,35 @@ impl Parser {
         // case with no alternatives — the elimination of a type without
         // constructors. With layout that is `case v of` followed by a line
         // that is not indented past the enclosing block (§10.3 inserts
-        // `{}`), or by a token no alternative begins with.
+        // `{}`), or by a token no alternative begins with. An alternative
+        // may be empty too (`{ ; A -> 1 ; }`), as §3.13's `alt → ε` says —
+        // in the block reader's terms, separators may repeat.
         // The alternatives as read, lowered to branches after the loop:
         // a guard chain falls through to the alternatives after it, which
         // are not parsed yet when it is.
         let mut alts: Vec<MatchRow> = Vec::new();
 
-        if self.at(&Token::LeftBrace) {
-            // Explicit braces: case x of { A -> e1; B | c -> e2 }. Inside
-            // them no implicit block is open (`advance` suspended the
-            // context at the `{`), so line starts mean nothing and `;`
-            // separates the alternatives; an alternative may be empty
-            // (`{ ; A -> 1 ; }`), as §3.13's `alt → ε` says.
-            self.advance();
-            loop {
-                while self.at(&Token::Semicolon) {
-                    self.advance();
-                }
-                if self.at(&Token::RightBrace) {
-                    break;
-                }
-                self.parse_case_alt(&mut alts)?;
-                if !self.at(&Token::Semicolon) {
-                    break;
-                }
-            }
-            self.expect(&Token::RightBrace)?;
-        } else if self.at_block_end() {
+        let block = self.open_block();
+        if block == Block::Empty {
             // No alternatives by layout. Remember the line that follows:
             // if it was meant as an alternative, the error it causes is
             // explained there (`empty_case_note`).
             let next_line = self.nth(1).line;
             self.layout_empty_cases.push(next_line);
-        } else if let Some(case_col) = self.open_block() {
-            self.in_layout(Layout::Block(case_col), |p| {
-                loop {
-                    p.skip_separators();
-                    if p.at_block_end() || p.at_block_closer() {
-                        break;
-                    }
-                    // A token no alternative begins with closes the block
-                    // (the parse-error(t) rule) and is read by the
-                    // enclosing construct: a `|` at the alternatives'
-                    // column continues the enclosing clause's guard chain
-                    // (`| c = case … of …` then `| otherwise = …` aligned
-                    // with the alternatives), an operator there makes the
-                    // whole `case` its left operand.
-                    if !p.is_case_alt_start() {
-                        break;
-                    }
-                    p.parse_case_alt(&mut alts)?;
-                }
-                Ok(())
-            })?;
         }
+        self.block_items(block, |p| {
+            // A token no alternative begins with closes an implicit block
+            // (the parse-error(t) rule) and is read by the enclosing
+            // construct: a `|` at the alternatives' column continues the
+            // enclosing clause's guard chain (`| c = case … of …` then
+            // `| otherwise = …` aligned with the alternatives), an
+            // operator there makes the whole `case` its left operand.
+            if !p.is_case_alt_start() {
+                return Ok(false);
+            }
+            p.parse_case_alt(&mut alts)?;
+            Ok(true)
+        })?;
 
         let branches = self.desugar_case_alts(alts);
         Ok(Expr::Case {
@@ -5815,8 +6001,7 @@ impl Parser {
     /// pattern an alternative IS a declaration's right-hand side with `->`
     /// where that has `=`, so the one reader of right-hand sides reads it
     /// (`parse_rhs`): a body or a guard chain, then the optional `where`
-    /// block that scopes over all of it. The one reader for the
-    /// alternatives of a layout block and of an explicit `{ … }`.
+    /// block that scopes over all of it.
     ///
     /// A guard chain may begin on the line after the pattern
     /// (`Just a\n    | a < 0 -> …`), indented past the alternatives'
@@ -5851,8 +6036,9 @@ impl Parser {
         Ok((pattern, lazy))
     }
 
-    /// A `do` block: layout-driven statement list with `let`, `pat <-`,
-    /// `_ <-`, named binds and bare expressions. Consumes the `do`.
+    /// A `do` block: the statements of its block (laid out or in braces)
+    /// — `let`, `pat <-`, `_ <-`, named binds and bare expressions.
+    /// Consumes the `do`.
     fn parse_do_block(&mut self) -> PResult<Expr> {
         let do_loc = self.peek_loc().clone();
         self.advance();
@@ -5866,159 +6052,143 @@ impl Parser {
                 Span::new(do_loc.line, do_loc.col),
             ))
         };
-        // The explicit-brace form `do { a; b }` is not supported (HASKDIFF:
-        // only `case … of { … }` has one); fail at the brace, loudly.
-        if self.at(&Token::LeftBrace) {
-            let mut diag = self.err_here("parse error on input '{'".to_string());
-            diag.notes.push(
-                "mata-ll lays out a do block's statements by indentation only; the \
-                 explicit brace-and-semicolon form `do { a; b }` of Haskell 2010 is \
-                 not supported (an explicit `case … of { … }` is). Put each \
-                 statement on its own line, aligned under the first."
-                    .to_string(),
-            );
-            return Err(diag);
-        }
-        let Some(do_col) = self.open_block() else {
-            return Err(empty_block_error(&do_loc));
-        };
-
-        self.in_layout(Layout::Block(do_col), |p| {
-            loop {
-                p.skip_separators();
-                if p.at_block_end() || p.at_block_closer() {
-                    break;
+        let block = self.open_block();
+        self.block_items(block, |p| {
+            // `let` statement: one binding group — variable, function and
+            // pattern bindings, all in one mutually recursive scope —
+            // parsed by the same layout rules as a let-expression's group.
+            // Haskell 2010 §3.14 has two statements that start with `let`:
+            // `let decls` alone is the let STATEMENT, and `let decls in e`
+            // is an expression statement — the let-expression — so the
+            // keyword alone does not decide which; the `in` after the
+            // bindings does (F8). Where that `in` stands matters: on the
+            // bindings' line or indented past the block's statement column
+            // it continues the statement; at the statement column the
+            // layout rule has put a `;` before it, and a statement cannot
+            // begin with `in`.
+            if p.at(&Token::Let) {
+                let let_kw = p.peek_loc().clone();
+                p.advance();
+                let let_loc = p.peek_loc().clone();
+                let binds = p.parse_let_binds()?;
+                // A `let` without bindings is a statement like any
+                // other (`let {}`, or a `let` whose next line is not
+                // indented past the statements: §10.3's empty block);
+                // one whose group is empty because the token after it
+                // begins no binding is the error it looks like.
+                if binds.is_empty()
+                    && !(p.at_separator() || p.at_block_end() || p.at_block_closer())
+                {
+                    return Err(Box::new(Diagnostic::parse_at(
+                        "Expected a binding after `let`: `name = expr`, \
+                         `f x = expr`, or `(a, b) = expr`"
+                            .to_string(),
+                        Span::new(let_loc.line, let_loc.col),
+                    )));
                 }
-
-                // `let` statement: one binding group — variable, function and
-                // pattern bindings, all in one mutually recursive scope —
-                // parsed by the same layout rules as a let-expression's group.
-                // Haskell 2010 §3.14 has two statements that start with `let`:
-                // `let decls` alone is the let STATEMENT, and `let decls in e`
-                // is an expression statement — the let-expression — so the
-                // keyword alone does not decide which; the `in` after the
-                // bindings does (F8). Where that `in` stands matters: on the
-                // bindings' line or indented past the block's statement column
-                // it continues the statement; at the statement column the
-                // layout rule has put a `;` before it, and a statement cannot
-                // begin with `in`.
-                if p.at(&Token::Let) {
-                    let let_kw = p.peek_loc().clone();
+                // An `in` on the bindings' line or on a continuation
+                // line of the statement is the let-expression's.
+                if p.at(&Token::In) {
                     p.advance();
-                    let let_loc = p.peek_loc().clone();
-                    let binds = p.parse_let_binds()?;
-                    if binds.is_empty() {
-                        return Err(Box::new(Diagnostic::parse_at(
-                            "Expected a binding after `let`: `name = expr`, \
-                             `f x = expr`, or `(a, b) = expr`"
-                                .to_string(),
-                            Span::new(let_loc.line, let_loc.col),
-                        )));
-                    }
-                    // An `in` on the bindings' line or on a continuation
-                    // line of the statement is the let-expression's.
-                    if p.at(&Token::In) {
-                        p.advance();
-                        let expr = p.let_expr_body(binds)?;
-                        stmts.push(DoStmt::Expr(Expr::Spanned(
-                            Span::new(let_kw.line, let_kw.col),
-                            Box::new(expr),
-                        )));
-                        continue;
-                    }
-                    // An `in` at the statement column stands behind the
-                    // block's `;`. With no let-expression waiting for it,
-                    // that is GHC's parse error on the `in`; otherwise it
-                    // closes this block for that let-expression (the
-                    // parse-error(t) rule) — the let statement is then the
-                    // block's last, which the check below reports as GHC
-                    // does. (An `in` further left closes the block by
-                    // indentation.)
-                    if matches!(p.after_separator(), Some(Token::In)) && p.let_in_pending == 0 {
-                        let in_loc = p.nth(1).clone();
-                        let mut diag = Diagnostic::parse_at(
-                            "parse error on input 'in': a 'let' statement in a \
-                             'do' block has no 'in' — its bindings are in scope \
-                             for the statements after it, and this 'in' starts \
-                             a new statement of the block"
-                                .to_string(),
-                            Span::new(in_loc.line, in_loc.col),
-                        );
-                        diag.notes.push(
-                            "to bind names for the rest of the block, drop the \
-                             'in'; to write the let-expression 'let … in e' as \
-                             one statement, put 'in' on the bindings' line or \
-                             indent it past the block's statements"
-                                .to_string(),
-                        );
-                        return Err(Box::new(diag));
-                    }
-                    stmts.push(DoStmt::DoLet { binds });
-                    continue;
+                    let expr = p.let_expr_body(binds)?;
+                    stmts.push(DoStmt::Expr(Expr::Spanned(
+                        Span::new(let_kw.line, let_kw.col),
+                        Box::new(expr),
+                    )));
+                    return Ok(true);
                 }
-
-                // `pat <- expr` — a monadic bind over ANY pattern (A15):
-                // `x`, `_`, `(a, b)`, `()`, `Just x`, `(x : rest)`, literals.
-                // Probed exactly like a list-comprehension generator: parse a
-                // full pattern and commit only on `<-` (an expression statement
-                // often starts like a pattern, so anything else rewinds). Plain
-                // variables and `_` stay on the simple Bind path — the
-                // refutable-pattern desugar (a case with GHC's MonadFail
-                // fallback, see desugar.rs) is only for the shapes that need it.
-                if p.is_pattern_start() {
-                    let bind_loc = p.peek_loc().clone();
-                    let save_pat = p.checkpoint();
-                    if let Ok(mut pat) = p.parse_pattern()
-                        && p.at(&Token::Bind) {
-                            // The pattern's last token: its end is the span's
-                            // end (inclusive last column, as GHC prints it).
-                            let pat_end = {
-                                let last = &p.tokens[p.pos - 1];
-                                Span::new(last.line, last.end_col.saturating_sub(1))
-                            };
-                            p.check_linear(save_pat.pos, "a 'do' statement")?;
-                            // The variables of a lazy sub-pattern scope
-                            // over the statements after this one: their
-                            // selectors are a `let` statement right behind
-                            // the bind.
-                            let lazy = p.take_lazy_patterns(std::slice::from_mut(&mut pat));
-                            p.advance();
-                            let expr = p.parse_expr()?;
-                            match pat {
-                                Pattern::Var(name) => {
-                                    stmts.push(DoStmt::Bind { name, expr });
-                                }
-                                Pattern::Wildcard => {
-                                    stmts.push(DoStmt::Bind { name: "_".to_string(), expr });
-                                }
-                                pattern => stmts.push(DoStmt::PatternBind {
-                                    pattern,
-                                    expr,
-                                    span: Span::new(bind_loc.line, bind_loc.col),
-                                    end: pat_end,
-                                }),
-                            }
-                            if !lazy.is_empty() {
-                                stmts.push(DoStmt::DoLet { binds: lazy });
-                            }
-                            continue;
-                        }
-                    p.rewind(save_pat);
+                // An `in` at the statement column stands behind the
+                // block's `;`. With no let-expression waiting for it,
+                // that is GHC's parse error on the `in`; otherwise it
+                // closes this block for that let-expression (the
+                // parse-error(t) rule) — the let statement is then the
+                // block's last, which the check below reports as GHC
+                // does. (An `in` further left closes the block by
+                // indentation.)
+                if matches!(p.after_separator(), Some(Token::In)) && p.let_in_pending == 0 {
+                    let in_loc = p.nth(1).clone();
+                    let mut diag = Diagnostic::parse_at(
+                        "parse error on input 'in': a 'let' statement in a \
+                         'do' block has no 'in' — its bindings are in scope \
+                         for the statements after it, and this 'in' starts \
+                         a new statement of the block"
+                            .to_string(),
+                        Span::new(in_loc.line, in_loc.col),
+                    );
+                    diag.notes.push(
+                        "to bind names for the rest of the block, drop the \
+                         'in'; to write the let-expression 'let … in e' as \
+                         one statement, put 'in' on the bindings' line or \
+                         indent it past the block's statements"
+                            .to_string(),
+                    );
+                    return Err(Box::new(diag));
                 }
-
-                // Bare expression. A token no statement begins with closes
-                // the block (the parse-error(t) rule) and is read by the
-                // enclosing construct: an operator at the statement column
-                // makes the whole `do` its left operand, as in GHC (where
-                // `print x` then `+ 2` under it is the type error `Num (IO
-                // ())`, not a parse error).
-                if !p.is_stmt_expr_start() {
-                    break;
-                }
-                let expr = p.parse_expr()?;
-                stmts.push(DoStmt::Expr(expr));
+                stmts.push(DoStmt::DoLet { binds });
+                return Ok(true);
             }
-            Ok(())
+
+            // `pat <- expr` — a monadic bind over ANY pattern (A15):
+            // `x`, `_`, `(a, b)`, `()`, `Just x`, `(x : rest)`, literals.
+            // Probed exactly like a list-comprehension generator: parse a
+            // full pattern and commit only on `<-` (an expression statement
+            // often starts like a pattern, so anything else rewinds). Plain
+            // variables and `_` stay on the simple Bind path — the
+            // refutable-pattern desugar (a case with GHC's MonadFail
+            // fallback, see desugar.rs) is only for the shapes that need it.
+            if p.is_pattern_start() {
+                let bind_loc = p.peek_loc().clone();
+                let save_pat = p.checkpoint();
+                if let Ok(mut pat) = p.parse_pattern()
+                    && p.at(&Token::Bind) {
+                        // The pattern's last token: its end is the span's
+                        // end (inclusive last column, as GHC prints it).
+                        let pat_end = {
+                            let last = &p.tokens[p.pos - 1];
+                            Span::new(last.line, last.end_col.saturating_sub(1))
+                        };
+                        p.check_linear(save_pat.pos, "a 'do' statement")?;
+                        // The variables of a lazy sub-pattern scope
+                        // over the statements after this one: their
+                        // selectors are a `let` statement right behind
+                        // the bind.
+                        let lazy = p.take_lazy_patterns(std::slice::from_mut(&mut pat));
+                        p.advance();
+                        let expr = p.parse_expr()?;
+                        match pat {
+                            Pattern::Var(name) => {
+                                stmts.push(DoStmt::Bind { name, expr });
+                            }
+                            Pattern::Wildcard => {
+                                stmts.push(DoStmt::Bind { name: "_".to_string(), expr });
+                            }
+                            pattern => stmts.push(DoStmt::PatternBind {
+                                pattern,
+                                expr,
+                                span: Span::new(bind_loc.line, bind_loc.col),
+                                end: pat_end,
+                            }),
+                        }
+                        if !lazy.is_empty() {
+                            stmts.push(DoStmt::DoLet { binds: lazy });
+                        }
+                        return Ok(true);
+                    }
+                p.rewind(save_pat);
+            }
+
+            // Bare expression. A token no statement begins with closes
+            // the block (the parse-error(t) rule) and is read by the
+            // enclosing construct: an operator at the statement column
+            // makes the whole `do` its left operand, as in GHC (where
+            // `print x` then `+ 2` under it is the type error `Num (IO
+            // ())`, not a parse error).
+            if !p.is_stmt_expr_start() {
+                return Ok(false);
+            }
+            let expr = p.parse_expr()?;
+            stmts.push(DoStmt::Expr(expr));
+            Ok(true)
         })?;
 
         // GHC's rule (Haskell 2010 §3.14): a `do` block has at least one
@@ -6052,6 +6222,9 @@ impl Parser {
             }
             Some(DoStmt::Expr(_)) => {}
         }
+        // A `let` without bindings binds nothing for the statements after
+        // it; having been counted as a statement above, it is dropped.
+        stmts.retain(|s| !matches!(s, DoStmt::DoLet { binds } if binds.is_empty()));
         Ok(Expr::Do(stmts))
     }
 
@@ -6478,6 +6651,7 @@ impl Parser {
                     fields.push((field_name, value));
                     if self.at(&Token::Comma) {
                         self.advance();
+                        self.no_trailing_comma("record construction")?;
                     } else {
                         self.expect(&Token::RightBrace)?;
                         break;
@@ -6666,7 +6840,8 @@ impl Parser {
     /// b`), a negative literal (which `parse_pattern_atom` reads as the
     /// literal it is), or an atom.
     fn parse_pattern_operand(&mut self) -> PResult<Pattern> {
-        let at = self.span_of(self.cur());
+        let con_tok = self.cur();
+        let at = self.span_of(con_tok);
         let con = match self.peek().clone() {
             Token::UpperIdent(name) | Token::QualUpperIdent(name) => {
                 self.advance();
@@ -6685,7 +6860,7 @@ impl Parser {
         let pat = match con {
             // `qcon { fpat, … }` is an atom: it takes no arguments, and
             // whatever follows it is the next pattern.
-            Some(name) if self.at(&Token::LeftBrace) => self.parse_record_pattern(name)?,
+            Some(name) if self.at(&Token::LeftBrace) => self.parse_record_pattern(name, con_tok)?,
             // `True` and `False` take no arguments here (as they always
             // have): a following atom is the next pattern. Which entity
             // they denote is decided by import resolution, which turns the
@@ -6831,11 +7006,12 @@ impl Parser {
             // (`gcon → ( consym )`); as an atom it takes no arguments.
             Token::LeftParen if self.paren_conop_here().is_some() => {
                 let name = self.paren_conop_here().expect("checked by the guard");
+                let con_tok = self.cur();
                 self.advance();
                 self.advance();
                 self.advance();
                 if self.at(&Token::LeftBrace) {
-                    return self.parse_record_pattern(name);
+                    return self.parse_record_pattern(name, con_tok);
                 }
                 Ok(Pattern::Constructor { name, args: vec![] })
             }
@@ -6910,9 +7086,10 @@ impl Parser {
             // application and needs none (`f P { px = a } = a` takes one
             // argument, `Just P { px = 0 }` is `Just (P { px = 0 })`).
             Token::UpperIdent(name) | Token::QualUpperIdent(name) => {
+                let con_tok = self.cur();
                 self.advance();
                 if self.at(&Token::LeftBrace) {
-                    return self.parse_record_pattern(name);
+                    return self.parse_record_pattern(name, con_tok);
                 }
                 Ok(Pattern::Constructor { name, args: vec![] })
             }
@@ -6954,12 +7131,11 @@ impl Parser {
     /// name, bound to a field of the constructor by import resolution,
     /// and the component's position is the type checker's knowledge — so
     /// the node keeps the fields as written (`Pattern::Record`).
-    fn parse_record_pattern(&mut self, name: String) -> PResult<Pattern> {
+    fn parse_record_pattern(&mut self, name: String, con_tok: usize) -> PResult<Pattern> {
         self.expect(&Token::LeftBrace)?;
         let mut fields: Vec<(String, Pattern)> = Vec::new();
         let mut label_toks: Vec<usize> = Vec::new();
-        // `{}`, or one field pattern and one more after each comma (GHC:
-        // "parse error on input '}'" for a trailing comma).
+        // `{}`, or one field pattern and one more after each comma.
         while !(fields.is_empty() && self.at(&Token::RightBrace)) {
             if matches!(self.peek(), Token::Operator(op) if op == "..") {
                 let mut diag = self.err_here("Illegal `..' in record pattern".to_string());
@@ -7003,12 +7179,57 @@ impl Parser {
             fields.push((label, pat));
             if self.at(&Token::Comma) {
                 self.advance();
+                self.no_trailing_comma("record pattern")?;
             } else {
                 break;
             }
         }
         self.expect(&Token::RightBrace)?;
+        // `P { px = a } { py = b }`: a second brace group. Braces after an
+        // expression update a record; a pattern has no such form, and GHC
+        // reads the group as record syntax applied to something that is
+        // no constructor — the pattern before it — and says so, there.
+        if self.at(&Token::LeftBrace) {
+            let written = self.source_text(con_tok, self.cur());
+            let mut diag = Diagnostic::parse_at(
+                format!("Not a record constructor: {written}"),
+                self.span_of(con_tok),
+            );
+            diag.notes.push(format!(
+                "a record pattern is a constructor followed by ONE brace group that \
+                 lists all the fields it matches, separated by commas: \
+                 '{name} {{ field = pattern, field = pattern }}'. The '{{' after \
+                 '{written}' opens a second group, which would have to belong to a \
+                 constructor — and '{written}' is a complete pattern, not one."
+            ));
+            return Err(Box::new(diag));
+        }
         Ok(Pattern::Record { name, fields })
+    }
+
+    /// After the `,` of a brace-enclosed field list (`what` names the
+    /// list): another field must follow. Haskell 2010's lists are `item1 ,
+    /// … , itemn` (§3.15, §4.2.1) — a comma separates two items, it does
+    /// not end one — so `P { px = 1, }` is GHC's parse error on the `}`.
+    fn no_trailing_comma(&self, what: &str) -> PResult<()> {
+        if self.at(&Token::RightBrace) {
+            return Err(Self::trailing_comma_error(self.peek_loc(), what));
+        }
+        Ok(())
+    }
+
+    /// The error of `no_trailing_comma`, at the `}` that follows the comma.
+    fn trailing_comma_error(brace: &Located, what: &str) -> Box<Diagnostic> {
+        let mut diag = Diagnostic::parse_at(
+            "parse error on input '}'".to_string(),
+            Span::new(brace.line, brace.col),
+        );
+        diag.notes.push(format!(
+            "the fields of a {what} are separated by commas: a ',' is followed by \
+             another field, so the list cannot end in one. Remove the ',' before \
+             this '}}' (GHC rejects a trailing comma the same way)."
+        ));
+        Box::new(diag)
     }
 
     /// The value a record construction or update gives the field

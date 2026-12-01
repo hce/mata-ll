@@ -3236,9 +3236,15 @@ impl Rename<'_> {
             Type::OpChain { first, rest } => {
                 let mut ops = Vec::with_capacity(rest.len());
                 for (op, operand) in rest {
-                    let name = self.t(&op.name);
+                    // A type variable in backticks names no declared
+                    // type: it has the default fixity, as in GHC.
+                    let name = if fixity::is_type_variable(&op.name) {
+                        op.name.clone()
+                    } else {
+                        self.t(&op.name)
+                    };
                     if Placeholders::is_placeholder(&name) {
-                        return Type::Con(name);
+                        return Type::Con(name).at(op.span);
                     }
                     let (assoc, prec) = self.fixities.tys.get(&name).copied()
                         .unwrap_or(fixity::DEFAULT_FIXITY);

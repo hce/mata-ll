@@ -267,6 +267,12 @@ pub fn function_failure(name: &str) -> String {
     format!("Non-exhaustive patterns in function {name}")
 }
 
+/// What a component of `C {}` raises when it is used, `C` a constructor
+/// declared without field names: GHC's text (`f.hs:3:9-15: Missing field
+/// in record construction `, then the field's name — none here) without
+/// the source span, as `CASE_FAILURE`.
+pub const MISSING_FIELD_FAILURE: &str = "Missing field in record construction";
+
 /// What a pattern binding with guards raises when none of them holds
 /// (`(a, b) | c = e`; GHC's text, without the span).
 pub const GUARDED_BINDING_FAILURE: &str = "Non-exhaustive guards in pattern binding";
@@ -1746,6 +1752,32 @@ impl Type {
                 }
                 Type::Paren(inner) => t = inner,
                 _ => return at.or_else(|| t.start()),
+            }
+        }
+    }
+
+    /// The class context a signature declares, and the type under it: a
+    /// signature is `[forall vars.] [context =>] type`, the quantifier and
+    /// the context each written or not (and, like any type, in parentheses
+    /// or not). THE reader of a signature's context — a function's, a
+    /// local binding's, a class method's, a GADT constructor's, an
+    /// export's — so a context is found behind a written quantifier
+    /// wherever it is found without one (`forall a. Show a => a ->
+    /// String`). Only the signature's own prefix is read: a context
+    /// further in (a higher-rank argument's) is not the signature's.
+    pub fn signature_context(&self) -> (Vec<&Constraint>, &Type) {
+        let mut constraints = Vec::new();
+        let mut core = self;
+        loop {
+            match core {
+                Type::Forall { inner, .. } | Type::Paren(inner) | Type::Spanned(_, inner) => {
+                    core = inner
+                }
+                Type::Constrained { constraints: cs, ty } => {
+                    constraints.extend(cs.iter());
+                    core = ty;
+                }
+                _ => return (constraints, core),
             }
         }
     }

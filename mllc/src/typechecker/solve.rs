@@ -894,13 +894,10 @@ impl Checker {
         method: &ClassMethod,
         ty: &Ty,
     ) -> Vec<TyConstraint> {
-        let mut sig = &method.ty;
-        while let Type::Forall { inner, .. } | Type::Paren(inner) | Type::Spanned(_, inner) = sig {
-            sig = inner;
-        }
-        let Type::Constrained { constraints, .. } = sig else {
+        let (constraints, _) = method.ty.signature_context();
+        if constraints.is_empty() {
             return Vec::new();
-        };
+        }
         let ctx = format!("the signature of method '{}' in class '{}'", method.name, class_name);
         let method_vars: HashSet<String> = ty.free_vars().into_iter().map(|v| v.name).collect();
         let mut own: Vec<TyConstraint> = Vec::new();

@@ -417,10 +417,23 @@ impl Checker {
             }
             Type::Paren(inner) => self.infer_type_kind(inner, kctx, ctx),
             Type::Forall { var, inner } => {
-                // Rank-2 foralls quantify FFI scope variables, kind Type.
-                let vk = kctx.var_kind(var);
-                let _ = kctx.unify(&vk, &Kind::Type);
-                self.infer_type_kind(inner, kctx, ctx)
+                // A binder says nothing about its variable's kind: like an
+                // implicitly quantified variable, the variable has the kind
+                // its uses in the body give it (`forall f a. Functor f =>
+                // f a -> f a` makes `f : Type -> Type`), and `Type` only
+                // when nothing there decides (the default every unsolved
+                // kind gets). The binder does open a scope: its variable is
+                // not the one an enclosing binder or the declaration's head
+                // gives the same name, so it starts from a kind of its own
+                // and the outer variable's is back in force behind it.
+                let fresh = kctx.fresh();
+                let outer = kctx.vars.insert(var.clone(), fresh);
+                let kind = self.infer_type_kind(inner, kctx, ctx);
+                match outer {
+                    Some(k) => kctx.vars.insert(var.clone(), k),
+                    None => kctx.vars.remove(var),
+                };
+                kind
             }
             Type::Constrained { constraints, ty } => {
                 // Each constraint uses its argument at the class variable's

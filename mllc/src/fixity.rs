@@ -207,13 +207,23 @@ impl Chain for (Span, Pattern) {
 }
 
 /// `F a :+: G b` is the type application `(:+:) (F a) (G b)`, each
-/// operator named by its type's canonical name. A type has no prefix minus.
+/// operator named by its type's canonical name; ``a `Either` b`` likewise
+/// is `Either a b`, and an operator that is a type VARIABLE in backticks
+/// (``a `f` b``) applies the variable. A type has no prefix minus.
 impl Chain for Type {
     const WHAT: &'static str = "type";
 
     fn apply(op: &Op, lhs: Type, rhs: Type) -> Type {
+        let head = if is_type_variable(&op.written) {
+            Type::Var(op.written.clone())
+        } else {
+            Type::Con(op.name.clone())
+        };
+        // The application begins where its left operand does, and the
+        // head it applies is found at the operator.
+        let head = head.at(op.span);
         Type::App(
-            Box::new(Type::App(Box::new(Type::Con(op.name.clone())), Box::new(lhs))),
+            Box::new(Type::App(Box::new(head), Box::new(lhs))),
             Box::new(rhs),
         )
     }
@@ -221,6 +231,12 @@ impl Chain for Type {
     fn negate(_operand: Type, _minus_at: Span) -> Result<Type, Box<Diagnostic>> {
         unreachable!("the type parser reads no prefix minus")
     }
+}
+
+/// Is the name of a type-level infix operator, as written, a type variable
+/// (``a `f` b``)? A type constructor is capitalized or symbolic.
+pub fn is_type_variable(written: &str) -> bool {
+    written.starts_with(|c: char| c.is_lowercase() || c == '_')
 }
 
 /// Minimum binding power for the operand of prefix minus: Haskell's
