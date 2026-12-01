@@ -836,11 +836,13 @@ a default-method copy stays pinned to its instance, `default_sites`) and
 the FFI use check (`spec_sites`: the use that asked for the copy) report
 at. Lexer and parser errors name the file and show the line (`in_root`);
 an import error is a diagnostic at the import (`ModuleLoader::
-import_error`), a syntax error of an imported module one in that
+import_error`) or, when it is about one item of the import's list, at
+the item (`check_import_items`); an export-list error or warning stands
+at its item in the file of the module that wrote the list
+(`ExportList`); a syntax error of an imported module is one in that
 module's file. Without a position remain: the "no `main` and no
-`export`" warning (a property of the whole module), an export-list
-entry's warnings and errors (the export list carries no positions), and
-a Prelude-redefinition report for a class method or record field.
+`export`" warning (a property of the whole module) and a
+Prelude-redefinition report for a class method or record field.
 
 Three typing rules exist so that the node found inconsistent is the one
 GHC names. A lambda against a known function type is CHECKED
@@ -2505,11 +2507,48 @@ apart is done entirely in `modules.rs`, before the merge
   builtin environment, narrowed by explicit `import Prelude` forms; `:`,
   `[]` and tuples are syntax, always in scope). Own wins over imported,
   imported over Prelude; two different imported entities under one name
-  are ambiguous. An alias has a table of its own: the surfaces of the
-  modules imported under it. A surface follows the export list
-  (Haskell 2010 §5.2): a type or class listed bare is exported without its
-  constructors, fields or methods; `T(..)` exports all of them, `T(C, f)`
-  the ones named, and a field or method may be listed as a value.
+  are ambiguous. An alias has a table of its own: what each import
+  declared `as` that alias admits of its module's surface — everything,
+  or what the declaration's item list says (`ImportForm::admits`). An
+  import declaration is `qualified` or not, has an alias or not, and has
+  an item list or not, independently (`Decl::Import`); the unqualified
+  ones feed the bare scope, the aliased ones their alias's table, an
+  unqualified one with an alias both.
+- **Lists are checked item by item.** The parser keeps every item of an
+  export list and of an import list with its position (`ast::ListItem`:
+  name, optional qualifier, value or type-with-`Members`; `ExportItem`
+  adds `module X`). The namespace an item is looked up in follows from
+  its spelling, as in Haskell: a capitalized name or a `:`-operator is a
+  type or class, anything else a value. *Import lists*
+  (`check_import_items`, phase 3, for every import declaration of every
+  edge and for the `import Prelude` forms against `prelude_surface`): a
+  value item must be in the surface's value table, a type item in its
+  type table (a constructor of that spelling gets the "by itself"
+  report), each listed member must be a surface entity whose parent is
+  the type, and `T(..)` with no such entity is the dodgy-import warning.
+  In a `hiding` list every report is a warning. All errors of one
+  module's imports are collected and returned together
+  (`ResolveError::Import`), sorted by position; resolution of that
+  module stops there, as GHC's does. *Export lists* (phase 8,
+  `ExportList`): each item is resolved in the module's scope — through
+  the alias table for a qualified name, else own, imported, Prelude —
+  and adds entities to the surface. `T(..)` adds the members that are
+  in scope in any way (bare or under an alias), `T(A, f)` looks its
+  members up among those and tells "not in scope" from "belongs to
+  another type" by a bare lookup. `module X` adds, per import edge with
+  a declaration whose qualifier is X (its alias, or the module's name
+  when it has none), the entities such a declaration admits that are
+  also visible unqualified — Haskell 2010's "in scope both as `e` and
+  as `X.e`" — plus the module's own declarations when X is its name,
+  plus the Prelude's when X qualifies the (implicit or explicit) Prelude
+  import. `ExportList::add` applies GHC's rules for a name exported
+  more than once: another entity is the "Conflicting exports" error, the
+  same entity a duplicate-export warning unless neither item names it
+  alone and not both name it explicitly. Errors are returned as
+  `ResolveError::Export` → `CompileError::Export`, in the file of the
+  module whose list it is; a module that fails this way is not handed
+  to its importers. Without an export list the surface is the module's
+  own declarations plus what its unqualified imports make visible.
 - **Binding happens once, in the resolver.** `Rename` rewrites the module's
   own declarations: declared names become canonical, and every reference not
   shadowed by a local binder is replaced by the canonical name of the entity

@@ -1312,7 +1312,18 @@ import Data.List hiding (head, tail)
 
 -- Qualified import
 import qualified Data.Map as M
+
+-- Qualified import of specific items: M names only these
+import qualified Data.Map as M (insert, Map)
+
+-- An alias without `qualified': the names are in scope
+-- both bare and as L.name
+import Data.List as L hiding (head)
 \end{lstlisting}
+
+The forms combine as in Haskell 2010: \texttt{qualified}, the alias
+and the item list are independent of each other, except that
+\texttt{qualified} requires \texttt{as}.
 
 Modules map to file paths: \texttt{Data.List} resolves to
 \texttt{Data/List.mll} relative to source or library directories.
@@ -1391,13 +1402,25 @@ naming the module itself exports every own declaration (the
 also \emph{gates} what it does not mention: names from the module's own
 imports reach its importers only through a \texttt{module X} entry or
 by being listed individually.  A module \emph{without} an export list
-passes all of its imports through unchanged.  Import lists are held to
-the export list, as under GHC: \texttt{import M (f)} when
-\texttt{M}'s list does not offer \texttt{f} is a compile error, and
-\texttt{import M hiding (f)} warns (GHC's
-\texttt{-Wdodgy-imports}).  Constructors, record fields and class
-methods always count as offered --- they travel with their type or
-class.  Unlike in GHC, the list
+passes all of its imports through unchanged.
+
+Both lists are checked item by item, as under GHC, and every item
+that names nothing is reported at the item.  An export item must name
+something that is in scope in the module; otherwise the module is
+rejected with an \emph{export error} in its own file
+(\texttt{Not in scope: 'f'}, \texttt{Not in scope: data constructor
+'A'}, \texttt{The export item 'module Q' is not imported}), as it is
+when two different entities would be exported under one name
+(\texttt{Conflicting exports}).  An import item must name something
+the imported module exports: \texttt{import M (f)} when \texttt{M}
+does not export \texttt{f}, \texttt{import M (T(A))} when it exports
+\texttt{T} without \texttt{A}, and \texttt{import M (A)} for a data
+constructor are \emph{import errors}; the same items in a
+\texttt{hiding} list are warnings (GHC's \texttt{-Wdodgy-imports}).
+The compiler also warns, as GHC does, about an entity an export list
+names twice, about \texttt{T(..)} for a type that has no members to
+go with it, and about a \texttt{module X} entry that exports nothing.
+Unlike in GHC, the list
 does \emph{not} export anything to the Lua host --- the compiled
 module's \texttt{return} table is populated exclusively by
 \texttt{export} declarations (see \emph{Exporting to Lua}).  A module with neither a

@@ -17,22 +17,113 @@ impl std::fmt::Display for Span {
     }
 }
 
-/// A module-header export list (`module M (f, T(..), module X) where`).
+/// A module-header export list (`module M (f, T(..), module X) where`):
+/// its items in the order written, each with the position it stands at —
+/// import resolution checks every one against the module's scope and
+/// reports at the item (`modules::ModuleLoader::export_surface`).
 #[derive(Debug, Clone)]
 pub struct ModuleExports {
-    /// Named entities: values, types (with or without `(..)`), operators.
-    pub names: Vec<String>,
-    /// `module X` re-export entries, as dotted module names (Haskell 2010
-    /// §5.2). `module M` naming the module itself exports every own
-    /// declaration; naming an import passes that module's names on to
-    /// this module's importers.
-    pub reexports: Vec<String>,
-    /// The parenthesized part of a type or class entry, by the entry's
-    /// name: `T(..)` exports every constructor and field of `T` (every
-    /// method of a class) — `None` —, `T(C, f)` the ones listed. A type or
-    /// class named without parentheses exports the type or class alone
-    /// (Haskell 2010 §5.2).
-    pub subs: std::collections::HashMap<String, Option<Vec<String>>>,
+    pub items: Vec<ExportItem>,
+}
+
+/// One item of an export list (Haskell 2010 §5.2).
+#[derive(Debug, Clone)]
+pub enum ExportItem {
+    /// An entity: a value, or a type or class with or without members.
+    Entity(ListItem),
+    /// `module X`: every entity an import of this module brings into
+    /// scope both unqualified and under the qualifier `X` — or, `X`
+    /// naming the module itself, every declaration of its own.
+    Module { name: String, span: Span },
+}
+
+impl ExportItem {
+    /// The item as its author wrote it (`T(A, B)`, `module X`).
+    pub fn written(&self) -> String {
+        match self {
+            ExportItem::Entity(item) => item.written(),
+            ExportItem::Module { name, .. } => format!("module {name}"),
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            ExportItem::Entity(item) => item.span,
+            ExportItem::Module { span, .. } => *span,
+        }
+    }
+}
+
+/// One entity item of an export list or of an import list (Haskell 2010
+/// §5.2, §5.3): `f`, `(+++)`, `T`, `T(..)`, `T(A, fld)`, `C(m)`. Which
+/// namespace the name is looked up in is decided by its spelling, as in
+/// Haskell: a capitalized name or an operator that begins with a colon
+/// names a type or class (`ItemKind::Type`), anything else a value.
+#[derive(Debug, Clone)]
+pub struct ListItem {
+    /// The qualifier of a qualified name in an export list (`X` of
+    /// `X.f`); an import list's names are never qualified.
+    pub qualifier: Option<String>,
+    pub name: String,
+    pub kind: ItemKind,
+    /// Where the item begins.
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    /// A function, a record field or a class method named by itself.
+    Value,
+    /// A type or class, with the part in parentheses.
+    Type(Members),
+}
+
+/// The parenthesized part of a type or class item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Members {
+    /// `T`: the type or class alone.
+    None,
+    /// `T(..)`: with every constructor and field (every method) in scope.
+    All,
+    /// `T(A, (:+:), fld)`: with the ones listed.
+    Listed(Vec<String>),
+}
+
+impl ListItem {
+    /// The item as its author wrote it: an operator in parentheses, the
+    /// qualifier in front, the members behind.
+    pub fn written(&self) -> String {
+        let name = match &self.qualifier {
+            Some(q) => written_name(&format!("{q}.{}", self.name), &self.name),
+            None => written_name(&self.name, &self.name),
+        };
+        match &self.kind {
+            ItemKind::Value | ItemKind::Type(Members::None) => name,
+            ItemKind::Type(Members::All) => format!("{name}(..)"),
+            ItemKind::Type(Members::Listed(subs)) => {
+                let subs: Vec<String> = subs.iter().map(|s| written_name(s, s)).collect();
+                format!("{name}({})", subs.join(", "))
+            }
+        }
+    }
+
+    /// The name with its qualifier, as a reference would spell it.
+    pub fn qualified_name(&self) -> String {
+        match &self.qualifier {
+            Some(q) => format!("{q}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// `full` as a list item spells it: in parentheses when `bare` (the name
+/// without its qualifier) is an operator.
+pub fn written_name(full: &str, bare: &str) -> String {
+    if bare.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+        full.to_string()
+    } else {
+        format!("({full})")
+    }
 }
 
 /// The by-products of import resolution (modules.rs). After resolution
@@ -463,6 +554,11 @@ pub enum Decl {
     /// Import: `import Data.Tree (depth, Tree(..))`
     Import {
         module_path: Vec<String>,
+        /// `import qualified`: the import brings nothing into scope
+        /// unqualified.
+        qualified: bool,
+        /// `as X`: what the import admits is in scope as `X.name`.
+        alias: Option<String>,
         items: ImportItems,
         /// Where the declaration's head stands (see `Decl::span`).
         span: Span,
@@ -519,22 +615,15 @@ pub enum Assoc {
     None,
 }
 
+/// The item list of an import declaration (Haskell 2010 §5.3): none
+/// (everything the module exports), the items it names, or everything but
+/// the items it names. Whether the admitted names come into scope bare,
+/// under an alias, or both is the declaration's `qualified` and `alias`.
 #[derive(Debug, Clone)]
 pub enum ImportItems {
     All,
-    Specific(Vec<ImportItem>),
-    Hiding(Vec<ImportItem>),
-    Qualified(String),
-}
-
-#[derive(Debug, Clone)]
-pub enum ImportItem {
-    Value(String),
-    TypeAll(String),
-    TypeOnly(String),
-    /// `T(A, (:+:), field)`: the type or class with the listed
-    /// constructors, fields or methods (Haskell 2010 §5.3.1).
-    TypeSome(String, Vec<String>),
+    Specific(Vec<ListItem>),
+    Hiding(Vec<ListItem>),
 }
 
 /// A single clause of a function definition (pattern matching).

@@ -404,6 +404,7 @@ mll_test!(scope_same_name_imports, "scope_same_name_imports.mll");
 mll_test!(scope_import_lists, "scope_import_lists.mll");
 mll_test!(scope_import_lists_swapped, "scope_import_lists_swapped.mll");
 mll_test!(scope_alias_surface, "scope_alias_surface.mll");
+mll_test!(list_item_forms, "list_item_forms.mll");
 mll_test!(scope_prelude_names, "scope_prelude_names.mll");
 mll_lib_test!(scope_local_names, "scope_local_names.mll");
 mll_test!(scope_same_type_name_imports, "scope_same_type_name_imports.mll");
@@ -1293,6 +1294,8 @@ fn mll_case_registry_is_complete() {
         "ReexOuter.mll",
         "ReexAlias.mll",
         "ReexQual.mll",
+        "ItemDefs.mll",
+        "ItemPass.mll",
         "PrivateHelperLib.mll",
         "ScopeInner.mll",
         "ScopeLeak.mll",

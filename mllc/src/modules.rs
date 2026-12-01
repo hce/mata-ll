@@ -428,24 +428,29 @@ impl ModuleLoader {
         // its names this module sees (`prelude_forms`).
         let mut import_order: Vec<String> = Vec::new();
         let mut import_paths: HashMap<String, Vec<String>> = HashMap::new();
-        let mut import_forms: HashMap<String, Vec<ImportItems>> = HashMap::new();
-        let mut prelude_forms: Vec<ImportItems> = Vec::new();
+        let mut import_forms: HashMap<String, Vec<ImportForm>> = HashMap::new();
+        let mut prelude_forms: Vec<ImportForm> = Vec::new();
         // Where each module is first imported: the position of an error
         // about that import (`import_error`).
         let mut import_at: HashMap<String, Span> = HashMap::new();
         for decl in &module.decls {
-            if let Decl::Import { module_path, items, span } = decl {
+            if let Decl::Import { module_path, qualified, alias, items, span } = decl {
                 let key = module_path.join(".");
                 import_at.entry(key.clone()).or_insert(*span);
+                let form = ImportForm {
+                    qualified: *qualified,
+                    alias: alias.clone(),
+                    items: items.clone(),
+                };
                 if key == PRELUDE_KEY {
-                    prelude_forms.push(items.clone());
+                    prelude_forms.push(form);
                     continue;
                 }
                 if !import_paths.contains_key(&key) {
                     import_order.push(key.clone());
                     import_paths.insert(key.clone(), module_path.clone());
                 }
-                import_forms.entry(key).or_default().push(items.clone());
+                import_forms.entry(key).or_default().push(form);
             }
         }
 
@@ -519,82 +524,16 @@ impl ModuleLoader {
                 } else {
                     vec![(key.clone(), decls.len())]
                 };
-            let mut unqual: Vec<ImportItems> = Vec::new();
-            let mut aliases: Vec<String> = Vec::new();
-            for form in &import_forms[key] {
-                match form {
-                    ImportItems::Qualified(alias) => {
-                        if !aliases.contains(alias) {
-                            aliases.push(alias.clone());
-                        }
-                    }
-                    other => unqual.push(other.clone()),
-                }
-            }
+            let forms = import_forms[key].clone();
+            let unqual: Vec<ImportItems> = forms.iter()
+                .filter(|f| !f.qualified)
+                .map(|f| f.items.clone())
+                .collect();
             let listed = self.loaded.get(key).is_some_and(|m| m.exports.is_some());
             edges.push(Edge {
-                key: key.clone(), unqual, aliases, decls, spans,
+                key: key.clone(), forms, unqual, decls, spans,
                 surface: resolved.surface, listed,
             });
-        }
-
-        // `module X` export entries (Haskell 2010 §5.2). X naming the
-        // module itself exports every own declaration; X naming an import
-        // (by module name or alias) re-exports what that import edge makes
-        // visible here.
-        let mut reexported_edges: Vec<usize> = Vec::new();
-        let mut self_export = false;
-        if let Some(ex) = &module.exports {
-            for x in &ex.reexports {
-                if x == own_key || module.name.as_deref() == Some(x.as_str()) {
-                    self_export = true;
-                    continue;
-                }
-                let matching: Vec<usize> = edges.iter().enumerate()
-                    .filter(|(_, e)| e.key == *x || e.aliases.iter().any(|a| a == x))
-                    .map(|(i, _)| i)
-                    .collect();
-                if matching.is_empty() {
-                    return Err(format!(
-                        "the export list re-exports 'module {x}', but this \
-                         module neither is nor imports '{x}'\n\
-                         A 'module X' export entry passes an imported \
-                         module's names on to this module's importers \
-                         (Haskell 2010 section 5.2), so it needs a matching \
-                         'import {x}' (or a qualified import aliased as \
-                         '{x}') in this module.").into());
-                }
-                let mut any_unqual = false;
-                for i in matching {
-                    // A qualified-only import leaves nothing in scope
-                    // unqualified, and H2010 defines `module X` as the
-                    // entities in scope BOTH unqualified and as X.e — so
-                    // such an entry exports nothing (GHC warns likewise).
-                    if edges[i].unqual.is_empty() { continue; }
-                    any_unqual = true;
-                    if !reexported_edges.contains(&i) {
-                        reexported_edges.push(i);
-                    }
-                }
-                if !any_unqual {
-                    self.warnings.push(crate::types::Diagnostic {
-                        kind: crate::types::DiagnosticKind::Other(format!(
-                            "export entry 'module {x}' exports nothing: \
-                             '{x}' is only imported qualified")),
-                        context: None,
-                        span: None,
-                        file: None,
-                        notes: vec![
-                            "a 'module X' export entry covers the entities \
-                             in scope both unqualified and as X.e (Haskell \
-                             2010 section 5.2); a qualified-only import \
-                             puts nothing in scope unqualified. Add an \
-                             unqualified 'import' of the module to \
-                             re-export it.".to_string()],
-                        baseline: false, excerpt: None, names: None,
-                    });
-                }
-            }
         }
 
         // Phase 2: this module's own entities, in every namespace: values
@@ -644,111 +583,29 @@ impl ModuleLoader {
         // (namespace, name) -> the module whose import form leaves it out
         // (None: the imported module itself keeps it back).
         let mut hidden: HashMap<(Ns, String), Option<String>> = HashMap::new();
+        // The items of this module's import lists that name nothing: all
+        // of them are reported together, at the items (GHC reports every
+        // one, and nothing else of a module whose imports fail).
+        let mut import_errors: Vec<Diagnostic> = Vec::new();
+        // Warnings of this module's import and export lists; handed to the
+        // loader once the scope closures below are done with it.
+        let mut warnings: Vec<Diagnostic> = Vec::new();
         for (via, e) in edges.iter().enumerate() {
             for (ns, n) in &e.surface.withheld {
                 hidden.entry((*ns, n.clone())).or_insert(None);
             }
-            // An import (or hiding) list may only name entities the child
-            // actually exports (Haskell 2010 §5.3.1; GHC: "Module 'A' does
-            // not export 'f'"): a value item a value it offers (a function,
-            // a record field, a class method), a capitalized item a type
-            // or class. Only a list-carrying child is checked: a list-less
-            // module offers its whole import closure, mata-ll's
-            // long-standing behavior.
-            for form in &e.unqual {
-                // (A `hiding` list that names a member the type does not
-                // have hides nothing, as for a whole name below.)
-                let ImportItems::Specific(items) = form else { continue };
-                // `T(A, (:+:), f)`: each listed name is a constructor,
-                // field or method of `T` that the child exports (GHC:
-                // "‘T’ is a data type … but ‘A’ is not one of them").
-                for item in items {
-                    let ImportItem::TypeSome(t, subs) = item else { continue };
-                    for sub in subs {
-                        let belongs = [Ns::Con, Ns::Val].into_iter().any(|ns| {
-                            e.surface.names.get(ns).get(sub).is_some_and(|ents| {
-                                ents.iter().any(|ent| ent.parent.as_deref() == Some(t.as_str()))
-                            })
-                        });
-                        if !belongs && e.surface.names.ty.contains_key(t) {
-                            let key = &e.key;
-                            return Err(self.import_error(own_key, import_at.get(key), format!(
-                                "module '{key}' does not export '{sub}' as part of '{t}'\n\
-                                 The import item '{t}({sub})' asks for the constructor, \
-                                 field or method '{sub}' of '{t}', and '{key}' exports no \
-                                 such member of '{t}'. Write '{t}(..)' for everything \
-                                 '{key}' exports of '{t}', or list its exported members \
-                                 (GHC rejects the import the same way).")));
-                        }
-                    }
-                }
-            }
-            if e.listed {
-                for form in &e.unqual {
-                    let (items, hiding) = match form {
-                        ImportItems::Specific(items) => (items, false),
-                        ImportItems::Hiding(items) => (items, true),
-                        _ => continue,
-                    };
-                    let mut names: Vec<(Ns, String)> = items.iter().map(|item| match item {
-                        ImportItem::Value(n) => (Ns::Val, n.clone()),
-                        ImportItem::TypeAll(n) | ImportItem::TypeOnly(n)
-                        | ImportItem::TypeSome(n, _) => (Ns::Ty, n.clone()),
-                    }).collect();
-                    names.sort();
-                    names.dedup();
-                    for (ns, n) in names {
-                        if e.surface.names.get(ns).contains_key(&n) { continue; }
-                        let key = &e.key;
-                        // A constructor is imported with its type, not by
-                        // itself (Haskell 2010 §5.3.1).
-                        let con_parent = (ns == Ns::Ty && !hiding)
-                            .then(|| e.surface.names.con.get(&n))
-                            .flatten()
-                            .and_then(|ents| ents.first())
-                            .and_then(|ent| ent.parent.clone());
-                        if let Some(parent) = con_parent {
-                            return Err(self.import_error(own_key, import_at.get(key), format!(
-                                "module '{key}' does not export '{n}' by itself: \
-                                 '{n}' is a data constructor of '{parent}'\n\
-                                 An import list names a constructor through its \
-                                 type: write '{parent}(..)' to import the type \
-                                 with its constructors (GHC rejects the import \
-                                 the same way).")));
-                        }
-                        if hiding {
-                            // Hiding what isn't offered is harmless;
-                            // GHC accepts it too (a -Wdodgy-imports
-                            // warning, not an error).
-                            self.warnings.push(crate::types::Diagnostic {
-                                kind: crate::types::DiagnosticKind::Other(
-                                    format!("module '{key}' does not \
-                                             export '{n}'")),
-                                context: None,
-                                span: import_at.get(key).copied(),
-                                file: self.file_of(own_key),
-                                notes: vec![format!(
-                                    "the 'hiding' list of 'import {key}' \
-                                     names '{n}', which '{key}''s export \
-                                     list does not offer — there is \
-                                     nothing to hide. Remove it from the \
-                                     list (GHC warns likewise, under \
-                                     -Wdodgy-imports).")],
-                                baseline: false, excerpt: None, names: None,
-                            });
-                            continue;
-                        }
-                        return Err(self.import_error(own_key, import_at.get(key), format!(
-                            "module '{key}' does not export '{n}'\n\
-                             An import list can only request names the \
-                             imported module's export list offers: its \
-                             listed entities plus everything its \
-                             'module X' re-export entries pass on. Add \
-                             '{n}' to '{key}''s export list, or import \
-                             '{n}' from its defining module directly \
-                             (GHC rejects this import the same way).")));
-                    }
-                }
+            // Every item of every import of the child — plain, `hiding`,
+            // qualified, aliased — names something the child exports
+            // (Haskell 2010 §5.3.1), or is reported at the item.
+            for form in &e.forms {
+                let (items, hiding) = match &form.items {
+                    ImportItems::Specific(items) => (items, false),
+                    ImportItems::Hiding(items) => (items, true),
+                    ImportItems::All => continue,
+                };
+                self.check_import_items(
+                    &e.key, &e.surface, items, hiding, own_key,
+                    &mut import_errors, &mut warnings);
             }
             if e.unqual.is_empty() {
                 continue;
@@ -775,9 +632,29 @@ impl ModuleLoader {
         // the Prelude is only imported qualified (Haskell 2010 §5.6.1).
         let prelude_restricted = !prelude_forms.is_empty();
         let prelude_unqual: Vec<ImportItems> = prelude_forms.iter()
-            .filter(|f| !matches!(f, ImportItems::Qualified(_)))
-            .cloned()
+            .filter(|f| !f.qualified)
+            .map(|f| f.items.clone())
             .collect();
+        // The items of the `import Prelude` forms are checked like any
+        // other import's, against what the Prelude provides.
+        if prelude_restricted {
+            let offered = self.prelude_surface();
+            for form in &prelude_forms {
+                let (items, hiding) = match &form.items {
+                    ImportItems::Specific(items) => (items, false),
+                    ImportItems::Hiding(items) => (items, true),
+                    ImportItems::All => continue,
+                };
+                self.check_import_items(
+                    PRELUDE_KEY, &offered, items, hiding, own_key,
+                    &mut import_errors, &mut warnings);
+            }
+        }
+        if !import_errors.is_empty() {
+            import_errors.sort_by_key(|d| d.span.map(|s| (s.line, s.col)));
+            self.warnings.append(&mut warnings);
+            return Err(ResolveError::Import(import_errors));
+        }
         let prelude_visible = |ns: Ns, n: &str| -> bool {
             !prelude_restricted
                 || is_builtin_syntax(ns, n)
@@ -796,8 +673,8 @@ impl ModuleLoader {
         let type_in_scope = |n: &str| -> bool {
             own.ty.contains_key(n) || imp.ty.contains_key(n) || self.prelude.types.contains(n)
                 || n.split_once('.').is_some_and(|(a, _)| import_forms.values().flatten()
-                    .any(|f| matches!(f, ImportItems::Qualified(x) if x == a))
-                    || prelude_forms.iter().any(|f| matches!(f, ImportItems::Qualified(x) if x == a)))
+                    .chain(prelude_forms.iter())
+                    .any(|f| f.alias.as_deref() == Some(a)))
         };
         let mut newtype_cons: HashMap<String, String> = HashMap::new();
         for d in &module.decls {
@@ -997,14 +874,22 @@ impl ModuleLoader {
         // that happens to share the spelling. Two modules under one alias
         // offering different entities for one name make `A.name`
         // ambiguous, reported where it is used.
+        // An import with an item list admits under its alias exactly what
+        // the list admits (`import qualified M as X (f)` makes `X.f` and
+        // nothing else of M visible; Haskell 2010 §5.3.2) — each import
+        // declaration by its own list.
         let mut alias_table: BTreeMap<String, PerNs<BTreeMap<String, Vec<Entity>>>> = BTreeMap::new();
         for e in &edges {
-            for alias in &e.aliases {
+            for form in &e.forms {
+                let Some(alias) = &form.alias else { continue };
                 let entry = alias_table.entry(alias.clone()).or_default();
                 for ns in NAMESPACES {
                     for (n, ents) in e.surface.names.get(ns) {
-                        let slot = entry.get_mut(ns).entry(n.clone()).or_default();
                         for ent in ents {
+                            if !form.admits(ns, n, ent.parent.as_deref()) {
+                                continue;
+                            }
+                            let slot = entry.get_mut(ns).entry(n.clone()).or_default();
                             if !slot.iter().any(|x| x.canon == ent.canon) {
                                 slot.push(ent.clone());
                             }
@@ -1014,18 +899,16 @@ impl ModuleLoader {
             }
         }
         for form in &prelude_forms {
-            if let ImportItems::Qualified(alias) = form {
-                let entry = alias_table.entry(alias.clone()).or_default();
-                for ns in NAMESPACES {
-                    for n in self.prelude.names(ns) {
-                        let slot = entry.get_mut(ns).entry(n.clone()).or_default();
-                        if !slot.iter().any(|x| x.canon == *n) {
-                            slot.push(Entity {
-                                canon: n.clone(),
-                                origin: PRELUDE_KEY.to_string(),
-                                parent: self.prelude.parent_of(ns, n).map(str::to_string),
-                            });
-                        }
+            let Some(alias) = &form.alias else { continue };
+            let entry = alias_table.entry(alias.clone()).or_default();
+            for ns in NAMESPACES {
+                for n in self.prelude.names(ns) {
+                    if !form.admits(ns, n, self.prelude.parent_of(ns, n)) {
+                        continue;
+                    }
+                    let slot = entry.get_mut(ns).entry(n.clone()).or_default();
+                    if !slot.iter().any(|x| x.canon == *n) {
+                        slot.push(self.prelude_entity(ns, n));
                     }
                 }
             }
@@ -1082,19 +965,15 @@ impl ModuleLoader {
         // export list: every own declaration plus everything its
         // unqualified imports make visible here (mata-ll's long-standing
         // pass-through; GHC exports the own declarations only). With one:
-        // the listed own declarations (all of them under the self
-        // re-export), each listed name that resolves to an import or to
-        // the Prelude, the constructors, fields and methods a listed type
-        // or class carries in parentheses (`T(..)`, `C(m)`; a type or
-        // class listed bare carries none), and what the `module X`
-        // entries' import edges make visible. Everything else the module
-        // declares or sees is `withheld`: a bare use in an importer is
-        // told it is not exported, instead of plain "unbound".
-        let own_entity = |ns: Ns, n: &String, canon: &String| vec![Entity {
-            canon: canon.clone(),
+        // what its items name, each item resolved in this module's scope
+        // and checked as GHC checks it (`ExportList`). Everything else the
+        // module declares or sees is `withheld`: a bare use in an importer
+        // is told it is not exported, instead of plain "unbound".
+        let own_entity = |ns: Ns, n: &str, canon: &str| Entity {
+            canon: canon.to_string(),
             origin: own_key.to_string(),
-            parent: own_parent.get(&(ns, n.clone())).cloned(),
-        }];
+            parent: own_parent.get(&(ns, n.to_string())).cloned(),
+        };
         let entities = |cands: &Vec<Candidate>| -> Vec<Entity> {
             cands.iter().map(|c| c.entity.clone()).collect()
         };
@@ -1103,7 +982,7 @@ impl ModuleLoader {
             None => {
                 for ns in NAMESPACES {
                     for (n, canon) in own.get(ns) {
-                        surface.names.get_mut(ns).insert(n.clone(), own_entity(ns, n, canon));
+                        surface.names.get_mut(ns).insert(n.clone(), vec![own_entity(ns, n, canon)]);
                     }
                     for (n, cands) in imp.get(ns) {
                         surface.names.get_mut(ns).entry(n.clone()).or_insert_with(|| entities(cands));
@@ -1111,84 +990,347 @@ impl ModuleLoader {
                 }
             }
             Some(ex) => {
-                // Does the export entry of `parent` carry the child `n`?
-                let carries = |parent: &str, n: &str| -> bool {
-                    match ex.subs.get(parent) {
-                        Some(None) => true,
-                        Some(Some(listed)) => listed.iter().any(|l| l == n),
-                        None => false,
+                // What a name of the export list denotes in this module's
+                // scope: through its qualifier's alias table when it has
+                // one, else the module's own declaration, else what the
+                // imports make visible, else the Prelude's.
+                let lookup = |ns: Ns, qualifier: Option<&str>, n: &str| -> Vec<Entity> {
+                    if let Some(q) = qualifier {
+                        return alias_table.get(q)
+                            .and_then(|t| t.get(ns).get(n))
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    if let Some(canon) = own.get(ns).get(n) {
+                        vec![own_entity(ns, n, canon)]
+                    } else if let Some(cands) = imp.get(ns).get(n) {
+                        entities(cands)
+                    } else if self.prelude.names(ns).contains(n) && prelude_visible(ns, n) {
+                        vec![self.prelude_entity(ns, n)]
+                    } else {
+                        Vec::new()
                     }
                 };
-                for ns in NAMESPACES {
-                    for (n, canon) in own.get(ns) {
-                        let parent = own_parent.get(&(ns, n.clone()));
-                        let exported = self_export
-                            || (ns != Ns::Con && ex.names.contains(n))
-                            || parent.is_some_and(|p| ex.names.contains(p) && carries(p, n));
-                        if exported {
-                            surface.names.get_mut(ns).insert(n.clone(), own_entity(ns, n, canon));
+                // The constructors, fields and methods of the type or
+                // class `t` (entity `t_ent`) that are in scope here in any
+                // way, bare or under an alias: what `T(..)` exports, and
+                // what a listed member is found among (Haskell 2010 §5.2).
+                let members_in_scope = |t: &str, t_ent: &Entity| -> Vec<(Ns, String, Entity)> {
+                    let mut out: Vec<(Ns, String, Entity)> = Vec::new();
+                    let mut push = |ns: Ns, n: &str, ent: Entity| {
+                        if ent.parent.as_deref() == Some(t) && ent.origin == t_ent.origin
+                            && !out.iter().any(|(_, _, x)| x.canon == ent.canon)
+                        {
+                            out.push((ns, n.to_string(), ent));
                         }
-                    }
-                }
-                for n in &ex.names {
-                    if own.val.contains_key(n) || own.ty.contains_key(n) {
-                        continue;
-                    }
-                    if let Some(cands) = imp.val.get(n) {
-                        surface.names.val.insert(n.clone(), entities(cands));
-                    } else if let Some(cands) = imp.ty.get(n) {
-                        surface.names.ty.insert(n.clone(), entities(cands));
-                        for ns in [Ns::Val, Ns::Con] {
-                            for (c, cands) in imp.get(ns) {
-                                let ents: Vec<Entity> = entities(cands).into_iter()
-                                    .filter(|e| e.parent.as_deref() == Some(n.as_str()) && carries(n, c))
-                                    .collect();
-                                if !ents.is_empty() {
-                                    surface.names.get_mut(ns).insert(c.clone(), ents);
+                    };
+                    for ns in [Ns::Con, Ns::Val] {
+                        if t_ent.origin == own_key {
+                            for (n, canon) in own.get(ns) {
+                                push(ns, n, own_entity(ns, n, canon));
+                            }
+                        }
+                        for (n, cands) in imp.get(ns) {
+                            for c in cands {
+                                push(ns, n, c.entity.clone());
+                            }
+                        }
+                        for table in alias_table.values() {
+                            for (n, ents) in table.get(ns) {
+                                for ent in ents {
+                                    push(ns, n, ent.clone());
                                 }
                             }
                         }
-                    } else {
-                        for ns in NAMESPACES {
-                            let in_prelude = |c: &String| self.prelude.names(ns).contains(c)
-                                && prelude_visible(ns, c);
-                            let prelude_entity = |c: &String| vec![Entity {
-                                canon: c.clone(),
-                                origin: PRELUDE_KEY.to_string(),
-                                parent: self.prelude.parent_of(ns, c).map(str::to_string),
-                            }];
-                            if ns != Ns::Con && in_prelude(n) {
-                                surface.names.get_mut(ns).insert(n.clone(), prelude_entity(n));
+                        if t_ent.origin == PRELUDE_KEY {
+                            for n in self.prelude.names(ns) {
+                                if prelude_visible(ns, n) {
+                                    push(ns, n, self.prelude_entity(ns, n));
+                                }
                             }
-                            if ns == Ns::Ty || !self.prelude.types.contains(n) {
+                        }
+                    }
+                    out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                    out
+                };
+                let module_name = module.name.clone().unwrap_or_else(|| {
+                    if is_root { self.root_prefix.clone() } else { own_key.to_string() }
+                });
+                let mut list = ExportList {
+                    items: &ex.items,
+                    surface: Surface::default(),
+                    by: HashMap::new(),
+                    errors: Vec::new(),
+                    warnings: Vec::new(),
+                    file: self.file_of(own_key),
+                };
+                let mut modules_seen: Vec<&str> = Vec::new();
+                for (idx, item) in ex.items.iter().enumerate() {
+                    let item = match item {
+                        ExportItem::Entity(item) => item,
+                        // `module X` (Haskell 2010 §5.2): every entity in
+                        // scope both unqualified and as `X.e` — an entity
+                        // some import with the qualifier X admits (the
+                        // alias, or the module's name where the import
+                        // declares none) and some unqualified import
+                        // makes visible, not necessarily the same one
+                        // (`import N` next to `import qualified N as X`)
+                        // — and, X naming this module, every declaration
+                        // of its own.
+                        ExportItem::Module { name: x, span } => {
+                            if modules_seen.contains(&x.as_str()) {
+                                list.warn(*span, format!("Duplicate 'module {x}' in export list"), vec![
+                                    "the entry is written twice; the second one adds nothing \
+                                     (GHC warns likewise, under -Wduplicate-exports).".to_string()]);
                                 continue;
                             }
-                            for c in self.prelude.names(ns) {
-                                if self.prelude.parent_of(ns, c) == Some(n.as_str())
-                                    && carries(n, c) && in_prelude(c)
-                                {
-                                    surface.names.get_mut(ns).insert(c.clone(), prelude_entity(c));
+                            modules_seen.push(x);
+                            let mut imported = false;
+                            let mut any = false;
+                            if *x == module_name || x == own_key {
+                                imported = true;
+                                for ns in NAMESPACES {
+                                    for (n, canon) in own.get(ns) {
+                                        any = true;
+                                        list.add(ns, n, own_entity(ns, n, canon), idx);
+                                    }
                                 }
                             }
-                        }
-                    }
-                }
-                for &i in &reexported_edges {
-                    let e = &edges[i];
-                    for ns in NAMESPACES {
-                        for (n, ents) in e.surface.names.get(ns) {
-                            for ent in ents {
-                                if !visible_through(e, ent, ns, n) {
+                            for e in &edges {
+                                let under_x: Vec<&ImportForm> = e.forms.iter()
+                                    .filter(|f| f.alias.as_deref().unwrap_or(&e.key) == x)
+                                    .collect();
+                                if under_x.is_empty() {
                                     continue;
                                 }
-                                let slot = surface.names.get_mut(ns).entry(n.clone()).or_default();
-                                if !slot.iter().any(|x| x.canon == ent.canon) {
-                                    slot.push(ent.clone());
+                                imported = true;
+                                for ns in NAMESPACES {
+                                    for (n, ents) in e.surface.names.get(ns) {
+                                        for ent in ents {
+                                            let parent = ent.parent.as_deref();
+                                            if !under_x.iter().any(|f| f.admits(ns, n, parent))
+                                                || !visible_through(e, ent, ns, n)
+                                            {
+                                                continue;
+                                            }
+                                            any = true;
+                                            list.add(ns, n, ent.clone(), idx);
+                                        }
+                                    }
+                                }
+                            }
+                            // The Prelude is imported by every module: by
+                            // its `import Prelude` forms, or implicitly.
+                            let implicit = [ImportForm {
+                                qualified: false, alias: None, items: ImportItems::All,
+                            }];
+                            let forms: &[ImportForm] =
+                                if prelude_restricted { &prelude_forms } else { &implicit };
+                            let under_x: Vec<&ImportForm> = forms.iter()
+                                .filter(|f| f.alias.as_deref().unwrap_or(PRELUDE_KEY) == x)
+                                .collect();
+                            if !under_x.is_empty() {
+                                imported = true;
+                                for ns in NAMESPACES {
+                                    let mut names: Vec<&String> = self.prelude.names(ns).iter().collect();
+                                    names.sort();
+                                    for n in names {
+                                        let parent = self.prelude.parent_of(ns, n);
+                                        if is_builtin_syntax(ns, n)
+                                            || !under_x.iter().any(|f| f.admits(ns, n, parent))
+                                            || !prelude_visible(ns, n)
+                                        {
+                                            continue;
+                                        }
+                                        any = true;
+                                        list.add(ns, n, self.prelude_entity(ns, n), idx);
+                                    }
+                                }
+                            }
+                            if !imported {
+                                list.error(*span, None,
+                                    format!("The export item 'module {x}' is not imported"),
+                                    vec![format!(
+                                        "a 'module X' export entry passes on what an import \
+                                         brings into scope under the qualifier X (Haskell 2010 \
+                                         section 5.2), so it needs an 'import {x}' without an \
+                                         alias, or an import aliased 'as {x}', in this module \
+                                         — or X is this module's own name, '{module_name}' \
+                                         (GHC rejects the entry the same way).")]);
+                            } else if !any {
+                                list.warn(*span,
+                                    format!("The export item 'module {x}' exports nothing"),
+                                    vec![format!(
+                                        "a 'module X' export entry covers the entities in \
+                                         scope both unqualified and as X.e (Haskell 2010 \
+                                         section 5.2); nothing the imports with the \
+                                         qualifier '{x}' admit is also in scope unqualified \
+                                         (the module is only imported 'qualified', or the \
+                                         item lists admit nothing). Add an unqualified \
+                                         'import' of the module to re-export it. \
+                                         GHC warns likewise, under -Wdodgy-exports.")]);
+                            }
+                            continue;
+                        }
+                    };
+                    let q = item.qualifier.as_deref();
+                    let shown = written_name(&item.qualified_name(), &item.name);
+                    // Why a name of the list is not in scope, where the
+                    // module's imports can say.
+                    let why_not = |ns: Ns| -> Vec<String> {
+                        let mut notes = vec![
+                            "an export list names entities that are in scope in the \
+                             module: its own declarations and what it imports (Haskell \
+                             2010 section 5.2; GHC rejects the item the same way)."
+                                .to_string()];
+                        match q {
+                            Some(q) if !alias_table.contains_key(q) => notes.push(format!(
+                                "no import of this module is aliased '{q}'. mata-ll writes \
+                                 a qualified name with the alias an import declares \
+                                 ('import … as {q}'); neither the module's own name nor \
+                                 the name of a module imported without an alias qualifies \
+                                 a name (Haskell 2010 allows both).")),
+                            Some(q) => notes.push(format!(
+                                "the imports aliased '{q}' bring no '{}' into scope.",
+                                item.name)),
+                            None => match hidden.get(&(ns, item.name.clone())) {
+                                Some(Some(m)) => notes.push(format!(
+                                    "module '{m}' offers '{}', but the import of '{m}' in \
+                                     this module leaves it out.", item.name)),
+                                Some(None) => notes.push(format!(
+                                    "an imported module defines or imports '{}' but does \
+                                     not export it.", item.name)),
+                                None => {}
+                            },
+                        }
+                        notes
+                    };
+                    let ambiguous = |ents: &[Entity]| -> String {
+                        let who: Vec<String> = ents.iter()
+                            .map(|e| format!("the '{}' of {}", item.name, module_phrase(&e.origin)))
+                            .collect();
+                        format!("Ambiguous occurrence '{shown}': it could refer to {}",
+                            who.join(" or to "))
+                    };
+                    let ambiguous_note = || vec![format!(
+                        "more than one import brings a '{}' into scope here, so the export \
+                         item has no single meaning (GHC reports the same ambiguity). Keep \
+                         one of them out with an import list or 'hiding', or import one of \
+                         the modules 'qualified' and export its '{}' with the alias.",
+                        item.name, item.name)];
+                    match &item.kind {
+                        ItemKind::Value => match lookup(Ns::Val, q, &item.name).as_slice() {
+                            [] => list.error(item.span, None,
+                                format!("Not in scope: '{shown}'"), why_not(Ns::Val)),
+                            [one] => list.add(Ns::Val, &item.name, one.clone(), idx),
+                            many => list.error(item.span, None, ambiguous(many), ambiguous_note()),
+                        },
+                        ItemKind::Type(members) => {
+                            let found = lookup(Ns::Ty, q, &item.name);
+                            let t_ent = match found.as_slice() {
+                                [] => {
+                                    let mut notes = why_not(Ns::Ty);
+                                    if let Some(con) = lookup(Ns::Con, q, &item.name).first()
+                                        && let Some(parent) = &con.parent
+                                    {
+                                        notes.push(format!(
+                                            "'{}' is a data constructor of '{parent}'. A \
+                                             constructor is exported through its type: write \
+                                             '{parent}({})' or '{parent}(..)'.",
+                                            item.name, written_name(&item.name, &item.name)));
+                                    }
+                                    list.error(item.span, None,
+                                        format!("Not in scope: type or class '{shown}'"), notes);
+                                    continue;
+                                }
+                                [one] => one.clone(),
+                                many => {
+                                    list.error(item.span, None, ambiguous(many), ambiguous_note());
+                                    continue;
+                                }
+                            };
+                            list.add(Ns::Ty, &item.name, t_ent.clone(), idx);
+                            let is_class = self.is_class(&item.name, &t_ent);
+                            let available = members_in_scope(&item.name, &t_ent);
+                            match members {
+                                Members::None => {}
+                                Members::All => {
+                                    if available.is_empty() {
+                                        let (what, has) = if is_class {
+                                            ("class", "class methods")
+                                        } else {
+                                            ("type", "constructors or record fields")
+                                        };
+                                        list.warn(item.span, format!(
+                                            "The export item '{}' suggests that '{shown}' has \
+                                             (in-scope) {has}, but it has none", item.written()),
+                                            vec![format!(
+                                                "'{shown}(..)' exports the {what} with every \
+                                                 member that is in scope here; there is none, so \
+                                                 the item exports the same as '{shown}' (GHC \
+                                                 warns likewise, under -Wdodgy-exports).")]);
+                                    }
+                                    for (ns, n, ent) in available {
+                                        list.add(ns, &n, ent, idx);
+                                    }
+                                }
+                                Members::Listed(subs) => {
+                                    for sub in subs {
+                                        let sub_ns = member_namespace(sub);
+                                        if let Some((ns, n, ent)) = available.iter()
+                                            .find(|(ns, n, _)| *ns == sub_ns && n == sub)
+                                        {
+                                            list.add(*ns, n, ent.clone(), idx);
+                                            continue;
+                                        }
+                                        let sub_shown = written_name(sub, sub);
+                                        let context = Some(format!("the export '{}'", item.written()));
+                                        let kind = if sub_ns == Ns::Con { "data constructor" } else { "identifier" };
+                                        let elsewhere = lookup(sub_ns, None, sub);
+                                        if let Some(other) = elsewhere.first() {
+                                            let mut notes = vec![format!(
+                                                "a {kind} can only be exported with the type \
+                                                 or class it belongs to (Haskell 2010 section \
+                                                 5.2; GHC rejects the item the same way).")];
+                                            match &other.parent {
+                                                Some(p) => notes.push(format!(
+                                                    "'{sub_shown}' belongs to '{p}': write \
+                                                     '{p}({sub_shown})'.")),
+                                                None => notes.push(format!(
+                                                    "'{sub_shown}' belongs to no type or class: \
+                                                     export it as an item of its own.")),
+                                            }
+                                            list.error(item.span, context, format!(
+                                                "The type or class '{shown}' is not the parent of \
+                                                 the {kind} '{sub_shown}'"), notes);
+                                        } else {
+                                            let what = if sub_ns == Ns::Con { "data constructor " } else { "" };
+                                            list.error(item.span, context,
+                                                format!("Not in scope: {what}'{sub_shown}'"),
+                                                vec![format!(
+                                                    "the item lists '{sub_shown}' as a member of \
+                                                     '{shown}', and no such {} of '{shown}' is in \
+                                                     scope here (GHC rejects the item the same \
+                                                     way).",
+                                                    match (is_class, sub_ns) {
+                                                        (true, _) => "method",
+                                                        (false, Ns::Con) => "constructor",
+                                                        (false, _) => "record field",
+                                                    })]);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                let ExportList { surface: listed, errors, warnings: mut list_warnings, .. } = list;
+                warnings.append(&mut list_warnings);
+                if !errors.is_empty() {
+                    self.warnings.append(&mut warnings);
+                    return Err(ResolveError::Export(errors));
+                }
+                surface = listed;
                 for ns in NAMESPACES {
                     for n in own.get(ns).keys().chain(imp.get(ns).keys()) {
                         if !surface.names.get(ns).contains_key(n) {
@@ -1198,6 +1340,7 @@ impl ModuleLoader {
                 }
             }
         }
+        self.warnings.append(&mut warnings);
 
         // Merge: imported regions first — each origin ONCE, however many
         // edges carry it (a diamond's shared module arrives through every
@@ -1229,6 +1372,186 @@ impl ModuleLoader {
             },
             surface,
         })
+    }
+
+    /// The Prelude's entity `n` of namespace `ns`.
+    fn prelude_entity(&self, ns: Ns, n: &str) -> Entity {
+        Entity {
+            canon: n.to_string(),
+            origin: PRELUDE_KEY.to_string(),
+            parent: self.prelude.parent_of(ns, n).map(str::to_string),
+        }
+    }
+
+    /// What the Prelude offers an import list: every name it provides.
+    fn prelude_surface(&self) -> Surface {
+        let mut surface = Surface::default();
+        for ns in NAMESPACES {
+            for n in self.prelude.names(ns) {
+                surface.names.get_mut(ns).insert(n.clone(), vec![self.prelude_entity(ns, n)]);
+            }
+        }
+        surface
+    }
+
+    /// Is the type-level entity `ent`, written `name`, a class?
+    fn is_class(&self, name: &str, ent: &Entity) -> bool {
+        self.class_methods.contains_key(&ent.canon)
+            || (ent.origin == PRELUDE_KEY && self.prelude.classes.contains(name))
+    }
+
+    /// Check the items of one import (or `hiding`) list of module `key`,
+    /// imported by module `own_key`, against what `key` exports
+    /// (`offered`), item by item, as GHC does (Haskell 2010 §5.3.1):
+    ///
+    ///   * a value item names a value `key` exports (a function, a record
+    ///     field, a class method);
+    ///   * a type item names a type or class `key` exports — a data
+    ///     constructor is imported through its type, never by itself;
+    ///   * each member `T(A, f)` lists is a constructor, field or method
+    ///     `key` exports as part of `T`;
+    ///   * `T(..)` on a type exported without members imports the type
+    ///     alone, which the parentheses do not say.
+    ///
+    /// An item of an import list that names nothing is an error. The same
+    /// item in a `hiding` list hides nothing and is a warning, as is the
+    /// empty `T(..)` in either list (GHC: -Wdodgy-imports) — except that a
+    /// bare capitalized name in a `hiding` list also names a data
+    /// constructor of that spelling, and hides it silently.
+    #[allow(clippy::too_many_arguments)]
+    fn check_import_items(
+        &self,
+        key: &str,
+        offered: &Surface,
+        items: &[ListItem],
+        hiding: bool,
+        own_key: &str,
+        errors: &mut Vec<Diagnostic>,
+        warnings: &mut Vec<Diagnostic>,
+    ) {
+        let subset = if key == PRELUDE_KEY {
+            Some("mata-ll's Prelude is a subset of GHC's; what it provides is listed in \
+                  HASKDIFF.md (\"Prelude\").".to_string())
+        } else {
+            None
+        };
+        for item in items {
+            let shown = written_name(&item.name, &item.name);
+            let mut report = |message: String, mut notes: Vec<String>, always_warning: bool| {
+                if hiding && !always_warning {
+                    notes = vec![format!(
+                        "the 'hiding' list of 'import {key}' names something '{key}' does \
+                         not export, so the item hides nothing. Remove it from the list \
+                         (GHC warns likewise, under -Wdodgy-imports).")];
+                }
+                let d = Diagnostic {
+                    kind: DiagnosticKind::Other(message),
+                    context: Some(format!("the import of '{key}'")),
+                    span: Some(item.span),
+                    file: self.file_of(own_key),
+                    notes,
+                    baseline: false, excerpt: None, names: None,
+                };
+                if hiding || always_warning { warnings.push(d) } else { errors.push(d) }
+            };
+            let not_exported = |n: &str| -> Vec<String> {
+                let mut notes = vec![format!(
+                    "an import list can only request names the imported module exports \
+                     (Haskell 2010 section 5.3.1): what its export list names and its \
+                     'module X' entries pass on — or, for a module without an export \
+                     list, what it declares and imports. '{key}' exports no '{n}': export \
+                     it there, or import it from the module that does (GHC rejects this \
+                     import the same way).")];
+                notes.extend(subset.clone());
+                notes
+            };
+            let members = match &item.kind {
+                ItemKind::Value => {
+                    if !offered.names.val.contains_key(&item.name) {
+                        report(format!("module '{key}' does not export '{shown}'"),
+                            not_exported(&shown), false);
+                    }
+                    continue;
+                }
+                ItemKind::Type(members) => members,
+            };
+            let Some(t_ents) = offered.names.ty.get(&item.name) else {
+                // A constructor is imported with its type, not by itself
+                // (Haskell 2010 §5.3.1). In a `hiding` list a bare
+                // capitalized name names the constructor too.
+                let con_parent = offered.names.con.get(&item.name)
+                    .and_then(|ents| ents.first())
+                    .and_then(|ent| ent.parent.clone());
+                match con_parent {
+                    Some(_) if hiding && *members == Members::None => {}
+                    Some(parent) => report(
+                        format!("module '{key}' does not export '{shown}' by itself: \
+                                 '{shown}' is a data constructor of '{parent}'"),
+                        vec![format!(
+                            "an import list names a constructor through its type: \
+                             write '{parent}({shown})' for this constructor, or write \
+                             '{parent}(..)' to import the type with its constructors \
+                             (GHC rejects the import the same way).")],
+                        false),
+                    None => report(format!("module '{key}' does not export '{shown}'"),
+                        not_exported(&shown), false),
+                }
+                continue;
+            };
+            let is_class = t_ents.iter().any(|ent| self.is_class(&item.name, ent));
+            let has_member = |ns: Ns, n: &str| -> bool {
+                offered.names.get(ns).get(n).is_some_and(|ents| {
+                    ents.iter().any(|ent| ent.parent.as_deref() == Some(item.name.as_str())
+                        && t_ents.iter().any(|t| t.origin == ent.origin))
+                })
+            };
+            match members {
+                Members::None => {}
+                Members::All => {
+                    let any = [Ns::Con, Ns::Val].into_iter().any(|ns| {
+                        offered.names.get(ns).keys().any(|n| has_member(ns, n))
+                    });
+                    if !any {
+                        let (what, has) = if is_class {
+                            ("class", "class methods")
+                        } else {
+                            ("type", "constructors or record fields")
+                        };
+                        report(
+                            format!("The import item '{}' suggests that '{shown}' has \
+                                     {has}, but module '{key}' exports none with it",
+                                item.written()),
+                            vec![format!(
+                                "'{key}' exports the {what} '{shown}' without members, so \
+                                 '{shown}(..)' names the same as '{shown}' (GHC warns \
+                                 likewise, under -Wdodgy-imports).")],
+                            true);
+                    }
+                }
+                Members::Listed(subs) => {
+                    for sub in subs {
+                        if has_member(member_namespace(sub), sub) {
+                            continue;
+                        }
+                        let sub_shown = written_name(sub, sub);
+                        let (what, member) = match (is_class, member_namespace(sub)) {
+                            (true, _) => ("class", "class method"),
+                            (false, Ns::Con) => ("data type", "constructor"),
+                            (false, _) => ("data type", "record field"),
+                        };
+                        report(
+                            format!("module '{key}' does not export '{sub_shown}' as part of '{shown}'"),
+                            vec![format!(
+                                "the import item '{}' asks for the {member} '{sub_shown}' \
+                                 of the {what} '{shown}', and '{key}' exports no such member \
+                                 of '{shown}'. Write '{shown}(..)' for everything '{key}' \
+                                 exports of '{shown}', or list its exported members (GHC \
+                                 rejects the import the same way).", item.written())],
+                            false);
+                    }
+                }
+            }
+        }
     }
 
     /// How a diagnostic names module `key`: its file where it has one.
@@ -1561,6 +1884,9 @@ impl Placeholders {
 #[derive(Debug)]
 pub enum ResolveError {
     Import(Vec<Diagnostic>),
+    /// The items of a module's export list that name nothing in the
+    /// module's scope, each at its item, in that module's file.
+    Export(Vec<Diagnostic>),
     Syntax(Vec<Diagnostic>),
 }
 
@@ -1644,10 +1970,10 @@ pub fn group_baseline(
 /// `import Prelude` every Prelude name is visible; with one or several,
 /// exactly what the unqualified forms admit (Haskell 2010 §5.6.1).
 pub fn prelude_name_visible(module: &Module, prelude: &PreludeScope, name: &str) -> bool {
-    let forms: Vec<&ImportItems> = module.decls.iter()
+    let forms: Vec<(bool, &ImportItems)> = module.decls.iter()
         .filter_map(|d| match d {
-            Decl::Import { module_path, items, .. }
-                if module_path.len() == 1 && module_path[0] == PRELUDE_KEY => Some(items),
+            Decl::Import { module_path, qualified, items, .. }
+                if module_path.len() == 1 && module_path[0] == PRELUDE_KEY => Some((*qualified, items)),
             _ => None,
         })
         .collect();
@@ -1655,8 +1981,8 @@ pub fn prelude_name_visible(module: &Module, prelude: &PreludeScope, name: &str)
         return true;
     }
     let unqual: Vec<ImportItems> = forms.into_iter()
-        .filter(|f| !matches!(f, ImportItems::Qualified(_)))
-        .cloned()
+        .filter(|(qualified, _)| !qualified)
+        .map(|(_, items)| items.clone())
         .collect();
     !unqual.is_empty() && !hidden_by_forms(&unqual, Ns::Val, name, prelude.parent_of(Ns::Val, name))
 }
@@ -1757,13 +2083,125 @@ fn prelude_hidden(n: &str) -> ScopeError {
 /// partition them, in canonical spelling — and the surface it offers.
 struct Edge {
     key: String,
+    /// Every import declaration of the module, in source order.
+    forms: Vec<ImportForm>,
+    /// The item lists of the unqualified ones.
     unqual: Vec<ImportItems>,
-    aliases: Vec<String>,
     decls: Vec<Decl>,
     spans: Vec<(String, usize)>,
     surface: Surface,
     /// The imported module carries a header export list.
     listed: bool,
+}
+
+/// One import declaration of a module: whether it is `qualified`, its
+/// alias, and its item list (Haskell 2010 §5.3).
+#[derive(Clone)]
+struct ImportForm {
+    qualified: bool,
+    alias: Option<String>,
+    items: ImportItems,
+}
+
+impl ImportForm {
+    /// Does this declaration's item list admit the entity `n` of
+    /// namespace `ns`, which belongs to the type or class `parent`?
+    fn admits(&self, ns: Ns, n: &str, parent: Option<&str>) -> bool {
+        !hidden_by_forms(std::slice::from_ref(&self.items), ns, n, parent)
+    }
+}
+
+/// The namespace a member written in a type's or class's item is looked
+/// up in: a capitalized name or an operator that begins with a colon is a
+/// constructor, anything else a field or method.
+fn member_namespace(sub: &str) -> Ns {
+    match sub.chars().next() {
+        Some(c) if c.is_uppercase() || c == ':' => Ns::Con,
+        _ => Ns::Val,
+    }
+}
+
+/// The export list of a module while its items are resolved (see
+/// `resolve_module`, phase 8): the surface they add up to, and the
+/// diagnostics of the list.
+///
+/// GHC's rules for an entity that more than one item exports
+/// (`GHC.Tc.Gen.Export`), which `add` applies: two DIFFERENT entities
+/// under one name are an error ("Conflicting exports"); the SAME entity
+/// twice is a warning (-Wduplicate-exports) when one of the two items
+/// names it alone (`f`, `T`) or both name it explicitly — a `module X`
+/// entry names nothing explicitly, and `T(..)` only `T` itself — and
+/// silent otherwise (`module A, module B`, or `T(..), C(..)` sharing a
+/// member).
+struct ExportList<'a> {
+    items: &'a [ExportItem],
+    surface: Surface,
+    /// Each exported name: its entity and the item that exported it first.
+    by: HashMap<(Ns, String), (String, usize)>,
+    errors: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
+    file: Option<String>,
+}
+
+impl ExportList<'_> {
+    fn diagnostic(&self, span: Span, context: Option<String>, message: String, notes: Vec<String>) -> Diagnostic {
+        Diagnostic {
+            kind: DiagnosticKind::Other(message),
+            context,
+            span: Some(span),
+            file: self.file.clone(),
+            notes,
+            baseline: false, excerpt: None, names: None,
+        }
+    }
+
+    fn error(&mut self, span: Span, context: Option<String>, message: String, notes: Vec<String>) {
+        let d = self.diagnostic(span, context, message, notes);
+        self.errors.push(d);
+    }
+
+    fn warn(&mut self, span: Span, message: String, notes: Vec<String>) {
+        let d = self.diagnostic(span, None, message, notes);
+        self.warnings.push(d);
+    }
+
+    /// Item `idx` exports the entity `ent` under the name `n`.
+    fn add(&mut self, ns: Ns, n: &str, ent: Entity, idx: usize) {
+        let Some((canon, first)) = self.by.get(&(ns, n.to_string())).cloned() else {
+            self.by.insert((ns, n.to_string()), (ent.canon.clone(), idx));
+            self.surface.names.get_mut(ns).insert(n.to_string(), vec![ent]);
+            return;
+        };
+        let shown = written_name(n, n);
+        let (this, earlier) = (self.items[idx].written(), self.items[first].written());
+        let span = self.items[idx].span();
+        if canon != ent.canon {
+            self.error(span, None,
+                format!("Conflicting exports for '{shown}': '{earlier}' and '{this}' export \
+                         different entities of that name"),
+                vec![format!(
+                    "an importer could not tell which '{shown}' it gets, so a module \
+                     exports at most one entity per name (Haskell 2010 section 5.2; GHC \
+                     rejects the list the same way). Export one of the two only — hide \
+                     the other in its import, or list the wanted names instead of a \
+                     'module X' entry.")]);
+            return;
+        }
+        let single = |i: usize| matches!(&self.items[i],
+            ExportItem::Entity(ListItem { kind: ItemKind::Value | ItemKind::Type(Members::None), .. }));
+        let explicit = |i: usize| match &self.items[i] {
+            ExportItem::Module { .. } => false,
+            ExportItem::Entity(ListItem { kind: ItemKind::Type(Members::All), name, .. }) =>
+                ns == Ns::Ty && name == n,
+            ExportItem::Entity(_) => true,
+        };
+        if single(idx) || single(first) || (explicit(idx) && explicit(first)) {
+            self.warn(span,
+                format!("'{shown}' is exported by '{this}' and '{earlier}'"),
+                vec!["the export list names it twice; the second mention adds nothing \
+                      (GHC warns likewise, under -Wduplicate-exports).".to_string()]);
+        }
+    }
 }
 
 /// The origin runs of a region: `(origin key, declarations)` slices.
@@ -1784,15 +2222,16 @@ fn runs<'a>(spans: &'a [(String, usize)], decls: &'a [Decl]) -> Vec<(&'a str, &'
 /// and with `(..)` also everything that belongs to it. In a `hiding` list
 /// a capitalized item also names a constructor of that spelling (Haskell
 /// 2010 §5.3.1).
-fn item_names(item: &ImportItem, ns: Ns, n: &str, parent: Option<&str>, hiding: bool) -> bool {
-    match item {
-        ImportItem::Value(v) => ns == Ns::Val && v == n,
-        ImportItem::TypeOnly(t) => t == n && (ns == Ns::Ty || (hiding && ns == Ns::Con)),
-        ImportItem::TypeAll(t) => (ns == Ns::Ty && t == n)
-            || (ns != Ns::Ty && parent == Some(t.as_str()))
+fn item_names(item: &ListItem, ns: Ns, n: &str, parent: Option<&str>, hiding: bool) -> bool {
+    let t = item.name.as_str();
+    match &item.kind {
+        ItemKind::Value => ns == Ns::Val && t == n,
+        ItemKind::Type(Members::None) => t == n && (ns == Ns::Ty || (hiding && ns == Ns::Con)),
+        ItemKind::Type(Members::All) => (ns == Ns::Ty && t == n)
+            || (ns != Ns::Ty && parent == Some(t))
             || (hiding && ns == Ns::Con && t == n),
-        ImportItem::TypeSome(t, subs) => (ns == Ns::Ty && t == n)
-            || (ns != Ns::Ty && parent == Some(t.as_str()) && subs.iter().any(|s| s == n))
+        ItemKind::Type(Members::Listed(subs)) => (ns == Ns::Ty && t == n)
+            || (ns != Ns::Ty && parent == Some(t) && subs.iter().any(|s| s == n))
             || (hiding && ns == Ns::Con && t == n),
     }
 }
@@ -1806,7 +2245,6 @@ fn hidden_by_forms(forms: &[ImportItems], ns: Ns, n: &str, parent: Option<&str>)
         ImportItems::All => false,
         ImportItems::Specific(items) => !items.iter().any(|i| item_names(i, ns, n, parent, false)),
         ImportItems::Hiding(items) => items.iter().any(|i| item_names(i, ns, n, parent, true)),
-        ImportItems::Qualified(_) => unreachable!("qualified forms are split off"),
     })
 }
 

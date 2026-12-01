@@ -171,6 +171,10 @@ pub enum CompileError {
     Lex(types::Diagnostic),
     Parse(Vec<types::Diagnostic>),
     Import(Vec<types::Diagnostic>),
+    /// Items of a module's export list that name nothing in the module's
+    /// scope: defects of that module, each at its item in that module's
+    /// file — whether the module is the entry module or an imported one.
+    Export(Vec<types::Diagnostic>),
     Type(Vec<types::Diagnostic>),
     /// A post-monomorphization invariant was violated — a compiler bug, not the
     /// user's. Failing here beats emitting known-wrong Lua.
@@ -191,7 +195,14 @@ impl std::fmt::Display for CompileError {
             CompileError::Import(errors) => {
                 for (i, e) in errors.iter().enumerate() {
                     if i > 0 { writeln!(f)?; }
-                    write!(f, "{}{}", if i == 0 { "Import error: " } else { "" }, e)?;
+                    write!(f, "Import error: {}", e)?;
+                }
+                Ok(())
+            }
+            CompileError::Export(errors) => {
+                for (i, e) in errors.iter().enumerate() {
+                    if i > 0 { writeln!(f)?; }
+                    write!(f, "Export error: {}", e)?;
                 }
                 Ok(())
             }
@@ -378,7 +389,8 @@ fn compile_impl(
         Err(CompileError::Lex(d)) => audit::log(stage, "error", d.span.is_some(), &d.without_excerpt()),
         Err(CompileError::Parse(diags))
         | Err(CompileError::Type(diags))
-        | Err(CompileError::Import(diags)) => {
+        | Err(CompileError::Import(diags))
+        | Err(CompileError::Export(diags)) => {
             for d in diags {
                 audit::check(stage, "error", d);
             }
@@ -454,12 +466,30 @@ fn compile_stages(
             attach_excerpts(&mut diags, source, root_name, &loader);
             return Err(CompileError::Import(diags));
         }
+        // An export-list error stands at the item, in the file of the
+        // module whose list it is.
+        Err(modules::ResolveError::Export(mut diags)) => {
+            for d in &mut diags {
+                if d.file.is_none() {
+                    d.file = options.source_name.clone();
+                }
+            }
+            attach_excerpts(&mut diags, source, root_name, &loader);
+            return Err(CompileError::Export(diags));
+        }
         Err(modules::ResolveError::Syntax(diags)) =>
             return Err(CompileError::Parse(in_root(diags, source, root_name))),
     };
     // Non-fatal resolution diagnostics (an import alias shadowed by a data
     // constructor) — carried into CompileResult.warnings below.
-    let import_warnings = loader.take_warnings();
+    let mut import_warnings = loader.take_warnings();
+    // A positioned one names its file and shows its line, like an error.
+    for w in &mut import_warnings {
+        if w.span.is_some() && w.file.is_none() {
+            w.file = options.source_name.clone();
+        }
+    }
+    attach_excerpts(&mut import_warnings, source, root_name, &loader);
     // How diagnostics spell the canonical names resolution gave the
     // imported modules' declarations (see types::DisplayNames).
     let display_names = types::DisplayNames::new(module.resolution.display_names.clone());
@@ -801,12 +831,14 @@ fn no_host_surface_warning(header_exports: Option<&ast::ModuleExports>) -> types
     // concrete; type/constructor entries (`Bar(..)`) are import-visibility
     // items with no value to export, so they can't serve as the example.
     let example = header_exports.and_then(|ex| {
-        ex.names.iter().find(|n| n.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_'))
+        ex.items.iter().find_map(|item| match item {
+            ast::ExportItem::Entity(ast::ListItem { name, qualifier: None, kind: ast::ItemKind::Value, .. })
+                if name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') => Some(name),
+            _ => None,
+        })
     });
     if let Some(ex) = header_exports {
-        let entries: Vec<String> = ex.names.iter().cloned()
-            .chain(ex.reexports.iter().map(|m| format!("module {m}")))
-            .collect();
+        let entries: Vec<String> = ex.items.iter().map(|item| item.written()).collect();
         d.notes.push(format!(
             "the export list in the `module … ({}) where` header only controls which \
              names other mata-ll modules may import — unlike in GHC, it does not export \

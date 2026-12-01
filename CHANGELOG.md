@@ -44,6 +44,80 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **An export list and an import list are checked item by item against
+  what exists, as GHC checks them** (Q92, and the two things the
+  diagnostics change left open: export-list entries carried no positions,
+  and an import error stood at the import declaration instead of at the
+  item). *Export lists.* `module M (T(Nope), nothere, C(m, zz)) where`
+  compiled: nothing checked that an item of an export list names
+  something. The one check there was, a `module Q` entry for a module
+  that is not imported, was raised while the IMPORTER was compiled, as
+  an "Import error" without a position. GHC reports each such item at
+  the item, in the module that wrote the list ("Not in scope: data
+  constructor 'Nope' / In the export: T(Nope)", "Not in scope:
+  'nothere'", "The export item 'module Q' is not imported"). Every item
+  is now resolved in the scope of the module that writes the list, in
+  its namespace — a value, an operator, a type or class alone, with
+  `(..)`, with listed constructors, fields or methods, a qualified name
+  (`Q.f`, `(Q.+++)`, `Q.T(A)`), `module X` — and each one that names
+  nothing is an "Export error" at the item, in that module's file,
+  all of them in one compile, whether the module is imported or is the
+  entry module: a name that is not in scope, a data constructor named
+  by itself, a member its type does not have, a member that belongs to
+  another type ("The type or class 'T' is not the parent of the data
+  constructor 'A'"), a `module X` no import carries as its qualifier,
+  an ambiguous name, and two different entities exported under one name
+  ("Conflicting exports for 'helper'": `module A, module B` with a
+  `helper` each used to compile and made every importer's `helper`
+  ambiguous). What GHC warns about is a warning at the item: an entity
+  exported twice (-Wduplicate-exports, with GHC's condition — `f, f`,
+  `T, T(..)`, `V(A, A)`, `f` next to the `module X` that covers it, a
+  `module X` written twice; not `module A, module B` naming the same
+  entities), `T(..)` for a type with no member in scope, and a
+  `module X` that exports nothing (-Wdodgy-exports). `module X` means
+  what Haskell 2010 §5.2 says — the entities in scope both unqualified
+  and under the qualifier X — so `module N` for a module imported only
+  `as X` is the "not imported" error (it was accepted), `module
+  Prelude` passes the Prelude on (it was rejected), and a type exported
+  with members exports the members that are in scope (`import N (T)`
+  followed by the export `T(A)` is an error, as in GHC). *Import
+  lists.* Only the first defective item of an import list was reported,
+  at the module name, and only a module WITH an export list was checked
+  at all: `import M (nothere)` compiled when `M` had no header list,
+  and so did `import Prelude (nothere)`. Every item of every import —
+  plain, `hiding`, qualified, aliased, the Prelude's — is now checked
+  against what the module exports and reported at the item, all of
+  them together: "module 'M' does not export 'g'", "… does not export
+  'Nope' as part of 'T'", "… does not export 'A' by itself: 'A' is a
+  data constructor of 'V'". In a `hiding` list the same items are
+  warnings (GHC: -Wdodgy-imports), which `hiding (T(Nope))` and `hiding
+  (T(..))` for a type exported without members did not give; a bare
+  capitalized name in a `hiding` list that names a data constructor
+  hides it silently (it warned "does not export"). `T(..)` for a type
+  exported without members warns in an import list too. *Import
+  declarations.* `import qualified M as X (f, T(..))`, `import qualified
+  M as X hiding (f)`, `import M as X`, `import M as X (f)` and `import M
+  as X hiding (f)` were parse errors; Haskell 2010 §5.3 makes the alias
+  and the item list independent of `qualified` and of each other, and
+  all combinations are read now: an alias names what its import's item
+  list admits, and an unqualified import with an alias brings its names
+  into scope both bare and under the alias. `import M hiding` without a
+  list, a variable with members (`f(..)`), an operator without its
+  parentheses in an export list and a missing `)` were accepted or
+  misread and are parse errors, as in GHC; `(,)` is the empty list.
+  *Rejected now, as GHC rejects them:* a program whose import list
+  names something the module does not export where the module has no
+  export list, or where the module is the Prelude
+  (`experiments/basic/Interp.mll` asked LMath for `abs`, which LMath
+  does not define; the item is gone, the program unchanged). Mechanism: the
+  parser keeps every item with its position (`ast::ListItem`,
+  `ExportItem`; `Decl::Import` carries `qualified` and `alias` next to
+  the item list), `ModuleLoader::check_import_items` judges one list
+  against one module's surface, and phase 8 of `resolve_module` builds
+  the surface from the export list's items (`ExportList`), reporting
+  through the new `CompileError::Export`. The table of every item form
+  with GHC's verdict is pinned by `compile_errors` (the item-form
+  tests) and the GHC-goldened case `list_item_forms`.
 - **A diagnostic speaks the program's language: it names what the
   program wrote, reports one mistake once, and says where** (Q7, Q91,
   Q106, Q108, Q109, Q110, Q112, Q113, Q117, Q118, Q124, Q129, Q132).

@@ -286,6 +286,23 @@ Module paths map dots to directories: \texttt{Data.Map} resolves to
 \texttt{Data/Map.mll}.  Search order: source directory, then each path supplied
 via \texttt{-L}.  Loaded modules are cached and cycles are detected.
 
+Every item of an import list and of an export list is kept with its
+position (\texttt{ast::ListItem}, \texttt{ExportItem}) and checked as GHC
+checks it.  \texttt{check\_import\_items} judges the list of one import
+declaration --- plain, \texttt{hiding}, qualified, aliased, the Prelude's ---
+against the imported module's export surface; all errors of a module's
+imports are returned together (\texttt{ResolveError::Import}), each at its
+item, and the same findings in a \texttt{hiding} list are warnings.
+\texttt{ExportList} (phase 8 of \texttt{resolve\_module}) resolves each
+export item in the module's own scope and builds the surface from them:
+an item that names nothing, a member of another type, an unimported
+\texttt{module X} and two entities under one name are errors
+(\texttt{ResolveError::Export}, reported as \texttt{CompileError::Export}
+in the file of the module that wrote the list); an entity exported twice,
+\texttt{T(..)} without members and an empty \texttt{module X} are warnings
+under GHC's conditions.  \texttt{COMPILER.md} (``Lists are checked item by
+item'') has the rules.
+
 The Prelude is embedded in the binary via \texttt{include\_str!} and
 prepended automatically before desugaring.
 

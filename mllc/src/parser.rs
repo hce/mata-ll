@@ -803,34 +803,180 @@ impl Parser {
         self.peek() == tok
     }
 
-    /// Skip an export entry's optional constructor sub-spec `(..)` (or an
-    /// explicit constructor list) — `T(..)`, `(:+:)(..)`. The contents are
-    /// not recorded: mata-ll's export lists control visibility per name,
-    /// and the sub-spec's constructors travel with the type.
-    /// The parenthesized part of a type or class export entry, if any:
-    /// `Some(None)` for `(..)`, `Some(Some(names))` for an explicit list of
-    /// constructors, fields or methods (an operator written in
-    /// parentheses), `None` when the entry has no parentheses.
-    fn parse_export_subspec(&mut self) -> Option<Option<Vec<String>>> {
-        if !self.at(&Token::LeftParen) {
-            return None;
-        }
-        self.advance();
-        let mut names = Vec::new();
-        let mut all = false;
-        let mut depth = 0usize;
-        while !(depth == 0 && self.at(&Token::RightParen)) && !self.at_eof() {
-            match self.peek().clone() {
-                Token::LeftParen => depth += 1,
-                Token::RightParen => depth -= 1,
-                Token::Operator(op) if op == ".." => all = true,
-                Token::Ident(n) | Token::UpperIdent(n) | Token::Operator(n) => names.push(n),
-                _ => {}
-            }
+    /// The export list of a module header, Haskell 2010 §5.2:
+    /// `exports → ( export1 , … , exportn [ , ] )`, `export → qvar | qtycon
+    /// [(..) | ( cname1 , … , cnamen )] | qtycls [(..) | ( var1 , … , varn )]
+    /// | module modid`. Every item is kept with its position; what each one
+    /// names is import resolution's question.
+    fn parse_export_list(&mut self) -> PResult<Vec<ExportItem>> {
+        self.expect(&Token::LeftParen)?;
+        let mut items = Vec::new();
+        // `(,)` is the empty list too (GHC reads it so).
+        if self.at(&Token::Comma) && self.nth(1).token == Token::RightParen {
             self.advance();
         }
-        if self.at(&Token::RightParen) { self.advance(); }
-        Some(if all { None } else { Some(names) })
+        loop {
+            if self.at(&Token::RightParen) {
+                break;
+            }
+            if self.at(&Token::KwModule) {
+                let span = self.span_of(self.cur());
+                self.advance();
+                let name = self.expect_module_name()?;
+                items.push(ExportItem::Module { name, span });
+            } else {
+                items.push(ExportItem::Entity(self.parse_list_item(true)?));
+            }
+            if self.at(&Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&Token::RightParen)?;
+        Ok(items)
+    }
+
+    /// One entity item of an export list (`in_export`) or an import list:
+    /// a variable, an operator in parentheses, or a type or class with its
+    /// optional member part. A capitalized name and an operator that
+    /// begins with a colon name a TYPE or CLASS — `(:+:)`, `(:+:)(..)`,
+    /// `(:+:)((:*:))` — since a constructor travels through its type,
+    /// never by itself (Haskell 2010 §5.2, §5.3.1; GHC reads the items the
+    /// same way). Only an export list's names may be qualified (`X.f`:
+    /// the grammar's `qvar`, against the import list's `var`).
+    fn parse_list_item(&mut self, in_export: bool) -> PResult<ListItem> {
+        let span = self.span_of(self.cur());
+        let list = if in_export { "export" } else { "import" };
+        let split = |full: &str| -> (Option<String>, String) {
+            (crate::lexer::qualifier(full).map(str::to_string),
+             crate::lexer::unqualified(full).to_string())
+        };
+        let (qualifier, name, is_type) = match self.peek().clone() {
+            Token::Ident(n) => { self.advance(); (None, n, false) }
+            Token::UpperIdent(n) => { self.advance(); (None, n, true) }
+            Token::QualIdent(n) if in_export => {
+                self.advance();
+                let (q, n) = split(&n);
+                (q, n, false)
+            }
+            Token::QualUpperIdent(n) if in_export => {
+                self.advance();
+                let (q, n) = split(&n);
+                (q, n, true)
+            }
+            Token::LeftParen => {
+                self.advance();
+                let (q, op) = match self.peek().clone() {
+                    Token::Operator(op) => { self.advance(); (None, op) }
+                    Token::QualOperator(op) if in_export => {
+                        self.advance();
+                        split(&op)
+                    }
+                    _ => {
+                        return Err(self.err_here(format!(
+                            "Expected an operator inside the parentheses \
+                             of an {list}-list item (e.g. `(&)`)")));
+                    }
+                };
+                self.expect(&Token::RightParen)?;
+                let is_type = Self::is_type_operator(&op);
+                (q, op, is_type)
+            }
+            other => {
+                let mut what = "a value, an operator in parentheses, or a type or class \
+                    (optionally with '(..)' or a list of its members)".to_string();
+                if in_export {
+                    what.push_str(", or a module re-export ('module M')");
+                }
+                let mut diag = self.err_here(format!(
+                    "This {list}-list entry is not understood (found {other}). \
+                     An entry names {what}."));
+                if matches!(other, Token::QualIdent(_) | Token::QualUpperIdent(_)) {
+                    diag.notes.push(
+                        "an import list names what the imported module exports, by the \
+                         names that module gives them — unqualified (Haskell 2010 \
+                         section 5.3: the items are `var` and `tycon`, not `qvar`)."
+                            .to_string());
+                }
+                return Err(diag);
+            }
+        };
+        if !is_type {
+            if self.at(&Token::LeftParen) {
+                let mut diag = self.err_here(format!(
+                    "Expecting a type or class name in front of the parentheses, \
+                     but '{name}' is a variable"));
+                diag.notes.push(format!(
+                    "only a type or class carries members in an {list} list: \
+                     'T(..)', 'T(A, B)', 'C(method)'. A function, field or method \
+                     named by itself is written without parentheses."));
+                return Err(diag);
+            }
+            return Ok(ListItem { qualifier, name, kind: ItemKind::Value, span });
+        }
+        let members = self.parse_item_members(&name, in_export)?;
+        Ok(ListItem { qualifier, name, kind: ItemKind::Type(members), span })
+    }
+
+    /// The parenthesized part of the item of the type or class `name`,
+    /// whose name has just been read: nothing (the type alone), `(..)`
+    /// (everything that belongs to it) or `(A, (:+:), field)` (the
+    /// constructors, fields or methods listed — an operator in
+    /// parentheses).
+    fn parse_item_members(&mut self, name: &str, in_export: bool) -> PResult<Members> {
+        if !self.at(&Token::LeftParen) {
+            return Ok(Members::None);
+        }
+        self.advance();
+        if matches!(self.peek(), Token::Operator(op) if op == "..") {
+            self.advance();
+            self.expect(&Token::RightParen)?;
+            return Ok(Members::All);
+        }
+        let mut subs = Vec::new();
+        while !self.at(&Token::RightParen) {
+            match self.peek().clone() {
+                Token::Ident(n) | Token::UpperIdent(n) => {
+                    self.advance();
+                    subs.push(n);
+                }
+                // A member written qualified in an export list is found
+                // among its type's members by its own name.
+                Token::QualIdent(n) | Token::QualUpperIdent(n) if in_export => {
+                    self.advance();
+                    subs.push(crate::lexer::unqualified(&n).to_string());
+                }
+                Token::LeftParen => {
+                    self.advance();
+                    let op = match self.peek().clone() {
+                        Token::Operator(op) => op,
+                        Token::QualOperator(op) if in_export =>
+                            crate::lexer::unqualified(&op).to_string(),
+                        _ => return Err(self.err_expected("operator")),
+                    };
+                    self.advance();
+                    self.expect(&Token::RightParen)?;
+                    subs.push(op);
+                }
+                _ => {
+                    let list = if in_export { "export" } else { "import" };
+                    return Err(self.err_here(format!(
+                        "Expected '..' or the names of constructors, fields or methods of \
+                         '{name}' in its {list} item (e.g. '{name}(..)', '{name}(A, B)'), \
+                         found {}",
+                        self.peek()
+                    )));
+                }
+            }
+            if self.at(&Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&Token::RightParen)?;
+        Ok(Members::Listed(subs))
     }
 
     fn at_eof(&self) -> bool {
@@ -1098,68 +1244,10 @@ impl Parser {
                 self.advance();
                 module_name = Some(name);
             }
-            // Parse optional export list
+            // The export list, when the header has one.
             if self.at(&Token::LeftParen) {
-                self.advance();
-                let mut exports = Vec::new();
-                let mut reexports = Vec::new();
-                let mut subs = std::collections::HashMap::new();
-                loop {
-                    if self.at(&Token::RightParen) { break; }
-                    match self.peek().clone() {
-                        Token::Ident(n) => { exports.push(n); self.advance(); }
-                        Token::UpperIdent(n) => {
-                            self.advance();
-                            if let Some(sub) = self.parse_export_subspec() {
-                                subs.insert(n.clone(), sub);
-                            }
-                            exports.push(n);
-                        }
-                        // Module re-export: `module X` (Haskell 2010 §5.2),
-                        // X possibly dotted. Which names that passes on is
-                        // decided during import resolution, where the
-                        // matching import edge is known.
-                        Token::KwModule => {
-                            self.advance();
-                            reexports.push(self.expect_module_name().map_err(|d| vec![*d])?);
-                        }
-                        Token::Operator(op) => { exports.push(op); self.advance(); }
-                        // Parenthesized operator export, GHC style:
-                        // `module M ((-.), (~=~)) where`.
-                        Token::LeftParen => {
-                            self.advance();
-                            let mut op_name = None;
-                            if let Token::Operator(op) = self.peek().clone() {
-                                exports.push(op.clone());
-                                op_name = Some(op);
-                                self.advance();
-                            }
-                            if self.at(&Token::RightParen) { self.advance(); }
-                            // A type operator can carry its constructors:
-                            // `(:+:)(..)` exports the type and everything it
-                            // declares, exactly like `T(..)`.
-                            if let Some(sub) = self.parse_export_subspec()
-                                && let Some(op) = op_name
-                            {
-                                subs.insert(op, sub);
-                            }
-                        }
-                        other => {
-                            let diag = self.err_here(format!(
-                                "This export-list entry is not understood \
-                                 (found {}). An entry names a value, a \
-                                 type (optionally with '(..)'), an \
-                                 operator in parentheses, or a module \
-                                 re-export ('module M').",
-                                other
-                            ));
-                            return Err(vec![*diag]);
-                        }
-                    }
-                    if self.at(&Token::Comma) { self.advance(); } else { break; }
-                }
-                if self.at(&Token::RightParen) { self.advance(); }
-                module_exports = Some(ModuleExports { names: exports, reexports, subs });
+                let items = self.parse_export_list().map_err(|d| vec![*d])?;
+                module_exports = Some(ModuleExports { items });
             }
             if self.at(&Token::Where) {
                 self.advance();
@@ -2110,58 +2198,67 @@ impl Parser {
         let module_path: Vec<String> =
             self.expect_module_name()?.split('.').map(str::to_string).collect();
 
-        if qualified {
-            // 'as' is not a keyword — check for Ident("as")
-            match self.peek().clone() {
-                Token::Ident(ref s) if s == "as" => { self.advance(); }
-                _ => {
-                    let mut diag = self.err_here(
-                        "Expected 'as' in qualified import".to_string());
+        // `as X` — 'as' is not a keyword, so it is read as an identifier.
+        // Haskell 2010 §5.3: `impdecl → import [qualified] modid [as modid]
+        // [impspec]`; the alias and the item list are independent of
+        // `qualified` and of each other.
+        let mut alias = None;
+        match self.peek().clone() {
+            Token::Ident(ref s) if s == "as" => {
+                self.advance();
+                // The alias is a single name. Haskell 2010 lets it be dotted
+                // (`as Data.Map`, used as `Data.Map.insert`); mata-ll's alias
+                // tables are keyed by one segment, so the dotted form is
+                // refused here with the rule spelled out rather than failing
+                // later at the first qualified reference.
+                if let Token::QualUpperIdent(alias) = self.peek().clone() {
+                    let whose = if qualified { "A qualified import's" } else { "An import's" };
+                    let mut diag = self.err_here(format!(
+                        "{whose} alias is a single name, found '{alias}'"
+                    ));
                     diag.notes.push(
-                        "mata-ll requires an explicit alias: write \
-                         `import qualified M as M`. GHC lets the bare form \
-                         qualify by the module's own (possibly dotted) name; \
-                         here every qualified reference goes through the one \
-                         declared alias, so the alias is mandatory."
+                        "Haskell 2010 allows a dotted alias (`as Data.Map`); mata-ll \
+                         resolves every qualified reference through a one-segment \
+                         alias, so write `as M` and refer to the module as `M.name`."
                             .to_string(),
                     );
                     return Err(diag);
                 }
+                alias = Some(self.expect_upper_ident()?);
             }
-            // The alias is a single name. Haskell 2010 lets it be dotted
-            // (`as Data.Map`, used as `Data.Map.insert`); mata-ll's alias
-            // tables are keyed by one segment, so the dotted form is
-            // refused here with the rule spelled out rather than failing
-            // later at the first qualified reference.
-            if let Token::QualUpperIdent(alias) = self.peek().clone() {
-                let mut diag = self.err_here(format!(
-                    "A qualified import's alias is a single name, found '{alias}'"
-                ));
+            _ if qualified => {
+                let mut diag = self.err_here(
+                    "Expected 'as' in qualified import".to_string());
                 diag.notes.push(
-                    "Haskell 2010 allows a dotted alias (`as Data.Map`); mata-ll \
-                     resolves every qualified reference through a one-segment \
-                     alias, so write `as M` and refer to the module as `M.name`."
+                    "mata-ll requires an explicit alias: write \
+                     `import qualified M as M`. GHC lets the bare form \
+                     qualify by the module's own (possibly dotted) name; \
+                     here every qualified reference goes through the one \
+                     declared alias, so the alias is mandatory."
                         .to_string(),
                 );
                 return Err(diag);
             }
-            let alias = self.expect_upper_ident()?;
-            return Ok(Decl::Import {
-                module_path,
-                items: ImportItems::Qualified(alias),
-                span,
-            });
+            _ => {}
         }
 
         // Check for `hiding` keyword (context-sensitive, parsed as Ident)
         let hiding = matches!(self.peek(), Token::Ident(s) if s == "hiding");
         if hiding {
             self.advance();
+            // `hiding` is followed by its list (`impspec → hiding ( … )`).
+            if !self.at(&Token::LeftParen) {
+                return Err(self.err_expected("'(' after 'hiding'"));
+            }
         }
 
-        if self.at(&Token::LeftParen) {
+        let items = if self.at(&Token::LeftParen) {
             self.advance();
             let mut items = Vec::new();
+            // `(,)` is the empty list too (GHC reads it so).
+            if self.at(&Token::Comma) && self.nth(1).token == Token::RightParen {
+                self.advance();
+            }
             loop {
                 // A multi-line import list: its continuation lines are
                 // indented past the declaration column, so their line
@@ -2169,42 +2266,7 @@ impl Parser {
                 if self.at(&Token::RightParen) {
                     break;
                 }
-                if let Token::UpperIdent(name) = self.peek().clone() {
-                    self.advance();
-                    items.push(self.parse_import_type_item(name)?);
-                } else if self.at(&Token::LeftParen) {
-                    // An operator item, `(&)` — the export list accepts
-                    // this spelling, and the import (and hiding) lists
-                    // used to reject it with "Expected identifier".
-                    self.advance();
-                    let op = match self.peek().clone() {
-                        Token::Operator(op) => {
-                            self.advance();
-                            op
-                        }
-                        _ => {
-                            return Err(self.err_here(
-                                "Expected an operator inside the parentheses \
-                                 of an import-list item (e.g. `(&)`)"
-                                    .to_string(),
-                            ));
-                        }
-                    };
-                    self.expect(&Token::RightParen)?;
-                    // An operator that begins with a colon names a TYPE
-                    // here — `(:+:)`, `(:+:)(..)`, `(:+:)((:*:))` — as a
-                    // capitalized name does: a constructor is imported
-                    // through its type, never by itself (Haskell 2010
-                    // §5.3.1; GHC reads the item the same way).
-                    if Self::is_type_operator(&op) {
-                        items.push(self.parse_import_type_item(op)?);
-                    } else {
-                        items.push(ImportItem::Value(op));
-                    }
-                } else {
-                    let name = self.expect_ident()?;
-                    items.push(ImportItem::Value(name));
-                }
+                items.push(self.parse_list_item(false)?);
                 if self.at(&Token::Comma) {
                     self.advance();
                 } else {
@@ -2212,67 +2274,12 @@ impl Parser {
                 }
             }
             self.expect(&Token::RightParen)?;
-            return Ok(Decl::Import {
-                module_path,
-                items: if hiding { ImportItems::Hiding(items) } else { ImportItems::Specific(items) },
-                span,
-            });
-        }
+            if hiding { ImportItems::Hiding(items) } else { ImportItems::Specific(items) }
+        } else {
+            ImportItems::All
+        };
 
-        Ok(Decl::Import {
-            module_path,
-            items: ImportItems::All,
-            span,
-        })
-    }
-
-    /// The import item of the type or class `name`, whose name has just
-    /// been read: `T` (the type alone), `T(..)` (with everything that
-    /// belongs to it) or `T(A, (:+:), field)` (with the constructors,
-    /// fields or methods listed — an operator in parentheses).
-    fn parse_import_type_item(&mut self, name: String) -> PResult<ImportItem> {
-        if !self.at(&Token::LeftParen) {
-            return Ok(ImportItem::TypeOnly(name));
-        }
-        self.advance();
-        if matches!(self.peek(), Token::Operator(op) if op == "..") {
-            self.advance();
-            self.expect(&Token::RightParen)?;
-            return Ok(ImportItem::TypeAll(name));
-        }
-        let mut subs = Vec::new();
-        while !self.at(&Token::RightParen) {
-            match self.peek().clone() {
-                Token::Ident(n) | Token::UpperIdent(n) => {
-                    self.advance();
-                    subs.push(n);
-                }
-                Token::LeftParen => {
-                    self.advance();
-                    let Token::Operator(op) = self.peek().clone() else {
-                        return Err(self.err_expected("operator"));
-                    };
-                    self.advance();
-                    self.expect(&Token::RightParen)?;
-                    subs.push(op);
-                }
-                _ => {
-                    return Err(self.err_here(format!(
-                        "Expected '..' or the names of constructors, fields or methods of \
-                         '{name}' in its import item (e.g. '{name}(..)', '{name}(A, B)'), \
-                         found {}",
-                        self.peek()
-                    )));
-                }
-            }
-            if self.at(&Token::Comma) {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-        self.expect(&Token::RightParen)?;
-        Ok(ImportItem::TypeSome(name, subs))
+        Ok(Decl::Import { module_path, qualified, alias, items, span })
     }
 
     /// The left-hand side of one declaration of a binding group, Haskell

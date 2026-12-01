@@ -887,7 +887,7 @@ main = do
 #[test]
 fn main_runs_standalone_with_cli_args_not_when_required() {
     let source = r#"
-import LIO (putStrLn)
+import LIO (flushStdout)
 
 main :: IO ()
 main = do

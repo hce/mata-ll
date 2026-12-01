@@ -306,14 +306,17 @@ s)` a where-bound helper's do-block emits needs nothing of `s`, so the
 helper generalizes over `s` exactly as GHC's does and serves under
 `runST`.
 
-## Import renaming requires `qualified`
+## A qualified import requires `as`
 
-mata-ll supports `import Module`, `import Module (foo, bar)`,
-`import Module hiding (foo)`, and `import qualified Module as M` (used as
-`M.foo` — the `as` is required, unlike Haskell where it is optional). The
-one form it does *not* support is an unqualified rename: `import Module as M`
-without `qualified` is a parse error. Names from a plain (non-qualified)
-import go directly into scope.
+mata-ll reads every import declaration of Haskell 2010 §5.3 — `import
+[qualified] Module [as M] [hiding] [(items)]` — with one exception:
+`import qualified Module` needs its alias (`import qualified Module as
+M`, used as `M.foo`); in Haskell the `as` is optional and the module's
+own name qualifies. The alias and the item list are independent of
+`qualified` and of each other: `import qualified Data.Map as M (insert,
+Map)` and `import qualified M as X hiding (f)` restrict what the alias
+names, and `import Module as M` (with or without a list) brings the
+names into scope both bare and as `M.name`.
 
 One module may be imported through several forms at once, as in GHC:
 `import Data.Map (Map)` next to `import qualified Data.Map as M`, or two
@@ -333,9 +336,11 @@ is written without spaces, `Just.f` is the qualified name `Just.f` (not
 constructor (`M.f` and `f M` are different tokens), all exactly GHC's
 reading. An alias names what the modules imported under it export, as in
 GHC; a plain `import A` does not put `A.f` in scope (Haskell 2010 does),
-a qualified name must be written with the declared alias, and the alias
-is a single name (`as M`; Haskell 2010's dotted `as Data.Map` is refused
-at the import).
+nor does a module's own name qualify its own declarations (`M.f` inside
+module `M`): a qualified name must be written with the declared alias —
+in an export list too, where `Q.f` names what the alias `Q` offers and
+`M.f` is "Not in scope" with a note — and the alias is a single name
+(`as M`; Haskell 2010's dotted `as Data.Map` is refused at the import).
 
 `import Prelude hiding (lookup)`, `import Prelude (print, (+))` and
 `import qualified Prelude as P` work as in Haskell 2010 §5.6.1: they
@@ -349,6 +354,29 @@ class's methods as in Haskell 2010: `T(..)` names all of them, a type or
 class written bare names it alone, a field or method may be named as a
 value, a list `T(C, f)` names the constructors and fields it writes, and
 a constructor cannot be imported by itself.
+
+Every item of an export list and of an import list is checked as GHC
+checks it, and reported at the item, all of them in one compile. An
+export item names something in scope in the module that writes the
+list ("Not in scope", "is not the parent of", "The export item 'module
+X' is not imported", "Conflicting exports" — errors, as in GHC); an
+import item names something the imported module exports ("module 'M'
+does not export …" — an error in an import list, a warning in a
+`hiding` list, as in GHC). GHC's warnings are warnings here, under
+GHC's conditions: an entity exported twice, `T(..)` for a type with no
+members in scope or exported without any, a `module X` entry that
+exports nothing. Three things differ. The compile is staged
+differently: mata-ll resolves a module's export list before it type
+checks the module's body, so a module with a defective export list AND
+a type error reports the export list first, where GHC reports the type
+error first. An export item is checked in mata-ll's scope, whose
+differences are the ones of the next section (a module's own
+declaration wins over an imported one of its name where GHC calls the
+export ambiguous; a module without an export list passes its imports
+on, so `import M (f)` is accepted for an `f` that `M` merely imports).
+And the entry module need not export `main` (GHC: "The IO action
+'main' is not exported by module 'Main'"): a header export list never
+decides what the Lua host sees.
 
 ## Every module has its own scope; four rules differ from GHC
 

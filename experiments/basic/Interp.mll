@@ -8,7 +8,7 @@ import Value (Value(..), showVal, asNum, asStr, isTrue, fromBool)
 import Util (concatStr)
 import Data.Maybe (fromMaybe)
 import LString (strByte, strLen, strSub, strChar)
-import LMath (floor, abs, sqrt, sin, cos, tan, atan, fmod, exp, log)
+import LMath (floor, sqrt, sin, cos, tan, atan, fmod, exp, log)
 import LIO (readLine)
 
 -- FFI bindings that return Number directly, so counts and truncations don't

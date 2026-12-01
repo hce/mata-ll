@@ -4213,7 +4213,7 @@ fn equation_with_more_arguments_than_its_type_is_diagnosed() {
     // Boundary: the arity is read under a scoped `forall` (LuaIO's `s`), so
     // an equation matching the arrows of a `forall s. … -> LuaIO s a`
     // signature is not miscounted as having none.
-    let src = "import LIO (putStrLn)\n\nk :: forall s. Int -> LuaIO s Int\nk x = pure (x + 1)\n\nmain :: IO ()\nmain = putStrLn \"ok\"\n";
+    let src = "import LIO (flushStdout)\n\nk :: forall s. Int -> LuaIO s Int\nk x = pure (x + 1)\n\nmain :: IO ()\nmain = putStrLn \"ok\"\n";
     compile(src, Path::new("."), &[Path::new("../lib")]).expect("a forall-scoped signature's arrows count");
 }
 
@@ -5727,8 +5727,9 @@ fn class_context_malformed_parens_is_diagnosed() {
 #[test]
 fn reexport_of_unimported_module_is_diagnosed() {
     expect_compile_error("module Main (module Data, main) where\n\nmain :: IO ()\nmain = putStrLn \"x\"\n", &[], &[
-        "re-exports 'module Data'",
-        "neither is nor imports",
+        "The export item 'module Data' is not imported",
+        "at 1:14",
+        "it needs an 'import Data' without an alias, or an import aliased 'as Data'",
     ]);
 }
 
@@ -5889,6 +5890,336 @@ main = putStrLn (show (qualFn 5))
         "expected the 'exports nothing' warning, got: {:?}",
         result.warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>()
     );
+}
+
+// --- Export lists and import lists, item by item ---------------------------
+//
+// Every item of an export list is resolved in the scope of the module that
+// writes the list, every item of an import list against what the imported
+// module exports, and each one that names nothing is reported at the item —
+// all of them in one compile, with GHC's verdict for the item's form (GHC
+// 9.14, -Wall: error, warning or silent). The accept side is the
+// list_item_forms case (GHC-goldened).
+
+const ITEM_DIRS: &[&str] = &["tests/broken-helpers"];
+
+fn item_libs() -> Vec<&'static Path> {
+    ITEM_DIRS.iter().map(Path::new).collect()
+}
+
+/// The rendered warnings of a program that compiles (rooted at tests/cases).
+fn item_warnings(source: &str) -> Vec<String> {
+    compile(source, Path::new("tests/cases"), &item_libs())
+        .unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"))
+        .warnings.iter().map(|w| w.to_string()).collect()
+}
+
+/// A module with the header `header` and a fixed body, as the entry module.
+fn export_probe(header: &str, imports: &str) -> String {
+    format!("{header}\n{imports}\n\
+        data T = T1 | T2\n\ndata V = A | B\n\ndata R = MkR {{ fld :: Int }}\n\ntype S = Int\n\n\
+        class C a where\n    m :: a -> Int\n\n\
+        f :: Int -> Int\nf x = x\n\n\
+        main :: IO ()\nmain = print (f 1)\n")
+}
+
+/// The export list of an IMPORTED module is that module's: its four items
+/// that name nothing are reported together, each at its item in the
+/// module's own file, as export errors — not as one unpositioned import
+/// error of the importer naming only the `module Q` entry (GHC: four
+/// errors at 1:24, 1:55, 1:64, 1:74).
+#[test]
+fn export_list_items_of_an_imported_module_are_reported_at_the_items() {
+    let msg = expect_compile_error_in(
+        "import ExportBadItems\n\nmain :: IO ()\nmain = print (f 1)\n",
+        Path::new("tests/cases"), &item_libs(), &[
+            "Export error: Not in scope: data constructor 'Nope'\n  at tests/broken-helpers/ExportBadItems.mll:5:24, in the export 'T(Nope)'",
+            "Export error: Not in scope: 'nothere'\n  at tests/broken-helpers/ExportBadItems.mll:5:55",
+            "Export error: Not in scope: 'zz'\n  at tests/broken-helpers/ExportBadItems.mll:5:64, in the export 'C(m, zz)'",
+            "Export error: The export item 'module Q' is not imported\n  at tests/broken-helpers/ExportBadItems.mll:5:74",
+            "5 | module ExportBadItems (T(Nope), U(..), V(A, A), f, f, nothere, C(m, zz), module Q, T) where",
+        ]);
+    assert_eq!(msg.matches("Export error:").count(), 4, "{msg}");
+    assert!(!msg.contains("Import error"), "{msg}");
+}
+
+/// The entry module's own export list is checked the same way.
+#[test]
+fn export_list_items_of_the_entry_module_are_reported_at_the_items() {
+    let msg = expect_compile_error(
+        &export_probe("module Main (main, nothere, T(Nope), module Q, f) where", ""), &[], &[
+            "Export error: Not in scope: 'nothere'\n  at 1:20",
+            "Export error: Not in scope: data constructor 'Nope'\n  at 1:29, in the export 'T(Nope)'",
+            "Export error: The export item 'module Q' is not imported\n  at 1:38",
+        ]);
+    assert_eq!(msg.matches("Export error:").count(), 3, "{msg}");
+}
+
+/// Each form of export item that names nothing, with GHC's verdict
+/// (an error for every one of these).
+#[test]
+fn export_item_forms_that_name_nothing_are_rejected() {
+    let dir = Path::new("tests/cases");
+    let reject = |header: &str, imports: &str, needles: &[&str]| {
+        expect_compile_error_in(&export_probe(header, imports), dir, &[], needles);
+    };
+    // A value, an operator, a type or class — bare, with `(..)`, with members.
+    reject("module Main (main, (-+-)) where", "", &["Not in scope: '(-+-)'", "at 1:20"]);
+    reject("module Main (main, Nope) where", "", &["Not in scope: type or class 'Nope'"]);
+    reject("module Main (main, Nope(..)) where", "", &["Not in scope: type or class 'Nope'"]);
+    reject("module Main (main, Nope(X)) where", "", &["Not in scope: type or class 'Nope'"]);
+    // A name that exists in another namespace only.
+    reject("module Main (main, t) where", "", &["Not in scope: 't'"]);
+    reject("module Main (main, A) where", "", &[
+        "Not in scope: type or class 'A'",
+        "'A' is a data constructor of 'V'",
+        "write 'V(A)' or 'V(..)'",
+    ]);
+    reject("module Main (main, T(..), T1) where", "", &["Not in scope: type or class 'T1'", "at 1:27"]);
+    // Members: a field, a method, a member of another type, a function.
+    reject("module Main (main, R(MkR, nofld)) where", "", &[
+        "Not in scope: 'nofld'", "in the export 'R(MkR, nofld)'", "no such record field of 'R'",
+    ]);
+    reject("module Main (main, C(m, zz)) where", "", &["Not in scope: 'zz'", "no such method of 'C'"]);
+    reject("module Main (main, T(T1, A)) where", "", &[
+        "The type or class 'T' is not the parent of the data constructor 'A'",
+        "'A' belongs to 'V': write 'V(A)'",
+    ]);
+    reject("module Main (main, C(m, f)) where", "", &[
+        "The type or class 'C' is not the parent of the identifier 'f'",
+        "belongs to no type or class",
+    ]);
+    reject("module Main (main, S(X)) where", "", &["Not in scope: data constructor 'X'"]);
+    // Imported names: what the import leaves out is not in scope.
+    reject("module Main (main, thrice) where", "import ItemDefs (twice)", &[
+        "Not in scope: 'thrice'", "the import of 'ItemDefs' in this module leaves it out",
+    ]);
+    reject("module Main (main, twice) where", "import qualified ItemDefs as Q", &["Not in scope: 'twice'"]);
+    reject("module Main (main, Shape(Circle)) where", "import ItemDefs (Shape)", &[
+        "Not in scope: data constructor 'Circle'",
+    ]);
+    reject("module Main (main, Shape(Circle, Blob)) where", "import ItemDefs", &[
+        "Not in scope: data constructor 'Blob'",
+    ]);
+    reject("module Main (main, Maybe(Nope)) where", "", &["Not in scope: data constructor 'Nope'"]);
+    reject("module Main (main, map) where", "import Prelude hiding (map)", &["Not in scope: 'map'"]);
+    // Qualified names: through a declared alias only.
+    reject("module Main (main, Q.nothere) where", "import qualified ItemDefs as Q", &[
+        "Not in scope: 'Q.nothere'", "the imports aliased 'Q' bring no 'nothere' into scope",
+    ]);
+    reject("module Main (main, Y.twice) where", "import qualified ItemDefs as Q", &[
+        "Not in scope: 'Y.twice'", "no import of this module is aliased 'Y'",
+    ]);
+    reject("module Main (main, Main.f) where", "", &[
+        "Not in scope: 'Main.f'", "neither the module's own name nor the name of a module imported without an alias qualifies a name",
+    ]);
+    // `module X`: X is an import's qualifier — its alias when it has one.
+    reject("module Main (main, module ItemDefs) where", "import ItemDefs as D", &[
+        "The export item 'module ItemDefs' is not imported",
+    ]);
+    reject("module Main (main, module ItemDefs) where", "import qualified ItemDefs as D", &[
+        "The export item 'module ItemDefs' is not imported",
+    ]);
+    // Two entities under one name.
+    reject("module Main (main, helper) where", "import ScopeLeft\nimport ScopeRight", &[
+        "Ambiguous occurrence 'helper'", "at 1:20",
+    ]);
+    reject("module Main (main, module ScopeLeft, module ScopeRight) where", "import ScopeLeft\nimport ScopeRight", &[
+        "Conflicting exports for 'helper': 'module ScopeLeft' and 'module ScopeRight' export different entities of that name",
+        "at 1:38",
+    ]);
+}
+
+/// The same conflict in an imported module is that module's error.
+#[test]
+fn conflicting_exports_of_an_imported_module_are_its_own_error() {
+    expect_compile_error_in("import ExportConflict\n\nmain :: IO ()\nmain = print 1\n",
+        Path::new("tests/cases"), &item_libs(), &[
+            "Export error: Conflicting exports for 'helper'",
+            "at tests/broken-helpers/ExportConflict.mll:3:42",
+        ]);
+}
+
+/// What GHC warns about in an export list (-Wduplicate-exports,
+/// -Wdodgy-exports), mata-ll warns about, at the item — and what GHC
+/// passes in silence (`module A, module B` naming the same entities, the
+/// members two `T(..)` share) is silent here.
+#[test]
+fn export_list_duplicates_and_empty_items_warn_as_in_ghc() {
+    let warnings = item_warnings("import ExportDodgy\n\nmain :: IO ()\nmain = print (f 1)\n");
+    let at = |col: usize| format!("at tests/broken-helpers/ExportDodgy.mll:8:{col}");
+    let expect = |text: &str, col: usize| {
+        assert!(
+            warnings.iter().any(|w| w.contains(text) && w.contains(&at(col))),
+            "expected the warning {text:?} at column {col}, got: {warnings:#?}");
+    };
+    expect("'f' is exported by 'f' and 'f'", 24);
+    expect("'T' is exported by 'T(..)' and 'T'", 30);
+    expect("'A' is exported by 'V(A, A)' and 'V(A, A)'", 37);
+    expect("'f' is exported by 'module ExportDodgy' and 'f'", 46);
+    expect("Duplicate 'module ExportDodgy' in export list", 66);
+    expect("'g' is exported by 'g' and 'module ExportDodgy'", 86);
+    expect("The export item 'S(..)' suggests that 'S' has (in-scope) constructors or record fields, but it has none", 89);
+    expect("The export item 'Token(..)' suggests that 'Token' has (in-scope) constructors or record fields, but it has none", 96);
+    expect("The export item 'module Q' exports nothing", 107);
+    assert!(
+        !warnings.iter().any(|w| w.contains("'twice' is exported by")),
+        "the same entity through two 'module X' entries is no duplicate: {warnings:#?}");
+    // The constructors `T(..)` exports once are no duplicates of anything.
+    assert!(!warnings.iter().any(|w| w.contains("'T1' is exported by")), "{warnings:#?}");
+}
+
+/// Every item of an import list that names nothing is reported, at the
+/// item (GHC: three errors, at 1:18, 1:53 and 1:67) — not the first one
+/// only, at the module name.
+#[test]
+fn import_list_items_are_all_reported_at_the_items() {
+    let source = "import ItemDefs (Shape(Nope), twice, nothere, Colour(..), Sized(zz))\n\nmain :: IO ()\nmain = print (twice 1)\n";
+    let msg = expect_compile_error_in(source, Path::new("tests/cases"), &[], &[
+        "Import error: module 'ItemDefs' does not export 'Nope' as part of 'Shape'\n  at 1:18, in the import of 'ItemDefs'",
+        "the constructor 'Nope' of the data type 'Shape'",
+        "Import error: module 'ItemDefs' does not export 'nothere'\n  at 1:38, in the import of 'ItemDefs'",
+        "Import error: module 'ItemDefs' does not export 'zz' as part of 'Sized'\n  at 1:59, in the import of 'ItemDefs'",
+        "the class method 'zz' of the class 'Sized'",
+    ]);
+    assert_eq!(msg.matches("Import error:").count(), 3, "{msg}");
+}
+
+/// Each form of import item that names nothing, in every form of import
+/// declaration, with GHC's verdict (an error for every one of these).
+#[test]
+fn import_item_forms_that_name_nothing_are_rejected() {
+    let reject = |imports: &str, needles: &[&str]| {
+        let source = format!("{imports}\n\nmain :: IO ()\nmain = putStrLn \"x\"\n");
+        expect_compile_error_in(&source, Path::new("tests/cases"), &[], needles);
+    };
+    reject("import ItemDefs ((-+-))", &["module 'ItemDefs' does not export '(-+-)'", "at 1:18"]);
+    reject("import ItemDefs (Nope(..))", &["module 'ItemDefs' does not export 'Nope'"]);
+    reject("import ItemDefs (shape)", &["module 'ItemDefs' does not export 'shape'"]);
+    // A constructor, field or method the type or class is exported without.
+    reject("import ItemDefs (Shape(Circle, Blob))", &["does not export 'Blob' as part of 'Shape'"]);
+    reject("import ItemDefs (Token(MkToken))", &["does not export 'MkToken' as part of 'Token'"]);
+    reject("import ItemDefs (Sized(weight))", &["does not export 'weight' as part of 'Sized'"]);
+    reject("import ItemDefs (Point(nofld))", &[
+        "does not export 'nofld' as part of 'Point'", "the record field 'nofld' of the data type 'Point'",
+    ]);
+    reject("import ItemDefs (Shape(Red))", &["does not export 'Red' as part of 'Shape'"]);
+    reject("import ItemDefs (Sized(twice))", &["does not export 'twice' as part of 'Sized'"]);
+    // A constructor by itself, in each spelling.
+    reject("import ItemDefs (Circle)", &[
+        "module 'ItemDefs' does not export 'Circle' by itself: 'Circle' is a data constructor of 'Shape'",
+        "write 'Shape(Circle)'", "write 'Shape(..)'",
+    ]);
+    reject("import ItemDefs (Circle(..))", &["does not export 'Circle' by itself"]);
+    // The second import of two is checked like the first.
+    reject("import ItemDefs (twice)\nimport ItemDefs (nothere)", &["does not export 'nothere'", "at 2:18"]);
+    // Qualified and aliased imports carry item lists, checked the same way.
+    reject("import qualified ItemDefs as Q (nothere, Shape(Nope))", &[
+        "does not export 'nothere'", "at 1:33", "does not export 'Nope' as part of 'Shape'", "at 1:42",
+    ]);
+    reject("import ItemDefs as D (nothere)", &["does not export 'nothere'", "at 1:23"]);
+    // A module without an export list offers its declarations (and, in
+    // mata-ll, its imports), and nothing else.
+    reject("import ScopeLeft (helper, nothere)", &["module 'ScopeLeft' does not export 'nothere'", "at 1:27"]);
+    reject("import ScopeLeft (map)", &["module 'ScopeLeft' does not export 'map'"]);
+    // The Prelude's import lists.
+    reject("import Prelude (IO, putStrLn, nothere)", &[
+        "module 'Prelude' does not export 'nothere'", "at 1:31", "mata-ll's Prelude is a subset of GHC's",
+    ]);
+    reject("import Prelude (IO, putStrLn, Maybe(Nope))", &["does not export 'Nope' as part of 'Maybe'"]);
+    reject("import Prelude (IO, putStrLn, Show(zz))", &["the class method 'zz' of the class 'Show'"]);
+    reject("import Prelude (IO, putStrLn, Just)", &["'Just' is a data constructor of 'Maybe'"]);
+    reject("import qualified Prelude as P (nothere)\nimport Prelude", &["module 'Prelude' does not export 'nothere'"]);
+}
+
+/// A `hiding` list that names nothing hides nothing: a warning per item,
+/// at the item (GHC: -Wdodgy-imports), never an error — and a bare
+/// capitalized name hides the data constructor of that spelling, silently.
+#[test]
+fn hiding_list_items_that_name_nothing_warn_at_the_items() {
+    let warnings = item_warnings(
+        "import ItemDefs hiding (nosuch, Shape(Nope), Token(..), Nosuch(..), Circle, Square(..), Sized(zz))\n\
+         import Prelude hiding (nosuch2, Maybe(Nope))\n\n\
+         main :: IO ()\nmain = print (twice 1)\n");
+    let expect = |text: &str, at: &str| {
+        assert!(
+            warnings.iter().any(|w| w.contains(text) && w.contains(&format!("at {at},"))),
+            "expected the warning {text:?} at {at}, got: {warnings:#?}");
+    };
+    expect("module 'ItemDefs' does not export 'nosuch'", "1:25");
+    expect("module 'ItemDefs' does not export 'Nope' as part of 'Shape'", "1:33");
+    expect("The import item 'Token(..)' suggests that 'Token' has constructors or record fields, but module 'ItemDefs' exports none with it", "1:46");
+    expect("module 'ItemDefs' does not export 'Nosuch'", "1:57");
+    expect("module 'ItemDefs' does not export 'Square' by itself", "1:77");
+    expect("module 'ItemDefs' does not export 'zz' as part of 'Sized'", "1:89");
+    expect("module 'Prelude' does not export 'nosuch2'", "2:24");
+    expect("module 'Prelude' does not export 'Nope' as part of 'Maybe'", "2:33");
+    assert_eq!(warnings.len(), 8, "one warning per item, none for the hidden constructor: {warnings:#?}");
+}
+
+/// `T(..)` in an import list for a type exported without members imports
+/// the type alone: a warning (GHC: -Wdodgy-imports), for a class likewise.
+/// Naming an entity twice is silent, as in GHC.
+#[test]
+fn import_of_all_members_of_a_type_exported_without_any_warns() {
+    let warnings = item_warnings(
+        "import ItemDefs (Token(..), twice, twice, Shape(Circle, Circle), Shape(..))\n\nmain :: IO ()\nmain = print (twice 1)\n");
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(warnings[0].contains("The import item 'Token(..)' suggests that 'Token' has constructors or record fields"), "{warnings:#?}");
+    assert!(warnings[0].contains("at 1:18, in the import of 'ItemDefs'"), "{warnings:#?}");
+}
+
+/// The item list of a qualified or aliased import says what the alias
+/// names; an unqualified import with an alias brings its names into scope
+/// both ways.
+#[test]
+fn alias_names_what_its_imports_item_list_admits() {
+    let reject = |imports: &str, body: &str, needles: &[&str]| {
+        let source = format!("{imports}\n\nmain :: IO ()\nmain = print ({body})\n");
+        expect_compile_error_in(&source, Path::new("tests/cases"), &[], needles);
+    };
+    reject("import qualified ItemDefs as Q (twice)", "Q.thrice 1", &["the module imported as 'Q' does not export 'thrice'"]);
+    reject("import qualified ItemDefs as Q (twice)", "twice 1", &["twice"]);
+    reject("import qualified ItemDefs as Q hiding (twice)", "Q.twice 1", &["the module imported as 'Q' does not export 'twice'"]);
+    reject("import ItemDefs as D hiding (twice)", "D.twice 1", &["the module imported as 'D' does not export 'twice'"]);
+    reject("import ItemDefs as D hiding (twice)", "twice 1", &["twice"]);
+    reject("import ItemDefs as D (twice)", "D.thrice 1", &["the module imported as 'D' does not export 'thrice'"]);
+    reject("import ItemDefs (twice)\nimport qualified ItemDefs as Q (thrice)", "Q.twice 1", &["does not export 'twice'"]);
+    let accept = |imports: &str, body: &str| {
+        let source = format!("{imports}\n\nmain :: IO ()\nmain = print ({body})\n");
+        compile(&source, Path::new("tests/cases"), &[])
+            .unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"));
+    };
+    accept("import qualified ItemDefs as Q (twice)\nimport qualified ItemDefs as Q (thrice)", "Q.twice 1 + Q.thrice 2");
+    accept("import ItemDefs as D hiding (twice)", "D.thrice 1 + thrice 2");
+    accept("import ItemDefs as D", "D.thrice 1 + thrice 2");
+}
+
+/// The lists' syntax is Haskell 2010's (§5.2, §5.3): what GHC's parser
+/// refuses is refused here.
+#[test]
+fn malformed_list_items_are_parse_errors() {
+    let reject = |source: &str, needles: &[&str]| {
+        expect_compile_error_in(source, Path::new("tests/cases"), &[], needles);
+    };
+    let main = "\nmain :: IO ()\nmain = putStrLn \"x\"\n";
+    reject(&format!("import ItemDefs hiding\n{main}"), &["'(' after 'hiding'"]);
+    reject(&format!("import ItemDefs (twice(..))\n{main}"), &["but 'twice' is a variable", "at 1:23"]);
+    reject(&format!("import ItemDefs (twice thrice)\n{main}"), &["Expected ')'"]);
+    reject(&format!("import ItemDefs (twice,, thrice)\n{main}"), &["import-list entry is not understood"]);
+    reject(&format!("import ItemDefs (Q.twice)\n{main}"), &["import-list entry is not understood", "unqualified"]);
+    reject(&format!("module Main (main, +++) where\n{main}"), &["export-list entry is not understood (found '+++')"]);
+    reject(&format!("module Main (main, main(..)) where\n{main}"), &["but 'main' is a variable"]);
+    reject(&format!("module Main (main putStrLn) where\n{main}"), &["Expected ')'"]);
+    reject(&format!("module Main (main,, f) where\n{main}"), &["export-list entry is not understood"]);
+    for ok in ["module Main (main,) where", "module Main (,) where", "module Main () where"] {
+        let source = format!("{ok}\n{main}");
+        compile(&source, Path::new("tests/cases"), &[]).unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"));
+    }
+    for ok in ["import ItemDefs (twice,)", "import ItemDefs (,)", "import ItemDefs ()", "import ItemDefs hiding ()"] {
+        let source = format!("{ok}\n{main}");
+        compile(&source, Path::new("tests/cases"), &[]).unwrap_or_else(|e| panic!("should compile:\n{source}\n{e}"));
+    }
 }
 
 // --- One scope per module -------------------------------------------------

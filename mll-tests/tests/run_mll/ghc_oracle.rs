@@ -285,6 +285,7 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_scope_import_lists, "cases", "scope_import_lists.mll"),
         (ghc_oracle_scope_import_lists_swapped, "cases", "scope_import_lists_swapped.mll"),
         (ghc_oracle_scope_alias_surface, "cases", "scope_alias_surface.mll"),
+        (ghc_oracle_list_item_forms, "cases", "list_item_forms.mll"),
         (ghc_oracle_scope_prelude_names, "cases", "scope_prelude_names.mll"),
         (ghc_oracle_scope_local_names, "cases", "scope_local_names.mll"),
         (ghc_oracle_scope_same_type_name_imports, "cases", "scope_same_type_name_imports.mll"),

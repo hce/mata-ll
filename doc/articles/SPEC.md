@@ -2143,6 +2143,14 @@ The README says each file is a module. But how do you import one?
     import Data.Tree (depth, Tree(..))
     import Data.Tree hiding (internalFn)
     import qualified Data.Tree as T
+    import qualified Data.Tree as T (depth, Tree(..))
+    import Data.Tree as T
+
+The grammar is Haskell 2010's (§5.3), `import [qualified] Module [as A]
+[hiding] [(items)]`, except that `qualified` requires `as`: an item
+list after an alias restricts what the alias names, and an alias
+without `qualified` brings the names into scope both bare and as
+`A.name`.
 
 That will look for Data/Tree.mll in the project's and the compiler's
 default library directory.
@@ -2196,12 +2204,29 @@ what it does not mention: names from M's own imports reach M's
 importers only via a `module X` entry or by being named individually
 (a module without a list passes all of its imports through). The gate
 is per-import: importing the origin module directly elsewhere still
-makes its names visible. Import lists are checked against the list:
-`import M (f)` when M's export list does not offer `f` is a compile
-error, and `import M hiding (f)` warns, exactly as under GHC
-(constructors, record fields, and class methods always count as
-offered — they travel with their type or class). Imports of a module
-without an export list are unchecked. That is all an export list does. In
+makes its names visible.
+
+Both kinds of list are checked item by item, and every item that names
+nothing is reported at the item, all of them in one compile. An item
+of an export list must name something in scope in the module — a
+value, a type or class, each listed member a constructor, field or
+method of that type or class that is in scope, a `module X` whose X is
+the qualifier of one of the module's imports (its alias, or its name
+when it has none) or the module's own name; a qualified name (`Q.f`)
+goes through the alias `Q`. Otherwise it is an "Export error" in that
+module's file ("Not in scope: 'f'", "Not in scope: data constructor
+'A'", "The type or class 'T' is not the parent of the data constructor
+'A'", "The export item 'module Q' is not imported"), as is a list that
+exports two different entities under one name ("Conflicting exports").
+An item of an import list must name something the imported module
+exports — `import M (f)` when M does not export `f`, `import M
+(T(A))` when M exports `T` without `A`, `import M (A)` for a data
+constructor are "Import error"s at the item, for a module with or
+without an export list and for the Prelude; the same items in a
+`hiding` list are warnings and hide nothing. Warnings, as GHC gives
+them: an entity an export list names twice, `T(..)` in either list for
+a type that has no members to go with it, a `module X` entry that
+exports nothing (X is only imported `qualified`). That is all an export list does. In
 particular it does not export anything to plain Lua — the module's
 Lua return table is populated exclusively by `export` declarations
 (see "Export" below). Re-export scope is limited to within .mll; no
