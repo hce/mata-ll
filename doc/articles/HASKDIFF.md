@@ -1864,10 +1864,13 @@ the checker does not see:
   through the host (the fold pattern; the value crosses untouched), and
   a callback's other type variables stand for the type each use picks,
   the value crossing by that type's form — every use is checked, and a
-  use at a type with no form is rejected there. And where a value has
-  no host form in its position (a `Nothing` as a map value, `Just
-  Nothing`), mata-ll refuses the value at run time when it is handed
-  out; it does not drop it (SPEC, "`nil` at the FFI boundary").
+  use at a type with no form is rejected there. And a type some of
+  whose values have no host form in their position — a `Nothing` as a
+  map value (`HashMap k (Maybe a)`), `Just Nothing` (`Maybe (Maybe
+  a)`), likewise with `()` and `Any` — is rejected at the declaration
+  in every position whose values go OUT to Lua, and accepted where they
+  only come in, where no host value is lost or read two ways (SPEC,
+  "`nil` at the FFI boundary").
 - **Unannotated `let`/`where` that is never forced charges zero uses
   (accept direction, operationally sound).** GHC's typing rule for an
   unannotated `let`/`where` charges its right-hand side unconditionally,

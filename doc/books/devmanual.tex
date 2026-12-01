@@ -953,8 +953,13 @@ list the empty table \texttt{\{\}} at every depth (a \texttt{HashMap} value
 included) and leaves \texttt{nil} to \texttt{Nothing}, \texttt{()} and
 \texttt{AnyNull} (\texttt{nil\_form} in \texttt{boundary.rs}).  A list whose
 elements can be \texttt{nil} carries its length in the field \texttt{n}; a
-\texttt{nil}-formed map value or \texttt{Maybe} payload has no host form and is
-refused by the marshaller when one is handed out; and an incoming array of
+map value or a \texttt{Maybe} payload whose host form can be \texttt{nil} has
+no place in a Lua table, so \texttt{Cx::form} gives such a type no form in the
+outward direction (\texttt{Why::NilMapValue}, \texttt{Why::NilPayload}) and the
+signature --- or the use, for a type variable an import leaves to its uses ---
+is a compile error, while inward, where no host value can be lost or read two
+ways, the type keeps its form; the marshaller therefore has no run-time
+refusal; and an incoming array of
 elements without a \texttt{nil} form must be a sequence --- a hole is a decode
 error naming its index, the same on every host.  The
 \texttt{export} keyword marshals a result of a structured type the same way,

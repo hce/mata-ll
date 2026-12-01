@@ -128,6 +128,36 @@ fn export_ffi_note(culprit: &Ty, dir: Dir, why: Why) -> String {
             "this use does not fix the type the import's variable stands for, so \
              the compiler cannot tell how its values cross to Lua; give the function \
              that makes the call a signature at a concrete type.".to_string(),
+        Why::NilMapValue =>
+            "a value's Lua form is nil for `Nothing`, `()` and `AnyNull` (and for a \
+             newtype over one of these, or the threaded state of a fold, which may be \
+             any of them), and assigning nil to a key of a Lua table removes the key: \
+             the host would receive the map without that entry. Declare a type whose \
+             values are never nil for Lua: a list of pairs (`[(k, Maybe a)]` — a list \
+             keeps a nil element, it carries its length in the field `n`), a map to a \
+             `LuaDict` record that has the optional value as a field, a map to a list, \
+             or — when an absent entry and a `Nothing` entry mean the same — `HashMap \
+             k a` with those entries left out. For a set, use `HashMap k Bool` or the \
+             list of keys. The same type IS accepted where its values only arrive \
+             from Lua (the result of an import, an argument of an export, what the \
+             host passes to a callback): a host table has no nil entry, so every \
+             entry it has is read as a present value and nothing is lost in that \
+             direction.".to_string(),
+        Why::NilPayload =>
+            "`Maybe a` crosses to Lua as nil for `Nothing` and as the bare payload for \
+             `Just`, so an absent optional and a present one whose payload is nil \
+             (`Just Nothing`, `Just ()`, `Just AnyNull`, a newtype over one of these, \
+             or the threaded state of a fold, which may be any of them) are the same \
+             Lua value and the host could not tell them apart. Flatten the type to one \
+             level (`Maybe a` for `Maybe (Maybe a)`; `Any` already carries nil as \
+             `AnyNull`; `Bool` for `Maybe ()`), supply a default instead of the inner \
+             absence, or give the payload a form that is never nil: a `LuaDict` record \
+             with an explicit tag or a `Maybe` field, or a list. The same type IS \
+             accepted where its values only arrive from Lua (the result of an import, \
+             an argument of an export, what the host passes to a callback): a host \
+             nil is read as `Nothing` and any other value as `Just`, so nothing is \
+             confused in that direction — the host simply can never send the inner \
+             absence.".to_string(),
         Why::NoShape => match head {
             Some("ST") | Some("STArray") | Some("STRef") =>
                 "an ST handle is region-scoped (it must not outlive its runST) and has \
@@ -200,10 +230,26 @@ fn boundary_fault_text(kind: BoundaryKind, name: &str, position: &str, fault: &F
         format!(" (inside '{}')", whole)
     };
     let dir = fault.reject.dir;
+    // What is wrong with the culprit. A type that puts a nil-formed value
+    // where a nil cannot stand is a container (the culprit) AND the type in
+    // its slot: the message names both, since the slot's type is what the
+    // program has to change.
+    let slot = decompose_ty_app(&culprit).1.last().map(|t| t.to_string()).unwrap_or_default();
+    let fault_phrase = match fault.reject.why {
+        Why::NilMapValue => format!(
+            "the map type '{}'{} has values of type '{}', whose Lua form can be nil, and a Lua \
+             table cannot hold nil as a value: an entry with such a value would be lost.",
+            culprit, nested, slot),
+        Why::NilPayload => format!(
+            "the type '{}'{} has a payload of type '{}', whose Lua form can be nil, and `Just` of \
+             such a payload would reach Lua as nil, the value `Nothing` is.",
+            culprit, nested, slot),
+        _ => format!("the type '{}'{} has no FFI marshalling.", culprit, nested),
+    };
     (
         format!(
-            "{} '{}': {} has type '{}', which cannot {} — the type '{}'{} has no FFI marshalling.",
-            kind.subject(), name, position, whole, kind.dir_phrase(dir), culprit, nested
+            "{} '{}': {} has type '{}', which cannot {} — {}",
+            kind.subject(), name, position, whole, kind.dir_phrase(dir), fault_phrase
         ),
         export_ffi_note(&culprit, dir, fault.reject.why),
     )

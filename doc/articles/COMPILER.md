@@ -2124,8 +2124,8 @@ Responsibilities beyond the obvious translation:
   *boundary form* (`boundary::Form`) is the one description of it at the
   Lua boundary: a scalar, `()`, a raw value (`LuaUserData`, a `LuaDict`
   string enum), the threaded state, a list (with `packed` when its
-  element can be `nil` for the host), a tuple, a `Maybe` (with
-  `nil_payload`), a map (with `nil_value`), a record, `Any`, and for a
+  element can be `nil` for the host), a tuple, a `Maybe`, a map, a
+  record, `Any`, and for a
   recursive named type a `Knot` whose body refers back to it with
   `Back`. `Cx::form(ty, dir)` computes it or returns the `Reject` (the
   culprit sub-type, the direction, and a `Why`); the position functions
@@ -2203,11 +2203,19 @@ Responsibilities beyond the obvious translation:
     `nil`-represented, so only the `maybe` and `any` arms (and a
     descriptor-less `()`) ever produce a `nil`. A list descriptor with
     `h=true` (`packed`) writes the array's length into `n`, so a `nil`
-    element keeps its place at the end too. A `maybe`/`just` or
-    `hashmap` descriptor with `x="<type>"` (`nil_payload`, `nil_value`)
-    refuses a `Just` whose payload, or an entry whose value, came out
-    `nil`: such a value has no host form there, and the error names the
-    type (and the key).
+    element keeps its place at the end too. The `maybe`/`just` and
+    `hashmap` arms have nothing to refuse: a `Maybe` payload or a map
+    value whose host form can be `nil` is not a form `Cx::form` gives in
+    the outward direction (`Why::NilPayload`, `Why::NilMapValue`, asked
+    with `nil_form` of the slot's type right after the slot's own
+    form), so the signature — or, for a variable an import leaves to
+    its uses, the use (`check_boundary_uses`) — is a compile error and
+    no descriptor of such a type is rendered. Inward the same types
+    have their form: `__mll_ffi_decode` is a function of the host
+    value, a host table has no `nil` entry and a host `nil` is
+    `Nothing`. A tuple slot and a record field are not asked: the
+    decoder reads slot i of the declared arity and the declared key, so
+    an absent one is that position's `nil` value and nothing else.
   - `__mll_ffi_decode` (inward) reads a host `nil` as `Nothing`/`AnyNull`
     at those types, as `[]` at a list, and refuses it at a map, a tuple,
     a checkable record and a checked scalar. A list with `h=true` takes

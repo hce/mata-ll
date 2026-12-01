@@ -472,28 +472,20 @@ impl CodeGen {
     /// structure to marshal (a scalar or opaque payload), emit it directly —
     /// `__mll_opt` forces it.
     fn ffi_optional_value_ast(&mut self, host: &HostFn, index: usize, value: &TExpr) -> Expr {
-        let (payload, nil_payload, ty) = match self.import_arg_form(host, index, &value.ty) {
-            ArgForm::Optional(Form { ty, kind: Kind::Maybe { payload, nil_payload } }) => {
-                (*payload, nil_payload, ty)
-            }
-            _ => {
-                let raw = self.boundary_ice(&host.sig.name, &value.ty);
-                (raw, false, value.ty.clone())
-            }
+        // The payload's host form is never nil (the boundary gives such a
+        // `Maybe` no form going out), so a `Just` is always a passed
+        // argument and only `Nothing` is an omitted one.
+        let payload = match self.import_arg_form(host, index, &value.ty) {
+            ArgForm::Optional(Form { kind: Kind::Maybe { payload }, .. }) => *payload,
+            _ => self.boundary_ice(&host.sig.name, &value.ty),
         };
-        let pdesc = self.marshal_desc(&payload);
-        if pdesc.is_none() && !nil_payload {
+        let Some(pdesc) = self.marshal_desc(&payload) else {
             return self.expr_ast(value);
-        }
-        // A payload that can be nil for the host: `Just` of such a value
-        // would be the omitted argument `Nothing` is, so the marshaller
-        // refuses it (`x` names the type in its error).
-        let x = if nil_payload { format!(",x={:?}", self.shown_ty(&ty)) } else { String::new() };
+        };
         let v = self.expr_ast(value);
         Expr::call_named(
             "__mll_arg_marshal",
-            vec![v, Expr::raw(format!(
-                "{{k=\"just\",e={}{}}}", pdesc.unwrap_or_else(|| "false".into()), x))],
+            vec![v, Expr::raw(format!("{{k=\"just\",e={}}}", pdesc))],
         )
     }
 
@@ -591,12 +583,11 @@ impl CodeGen {
                 let es: Vec<String> = elems.iter().map(|e| child(self, e)).collect();
                 Some(format!("{{k=\"tuple\",n={},es={{{}}}}}", elems.len(), es.join(",")))
             }
-            // `x` (the type, for the error): the payload can be nil for
-            // the host, and a `Just` of such a value is refused — it would
-            // arrive as `Nothing`'s nil.
-            Kind::Maybe { payload, nil_payload } => {
-                let x = if *nil_payload { format!(",x={:?}", self.shown_ty(&form.ty)) } else { String::new() };
-                Some(format!("{{k=\"maybe\",e={}{}}}", child(self, payload), x))
+            // The payload is never nil for the host in this direction
+            // (`Why::NilPayload`), so the unwrapped `Just` is told from
+            // `Nothing`'s nil by being a value.
+            Kind::Maybe { payload } => {
+                Some(format!("{{k=\"maybe\",e={}}}", child(self, payload)))
             }
             Kind::Record { fields, .. } => {
                 let fs: Vec<String> = fields.iter().map(|(fname, f)| {
@@ -604,12 +595,10 @@ impl CodeGen {
                 }).collect();
                 Some(format!("{{k=\"record\",fs={{{}}}}}", fs.join(",")))
             }
-            // `x` (the type, for the error): a value can be nil for the
-            // host, and an entry holding such a value is refused — a Lua
-            // table has no place for it.
-            Kind::Map { value, nil_value, .. } => {
-                let x = if *nil_value { format!(",x={:?}", self.shown_ty(&form.ty)) } else { String::new() };
-                Some(format!("{{k=\"hashmap\",v={}{}}}", child(self, value), x))
+            // A value is never nil for the host in this direction
+            // (`Why::NilMapValue`), so every entry is a key of the table.
+            Kind::Map { value, .. } => {
+                Some(format!("{{k=\"hashmap\",v={}}}", child(self, value)))
             }
             Kind::Any => Some("{k=\"any\"}".into()),
             Kind::Knot(body) => {
@@ -776,7 +765,7 @@ impl CodeGen {
             // (nil stays Nothing). Always emit the descriptor so the
             // wrapping happens; `e` decodes/checks the payload (false =
             // pass the payload through).
-            Kind::Maybe { payload, .. } => {
+            Kind::Maybe { payload } => {
                 let (e, _) = self.decode_child(payload, &format!("the payload of the declared {}", t));
                 Some((format!("{{k=\"maybe\",t={:?},e={}{}}}", t, e, wlua), true))
             }

@@ -650,15 +650,6 @@ local function __mll_ffi_ret(n, desc, root, ...)
     return v
 end
 
--- Raise the marshaller's error for a `Just` whose payload is nil for the
--- host (see the `maybe` arm of __mll_arg_marshal).
-local function __mll_ffi_just_nil(ty)
-    error("FFI: a value of type " .. ty .. " cannot cross to Lua: it is a `Just` whose payload's " ..
-        "Lua form is nil (a Nothing, a () or an AnyNull), so it would arrive as nil — the same " ..
-        "as `Nothing` — and come back as `Nothing`. Drop a layer (`Maybe a` for `Maybe (Maybe a)`; " ..
-        "`Any` already carries nil as AnyNull), or wrap the payload in a LuaDict record", 3)
-end
-
 -- Type-directed marshalling of an mata-ll value crossing the FFI boundary in
 -- the ARGUMENT direction — the dual of __mll_ffi_decode. `d` is the descriptor
 -- the compiler renders from the declared type's boundary form (marshal_desc
@@ -689,9 +680,13 @@ end
 --                 tuple, a record, a String, a number, a Bool
 -- A value whose host form is nil keeps its place wherever it is accepted:
 -- an argument, a tuple slot, a record field, and a list element (the array
--- then carries its length in `n`). Where a Lua table has no place for a nil
--- — a map value, a Maybe's payload — such a type is refused at the
--- declaration, so no value reaches this function to be lost there.
+-- then carries its length in `n`). Where a nil cannot stand — a map value
+-- (a Lua table has no entry for it), a Maybe's payload (`Just` of it would
+-- be Nothing's nil) — the compiler gives a type with a nil-formed value
+-- there no outward form (boundary.rs, `Why::NilMapValue` / `NilPayload`):
+-- the signature is rejected, so no such descriptor is ever rendered and
+-- the `hashmap`, `maybe` and `just` arms never meet a value they would
+-- have to drop or confuse.
 --
 --   {k="ref",i=N}      a recursive type: the descriptor is __mll_fd[N].
 --   {k="list",e=..}    a cons list becomes a fresh 1-based Lua array; each
@@ -791,37 +786,25 @@ local function __mll_arg_marshal(v, d)
             -- The store boxes a nil-REPRESENTED value ([], Nothing, ())
             -- behind __mll_hm_nilv; unbox it to the value it is, and then
             -- ask the value type's descriptor what that value is to the
-            -- host — as every other position does. nil is not yet the
-            -- answer: an empty list is `{}` (the key stays present), and
-            -- only a value whose host form is nil (see THE NIL CONVENTION
-            -- above) leaves the key absent.
+            -- host — as every other position does. nil is not the answer
+            -- for any value that reaches here: an empty list is `{}`, and
+            -- a value type whose host form can be nil (see THE NIL
+            -- CONVENTION above) has no outward map form, so every entry
+            -- is a present key.
             if rawequal(x, __mll_hm_nilv) then x = nil end
             if d.v then x = __mll_arg_marshal(x, d.v) end
-            -- `x`: the value type has a nil host form. An entry whose value
-            -- IS nil for the host has no place in a Lua table; it is refused
-            -- rather than dropped (the map would come back one entry short).
-            if x == nil and d.x then
-                error("FFI: a value of type " .. d.x .. " cannot cross to Lua: the entry at key " ..
-                    __mll_ffi_describe(k) .. " holds a value whose Lua form is nil (a Nothing, a () " ..
-                    "or an AnyNull), and a Lua table holds no nil — the entry would be lost. " ..
-                    "Leave such entries out of the map, or give the value a Lua form that is never nil " ..
-                    "(a list, or a LuaDict record with a Maybe field)", 2)
-            end
             t[k] = x
         end
         return t
     elseif d.k == "maybe" then
-        -- Structural Maybe: unwrap to the bare payload the host reads. A nested
-        -- Maybe payload recurses; Nothing (nil) or an already-bare value stays
-        -- as-is. (A payload whose own host form can be nil is refused at the
-        -- declaration in this direction, so `Just x` is never nil here.)
+        -- Structural Maybe: unwrap to the bare payload the host reads;
+        -- Nothing (nil) or an already-bare value stays as-is. (A payload
+        -- whose own host form can be nil — another Maybe, a (), an Any —
+        -- is refused at the declaration in this direction, so `Just x` is
+        -- never nil here.)
         if getmetatable(v) == __just_mt then
             local p = __force(v[1])
             if d.e then p = __mll_arg_marshal(p, d.e) end
-            -- `x`: the payload type has a nil host form. A `Just` whose
-            -- payload IS nil for the host would arrive as Nothing's nil; it
-            -- is refused rather than turned into another value.
-            if p == nil and d.x then __mll_ffi_just_nil(d.x) end
             return p
         end
         return v
@@ -832,7 +815,6 @@ local function __mll_arg_marshal(v, d)
         if getmetatable(v) == __just_mt then
             local p = __force(v[1])
             if d.e then p = __mll_arg_marshal(p, d.e) end
-            if p == nil and d.x then __mll_ffi_just_nil(d.x) end
             return setmetatable({p}, __just_mt)
         end
         return v

@@ -785,10 +785,11 @@ representation by their declared type. **The argument marshaller is a complete
 structural dual of the result decoder: both are renderings of one description
 of the type (its boundary form, see "Boundaries between standard Lua and
 MATA-LL"), so encode-then-decode is identity at every nesting depth** for
-every value that crosses — and a value that has no host form where it stands
-(one whose host form is `nil`, as a map value or a `Maybe` payload) is
-refused by the marshaller, never dropped (see "`nil` at the FFI boundary:
-one convention" below). The containers are:
+every value of every type that is accepted — a type some of whose values
+would have no host form where they stand (a value whose host form is `nil`,
+as a map value or a `Maybe` payload) is rejected at the declaration in the
+outward direction, so no value is dropped and none is refused at run time
+(see "`nil` at the FFI boundary: one convention" below). The containers are:
 
 - a **list** becomes a plain 1-based Lua array (its elements recursively
   marshalled); the empty list is the empty array `{}`, never `nil`. A list
@@ -801,11 +802,14 @@ one convention" below). The containers are:
   marshalled by the value type, so an entry whose value is `[]` is a key
   holding `{}`; keys are scalars already usable as Lua keys and
   are kept (the decoder likewise validates but does not convert keys); the
-  empty map is `{}`;
+  empty map is `{}`. A value type whose host form can be `nil` has no
+  outward map form (see the convention below), so every entry is a key of
+  the table;
 - a **`Maybe`** reached through this structural descent is *unwrapped* — `Just x`
   becomes the bare `x` (recursively marshalled, so `Just [1,2,3]` is a real
   array and `Just "s"` a native string), `Nothing` becomes `nil` (an absent
-  field);
+  field). The payload type's host form is never `nil` going out — `Maybe
+  (Maybe a)` has no outward form — so `nil` is `Nothing` and nothing else;
 - an **`Any`** is *untagged* — the dynamic ADT's scalar payload is handed over
   bare (`AnyNull` becomes `nil`); the decoder tags a host scalar back the same
   way, so an `Any` round-trips through the host unchanged;
@@ -934,7 +938,7 @@ exported function's argument, a host callback's result (inward).
 | Declared type | The mata-ll value | On the host side | A host `nil` coming in |
 |---|---|---|---|
 | `Maybe a` | `Nothing` | `nil` | `Nothing` |
-| `Maybe a` | `Just x` | the host form of `x`; a `Just` whose payload's host form is `nil` (`Just Nothing`, `Just ()`, `Just AnyNull`) has none and is refused going out | — |
+| `Maybe a` | `Just x` | the host form of `x`, which is never `nil`: a payload type whose host form can be `nil` (`Maybe (Maybe a)`, `Maybe ()`, `Maybe Any`) is rejected going out | — |
 | `()` | `()` | `nil` | `()` |
 | `Any` | `AnyNull` | `nil` | `AnyNull` |
 | `[a]` | `[]` | the empty array `{}`; a list is always a table | read as `[]` (a host may leave an empty array out) |
@@ -973,9 +977,10 @@ back with both entries.
 **Where a value whose host form is `nil` stands.** A Lua table holds no
 `nil`, so such a value needs a place that exists without it. Where there
 is one the value crosses exactly; where there is none the value has no
-host form, and the marshaller refuses it — it raises, naming the type —
-rather than hand the host something that would come back as another
-value:
+host form, and a type that can put such a value there is REJECTED AT
+COMPILE TIME in every position whose values go out to the host, rather
+than hand the host something that would come back as another value or
+fail on the values that happen to arrive:
 
 | Position | On the host side | Through the host and back |
 |---|---|---|
@@ -984,17 +989,62 @@ value:
 | a tuple slot | no value at its index | exact: slots are read by index |
 | a record field | no such key | exact: a missing key reads as `nil` |
 | a list element, a trailing one included | no value at its index; the array's `n` counts it | exact: `[Just 1, Nothing]` is `{1, n = 2}` and comes back `[Just 1, Nothing]`; `[(), ()]` is `{n = 2}` |
-| a map value | — | REFUSED going out: `hmFromList [("k", Nothing)]` raises `a value of type HashMap String (Maybe Int) cannot cross to Lua: the entry at key the string "k" holds a value whose Lua form is nil`. A map of that type whose values are all present crosses |
-| a `Maybe` payload | — | REFUSED going out: `Just Nothing` (and `Just ()`, `Just AnyNull`) raises; `Nothing` and `Just (Just x)` cross |
+| a map value | — | the TYPE is rejected going out: `HashMap k (Maybe a)`, `HashMap k ()`, `HashMap k Any` (assigning `nil` to a table key removes the key, so `hmFromList [("k", Nothing)]` would arrive without its entry) |
+| a `Maybe` payload | — | the TYPE is rejected going out: `Maybe (Maybe a)`, `Maybe ()`, `Maybe Any` (`Just Nothing` would be `nil`, the host value `Nothing` is) |
 
-The two refused rows are what a Lua table cannot carry. The TYPE is
-accepted in both directions — coming in, every host value has exactly one
-reading (a host table never holds a `nil`, so a map of `Maybe` values
-arrives with every value a `Just`; a host `nil` at `Maybe (Maybe a)` is
-`Nothing`), and going out every value but the unrepresentable one
-crosses. A type whose values must all survive there needs a host form
-that is not `nil`: a list `[a]` instead of `Maybe a` as a map value, a
-`LuaDict` record with a `Maybe` field instead of a nested `Maybe`. A host
+The two rejected rows are what a Lua table and a single `nil` cannot
+carry. The rule: **a signature is rejected at its declaration when one
+of its types, in a position whose values travel OUT to the host,
+contains a map whose value type, or a `Maybe` whose payload type, has a
+host form that can be `nil`** — `()`, a `Maybe`, `Any`, a newtype over
+one of these, or the threaded state of a fold (which may be any of
+them). The outward positions are an import's argument (an optional
+parameter included: `Just` of a `nil`-formed payload would be the
+omitted argument), the result of a mata-ll callback the host calls, an
+exported function's result, an exported value, the result of an exported
+action and an argument an export passes to a host callback; the rule
+holds at every depth of the type (inside a list, a tuple, a record
+field, a newtype, a recursive record) and under every call form. For a
+type variable an import leaves to its uses the rule is applied at each
+use, to the type the use picks.
+
+```
+FFI import 'put': argument 2 has type 'HashMap String (Maybe Int)', which
+cannot cross out to Lua from mata-ll (an argument to the host) — the map
+type 'HashMap String (Maybe Int)' has values of type 'Maybe Int', whose Lua
+form can be nil, and a Lua table cannot hold nil as a value: an entry with
+such a value would be lost.
+```
+
+The other container positions need no such rule, each for its own
+reason. A **list** carries its length in `n`, so a `nil` element is
+counted whether or not a later element follows. A **tuple** has the
+arity its type declares and its decoder reads each slot by index, so an
+absent slot is that slot's `nil` value. A **record** field is read by
+its declared key, and an absent key is the field's `nil` value —
+`Nothing` at a `Maybe a` field, which is exact for the one level of
+`Maybe` the payload rule leaves it. A call's **argument** and **result**
+are positions of the call itself.
+
+**The inward direction is not symmetric, and stays accepted.** Where
+values of these types only arrive from the host — an import's result
+under every call form, a constant, an iterator step, an argument of a
+mata-ll callback, an exported function's argument, a host callback's
+result — every host value has exactly one reading and none is lost: a
+host table never holds a `nil`, so a map of `Maybe` values arrives with
+every value a `Just` (and a `HashMap k ()` is the set of the table's
+keys); a host `nil` at `Maybe (Maybe a)` is `Nothing` and any other
+value `x` is `Just (Just x)`. The type merely has values (`Just
+Nothing`, an entry holding `Nothing`) that the host can never send. A
+signature that uses one type in both directions (an echo) is rejected
+for its outward half.
+
+What to write instead: a list of pairs (`[(k, Maybe a)]`) or a list
+`[a]` instead of `Maybe a` as a map value; a map to a `LuaDict` record
+with a `Maybe` field; `HashMap k a` with the absent entries left out;
+`HashMap k Bool` or the list of keys for a set; one `Maybe` level, or a
+`LuaDict` record with a `Maybe` field or an explicit tag, instead of a
+nested `Maybe`. A host
 that reads a `nil`-formed list with `#` or `ipairs` sees it end at the
 first `nil`, as any Lua array with a `nil` in it does; `n` is where its
 length is.

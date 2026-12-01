@@ -233,11 +233,18 @@ main = do
 
 // Regression (long-standing FFI bug): a `HashMap` argument crossing OUT to a
 // host must marshal its VALUES by the value type — `HashMap String [Int]`
-// reaches the host as a dict of plain arrays, `HashMap String (Maybe X)` as a
-// dict of bare values, `HashMap String Record` as a dict of dicts — recursively
+// reaches the host as a dict of plain arrays, `HashMap String (Maybe X, [X])`
+// as a dict of positional tables with the `Just` unwrapped and the `Nothing`
+// slot absent, `HashMap String Record` as a dict of dicts — recursively
 // at any nesting. The argument marshaller descended into lists/tuples/records/
 // Maybe but not HashMap, so each value arrived as a raw cons cell / wrapper.
 // Keys are scalars already usable as Lua keys and are kept (like the decoder).
+// The Maybe stands in a tuple slot of the value, not as the value itself: a
+// map whose VALUE can be nil for Lua (`HashMap String (Maybe X)`) has no
+// outward form — a Lua table cannot hold the `Nothing` entry — and is a
+// compile error (compile_errors.rs, `ffi_nil_slot_*`). The same map is handed
+// back by the host and decoded, so the value type is exercised in both
+// directions.
 #[test]
 fn ffi_hashmap_structured_values_marshalled() {
     let source = r#"
@@ -247,13 +254,17 @@ data V = V { vName as "name" :: String, vNums as "nums" :: [Int] }
     deriving (Show, LuaDict)
 
 mapLists  :: HashMap String [Int]      -> LuaPure "mp_lists"  Int
-mapMaybes :: HashMap String (Maybe Int) -> LuaPure "mp_maybes" Int
+mapMaybes :: HashMap String (Maybe Int, [Int]) -> LuaPure "mp_maybes" Int
+mapEcho   :: HashMap String (Maybe Int, [Int]) -> LuaPure "mp_echo" (HashMap String (Maybe Int, [Int]))
+mapRecEcho :: HashMap String V -> LuaPure "mp_echo" (HashMap String V)
 mapRecs   :: HashMap String V              -> LuaPure "mp_recs"   Int
 
 main :: IO ()
 main = do
   assert (mapLists  (Map.fromList [("a", [1, 2]), ("b", [3, 4, 5])]) == 15) "hashmap of lists -> arrays"
-  assert (mapMaybes (Map.fromList [("x", Just 7), ("z", Just 3)]) == 10)   "hashmap of Maybe -> bare values"
+  assert (mapMaybes (Map.fromList [("x", (Just 7, [1])), ("z", (Nothing, []))]) == 8) "hashmap of (Maybe, list) -> positional tables, Just unwrapped"
+  assert (Map.toList (mapEcho (Map.fromList [("x", (Just 7, [1])), ("z", (Nothing, []))])) == [("x", (Just 7, [1])), ("z", (Nothing, []))]) "hashmap of (Maybe, list) out and back"
+  assert (show (Map.toList (mapRecEcho (Map.fromList [("r", V "n" [10, 20])]))) == "[(\"r\",V {vName = \"n\", vNums = [10,20]})]") "hashmap of records out and back"
   assert (mapRecs   (Map.fromList [("r", V "n" [10, 20])]) == 30)          "hashmap of records -> nested dict/array"
   putStrLn "ffi hashmap-structured-values ok"
 "#;
@@ -279,13 +290,19 @@ main = do
             return s
         end
         function mp_maybes(m)
-            local s = 0
+            local s, n = 0, 0
             for k, v in pairs(m) do
-                if type(v) ~= "number" then error("mp_maybes: value for " .. k .. " must be a bare number (Just unwrapped), got " .. type(v)) end
-                s = s + v
+                n = n + 1
+                if type(v) ~= "table" or getmetatable(v) ~= nil then error("mp_maybes: value for " .. k .. " must be a plain positional table") end
+                if k == "x" and type(v[1]) ~= "number" then error("mp_maybes: slot 1 for x must be a bare number (Just unwrapped), got " .. type(v[1])) end
+                if k == "z" and v[1] ~= nil then error("mp_maybes: slot 1 for z must be absent (Nothing)") end
+                checkArray(v[2], "mp_maybes slot 2 of " .. k)
+                s = s + (v[1] or 0) + #v[2]
             end
+            if n ~= 2 then error("mp_maybes: expected both entries, got " .. n) end
             return s
         end
+        function mp_echo(m) return m end
         function mp_recs(m)
             local s = 0
             for k, v in pairs(m) do
@@ -1518,11 +1535,8 @@ mapFromHost f = do
     m <- f 1
     pure (hmSize m)
 
-export nilForms :: Int -> ([Maybe Int], [Any], HashMap String (Maybe [Int]), (), Maybe [Int])
-nilForms n = ([Just n, Nothing, Just 3, Nothing], [AnyInt n, AnyNull, AnyString "s", AnyNull], hmFromList [("just", Just [])], (), Nothing)
-
-export nilEntry :: Int -> HashMap String (Maybe [Int])
-nilEntry n = hmFromList [("just", Just [n]), ("none", Nothing)]
+export nilForms :: Int -> ([Maybe Int], [Any], [(String, Maybe [Int])], (), Maybe [Int])
+nilForms n = ([Just n, Nothing, Just 3, Nothing], [AnyInt n, AnyNull, AnyString "s", AnyNull], [("just", Just []), ("none", Nothing)], (), Nothing)
 
 main :: IO ()
 main = pure ()
@@ -1613,19 +1627,16 @@ main = pure ()
         -- that exists without them (a tuple slot, an array index — the
         -- array of such elements says its length in `n`, so a trailing
         -- nil is an element too) they are a nil there. Where a Lua table
-        -- has no slot for a nil (a map value) the VALUE is refused: the
-        -- entry is not dropped (review U12).
+        -- has no slot for a nil (a map value) the TYPE has no outward form
+        -- (a compile error, pinned in compile_errors.rs); the list of
+        -- pairs written instead keeps the entry whose value is Nothing
+        -- (review U12, decision D9).
         local holes, anys, maybes, unit, nothing = (table.unpack or unpack)(M.nilForms(1), 1, 5)
         eq("nil form: [Maybe Int]", form(holes), "{1=1,3=3,n=4}")
         eq("nil form: [Any]", form(anys), "{1=1,3=s,n=4}")
-        eq("nil form: map of Maybe, every value present", form(maybes), "{just={}}")
+        eq("nil form: pairs with a Maybe value, the Nothing entry kept", form(maybes), "{1={1=just,2={}},2={1=none}}")
         eq("nil form: ()", unit, nil)
         eq("nil form: Nothing", nothing, nil)
-        local ok, err = pcall(M.nilEntry, 1)
-        eq("nil form: a map entry holding Nothing is refused", ok, false)
-        if not tostring(err):find('the entry at key the string "none" holds a value whose Lua form is nil', 1, true) then
-            error("nil form: a map entry holding Nothing: unexpected error " .. tostring(err))
-        end
     "#;
     lua.load(driver)
         .set_name("ffi_export_empty_list_is_an_array_in_every_position")

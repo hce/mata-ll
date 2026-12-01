@@ -15,7 +15,9 @@
 --   Q69  a host array with a hole is refused, naming the first hole's
 --        index, unless the element type has a nil form
 --   U12  a nil-formed list element keeps its place, trailing ones too; a
---        nil-formed map value or Maybe payload is refused, not dropped
+--        type with a nil-formed map value or Maybe payload has an inward
+--        form only (outward it is a compile error), and a list of pairs
+--        carries the same entries out and back
 --   U10  the threaded state crosses untouched whatever type it is used at;
 --        a callback's other type variable crosses by the type of the use
 -- The host is a chunk compiled with the standard `load`; its functions are
@@ -103,8 +105,7 @@ stepsInts :: Host -> String -> LuaIterator ":steps" [[Int]]
 formHoles :: Host -> [Maybe Int] -> LuaPure ":form" String
 echoHoles :: Host -> [Maybe Int] -> LuaPure ":echo" [Maybe Int]
 echoUnits :: Host -> [()] -> LuaPure ":echo" [()]
-echoNested :: Host -> [Maybe (Maybe Int)] -> LuaPure ":echo" [Maybe (Maybe Int)]
-echoMapMaybe :: Host -> HashMap String (Maybe Int) -> LuaPure ":echo" (HashMap String (Maybe Int))
+echoPairsMaybe :: Host -> [(String, Maybe Int)] -> LuaPure ":echo" [(String, Maybe Int)]
 makeMapMaybe :: Host -> String -> LuaPure ":make" (HashMap String (Maybe Int))
 makeNested :: Host -> String -> LuaPure ":make" (Maybe (Maybe Int))
 
@@ -296,13 +297,8 @@ main = do
     check "U12 [Maybe Int] echo, only Nothing" (show (echoHoles host (map (\_ -> Nothing) [one, two]))) "[Nothing,Nothing]"
     check "U12 [()] echo" (show (length (echoUnits host (map (\_ -> ()) [one, two, 3])))) "3"
     check "U12 Maybe (Maybe Int) in: nil and a value" (show (makeNested host "nil") <> show (makeNested host "5")) "NothingJust (Just 5)"
-    check "U12 [Maybe (Maybe Int)] echo, every Just full" (show (echoNested host [Just (Just one), Nothing])) "[Just (Just 1),Nothing]"
-    justNothing <- try (putStrLn (show (echoNested host [Just (Just one), Just Nothing])))
-    check "U12 Just Nothing as an element" (mentions "a value of type Maybe (Maybe Int) cannot cross to Lua" "refused" justNothing) "refused"
     check "U12 HashMap String (Maybe Int) in" (show (hmToList (makeMapMaybe host "{a=1}"))) "[(\"a\",Just 1)]"
-    check "U12 HashMap String (Maybe Int) echo, every value present" (show (hmToList (echoMapMaybe host (hmFromList [("a", Just one)])))) "[(\"a\",Just 1)]"
-    nilEntry <- try (putStrLn (show (hmSize (echoMapMaybe host (hmFromList [("a", Nothing), ("b", Just one)])))))
-    check "U12 a map entry holding Nothing" (mentions "the entry at key the string \"a\" holds a value whose Lua form is nil" "refused" nilEntry) "refused"
+    check "U12 [(String, Maybe Int)] echo, an entry holding Nothing" (show (echoPairsMaybe host [("a", Nothing), ("b", Just one)])) "[(\"a\",Nothing),(\"b\",Just 1)]"
 
     check "U10 state Just Nothing, no step" (show (fold host 0 (\_ acc -> acc) (Just (Nothing :: Maybe Int)))) "Just Nothing"
     check "U10 state Just Nothing, from the callback" (show (fold host two (\_ _ -> Just Nothing) (Just (Just one)))) "Just Nothing"

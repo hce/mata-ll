@@ -3129,6 +3129,303 @@ main = do
     }
 }
 
+// W89a (review U12, decision D9): a map value and a `Maybe` payload are the
+// two positions that cannot hold a nil — a Lua table has no entry for a key
+// assigned nil, and `Just` of a nil is `Nothing`'s nil. A type that puts a
+// value whose Lua form can be nil there (`Maybe`, `()`, `Any`, a newtype
+// over one, the threaded state) has no OUTWARD form: the signature is
+// rejected at the declaration, in every outward position, at every depth
+// and under every call form. Such a type used to compile and the marshaller
+// raised when a value without a host form arrived.
+#[test]
+fn ffi_nil_slot_map_value_is_rejected_going_out() {
+    let imports = r#"
+newtype Host = Host LuaUserData
+newtype Opt = Opt (Maybe Int)
+newtype Table = Table (HashMap String (Maybe Int))
+
+data Rec = Rec { rMap as "map" :: HashMap String (Maybe Int) } deriving (LuaDict)
+
+argMaybe :: HashMap String (Maybe Int) -> LuaPure "host.f" Int
+argUnit :: HashMap String () -> LuaIO "host.f" Int
+argAny :: HashMap Int Any -> LuaCatch "host.f" (Either String Int)
+argNewtype :: HashMap String Opt -> LuaTry "host.f" (Either String Int)
+argInList :: [HashMap String (Maybe Int)] -> LuaIterator "host.f" [Int]
+argInTuple :: (Int, HashMap String (Maybe Int)) -> LuaIOCatch "host.f" (Either String Int)
+argInRecord :: Rec -> LuaPure "host.f" Int
+argUnderNewtype :: Table -> LuaPure "host.f" Int
+argMethod :: Host -> HashMap String (Maybe Int) -> LuaPure ":f" Int
+argOptional :: Maybe (HashMap String (Maybe Int)) -> LuaPure "host.f" Int
+callbackResult :: (Int -> HashMap String (Maybe Int)) -> LuaPure "host.f" Int
+callbackAction :: (Int -> LuaIO s (HashMap String ())) -> LuaIO "host.f" Int
+stateValue :: (Int -> acc -> acc) -> acc -> HashMap String acc -> LuaPure "host.f" acc
+echo :: HashMap String (Maybe Int) -> LuaPure "host.f" (HashMap String (Maybe Int))
+
+main :: IO ()
+main = pure ()
+"#;
+    let err = expect_compile_error(imports, &[], &[
+        "FFI import 'argMaybe': argument 1 has type 'HashMap String (Maybe Int)', which cannot cross out to Lua from mata-ll (an argument to the host) — the map type 'HashMap String (Maybe Int)' has values of type 'Maybe Int', whose Lua form can be nil, and a Lua table cannot hold nil as a value: an entry with such a value would be lost.",
+        "in FFI declaration of 'argMaybe'",
+        "assigning nil to a key of a Lua table removes the key",
+        "a list of pairs (`[(k, Maybe a)]`",
+        "The same type IS accepted where its values only arrive from Lua",
+        "FFI import 'argUnit': argument 1 has type 'HashMap String ()'",
+        "the map type 'HashMap String ()' has values of type '()', whose Lua form can be nil",
+        "FFI import 'argAny': argument 1 has type 'HashMap Int Any'",
+        "the map type 'HashMap Int Any' has values of type 'Any', whose Lua form can be nil",
+        "FFI import 'argNewtype': argument 1 has type 'HashMap String Opt'",
+        "the map type 'HashMap String Opt' has values of type 'Opt', whose Lua form can be nil",
+        "FFI import 'argInList': argument 1 has type '[HashMap String (Maybe Int)]'",
+        "the map type 'HashMap String (Maybe Int)' (inside '[HashMap String (Maybe Int)]') has values of type 'Maybe Int'",
+        "FFI import 'argInTuple': argument 1 has type '(Int, HashMap String (Maybe Int))'",
+        "FFI import 'argInRecord': argument 1 has type 'Rec'",
+        "the map type 'HashMap String (Maybe Int)' (inside 'Rec') has values of type 'Maybe Int'",
+        "FFI import 'argUnderNewtype': argument 1 has type 'Table'",
+        "the map type 'HashMap String (Maybe Int)' (inside 'Table') has values of type 'Maybe Int'",
+        "FFI import 'argMethod': argument 2 has type 'HashMap String (Maybe Int)'",
+        "FFI import 'argOptional': argument 1 has type 'Maybe (HashMap String (Maybe Int))'",
+        "FFI import 'callbackResult': argument 1 (the callback result) has type 'Int -> HashMap String (Maybe Int)', which cannot cross out to Lua from mata-ll (an argument to the host)",
+        "FFI import 'callbackAction': argument 1 (the callback result) has type",
+        "the map type 'HashMap String ()' (inside",
+        "FFI import 'stateValue': argument 3 has type 'HashMap String a'",
+        "the map type 'HashMap String a' has values of type 'a', whose Lua form can be nil",
+        "FFI import 'echo': argument 1 has type 'HashMap String (Maybe Int)'",
+    ]);
+    // The echo is rejected for its outward half only: its result is the
+    // inward direction, which is accepted.
+    assert!(!err.contains("FFI import 'echo': the result"),
+        "the inward half of an echo must not be reported, got: {}", err);
+
+    let export_result = r#"
+export table :: Int -> HashMap String (Maybe Int)
+table n = hmFromList [("a", Just n)]
+
+export tableAction :: Int -> IO (HashMap String ())
+tableAction _ = pure (hmFromList [("a", ())])
+
+export tableValue :: HashMap String Any
+tableValue = hmFromList [("a", AnyNull)]
+
+export nested :: Int -> [(Int, HashMap String (Maybe [Int]))]
+nested _ = []
+
+export toHost :: (HashMap String (Maybe Int) -> LuaIO s Int) -> LuaIO s Int
+toHost f = f (hmFromList [("a", Nothing)])
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(export_result, &[], &[
+        "Export 'table': the result has type 'HashMap String (Maybe Int)', which cannot cross out to Lua from mata-ll (result direction) — the map type 'HashMap String (Maybe Int)' has values of type 'Maybe Int', whose Lua form can be nil, and a Lua table cannot hold nil as a value: an entry with such a value would be lost.",
+        "in export declaration of 'table'",
+        "Export 'tableAction': the result has type 'IO (HashMap String ())'",
+        "the map type 'HashMap String ()' (inside 'IO (HashMap String ())') has values of type '()'",
+        "Export 'tableValue': the result has type 'HashMap String Any'",
+        "Export 'nested': the result has type '[(Int, HashMap String (Maybe [Int]))]'",
+        "the map type 'HashMap String (Maybe [Int])' (inside '[(Int, HashMap String (Maybe [Int]))]') has values of type 'Maybe [Int]'",
+        "Export 'toHost': argument 1 (a callback argument) has type",
+        "which cannot cross out to Lua from mata-ll (result direction)",
+    ]);
+}
+
+#[test]
+fn ffi_nil_slot_maybe_payload_is_rejected_going_out() {
+    let imports = r#"
+newtype Host = Host LuaUserData
+newtype Opt = Opt (Maybe Int)
+newtype Chain = Chain (Maybe Chain)
+
+data Rec = Rec { rDeep as "deep" :: Maybe (Maybe Int) } deriving (LuaDict)
+
+argOptional :: Maybe (Maybe Int) -> LuaPure "host.f" Int
+argOptionalUnit :: Int -> Maybe () -> LuaIO "host.f" Int
+argOptionalAny :: Maybe Any -> LuaCatch "host.f" (Either String Int)
+argOptionalNewtype :: Maybe Opt -> LuaTry "host.f" (Either String Int)
+argInList :: [Maybe (Maybe Int)] -> LuaIterator "host.f" [Int]
+argInTuple :: (Maybe (Maybe Int), Int) -> LuaIOCatch "host.f" (Either String Int)
+argInRecord :: Rec -> LuaPure "host.f" Int
+argInMap :: HashMap String [Maybe ()] -> LuaPure "host.f" Int
+argRecursive :: Chain -> LuaPure "host.f" Int
+argMethod :: Host -> Int -> Maybe (Maybe Int) -> LuaPure ":f" Int
+callbackResult :: (Int -> Maybe (Maybe Int)) -> LuaPure "host.f" Int
+stateOptional :: (Int -> acc -> acc) -> acc -> Maybe acc -> LuaPure "host.f" acc
+echo :: [Maybe (Maybe Int)] -> LuaPure "host.f" [Maybe (Maybe Int)]
+
+main :: IO ()
+main = pure ()
+"#;
+    let err = expect_compile_error(imports, &[], &[
+        "FFI import 'argOptional': argument 1 has type 'Maybe (Maybe Int)', which cannot cross out to Lua from mata-ll (an argument to the host) — the type 'Maybe (Maybe Int)' has a payload of type 'Maybe Int', whose Lua form can be nil, and `Just` of such a payload would reach Lua as nil, the value `Nothing` is.",
+        "in FFI declaration of 'argOptional'",
+        "an absent optional and a present one whose payload is nil",
+        "Flatten the type to one level (`Maybe a` for `Maybe (Maybe a)`",
+        "a host nil is read as `Nothing` and any other value as `Just`",
+        "FFI import 'argOptionalUnit': argument 2 has type 'Maybe ()'",
+        "the type 'Maybe ()' has a payload of type '()', whose Lua form can be nil",
+        "FFI import 'argOptionalAny': argument 1 has type 'Maybe Any'",
+        "the type 'Maybe Any' has a payload of type 'Any', whose Lua form can be nil",
+        "FFI import 'argOptionalNewtype': argument 1 has type 'Maybe Opt'",
+        "the type 'Maybe Opt' has a payload of type 'Opt', whose Lua form can be nil",
+        "FFI import 'argInList': argument 1 has type '[Maybe (Maybe Int)]'",
+        "the type 'Maybe (Maybe Int)' (inside '[Maybe (Maybe Int)]') has a payload of type 'Maybe Int'",
+        "FFI import 'argInTuple': argument 1 has type '(Maybe (Maybe Int), Int)'",
+        "FFI import 'argInRecord': argument 1 has type 'Rec'",
+        "the type 'Maybe (Maybe Int)' (inside 'Rec') has a payload of type 'Maybe Int'",
+        "FFI import 'argInMap': argument 1 has type 'HashMap String [Maybe ()]'",
+        "the type 'Maybe ()' (inside 'HashMap String [Maybe ()]') has a payload of type '()'",
+        "FFI import 'argRecursive': argument 1 has type 'Chain'",
+        "the type 'Maybe Chain' (inside 'Chain') has a payload of type 'Chain', whose Lua form can be nil",
+        "FFI import 'argMethod': argument 3 has type 'Maybe (Maybe Int)'",
+        "FFI import 'callbackResult': argument 1 (the callback result) has type 'Int -> Maybe (Maybe Int)'",
+        "FFI import 'stateOptional': argument 3 has type 'Maybe a'",
+        "the type 'Maybe a' has a payload of type 'a', whose Lua form can be nil",
+        "FFI import 'echo': argument 1 has type '[Maybe (Maybe Int)]'",
+    ]);
+    assert!(!err.contains("FFI import 'echo': the result"),
+        "the inward half of an echo must not be reported, got: {}", err);
+
+    let exports = r#"
+export deep :: Int -> Maybe (Maybe Int)
+deep n = Just (Just n)
+
+export deepAction :: IO [Maybe ()]
+deepAction = pure [Just ()]
+
+export deepValue :: (Int, Maybe Any)
+deepValue = (1, Nothing)
+
+export toHost :: (Maybe (Maybe Int) -> LuaIO s Int) -> LuaIO s Int
+toHost f = f (Just Nothing)
+
+main :: IO ()
+main = pure ()
+"#;
+    expect_compile_error(exports, &[], &[
+        "Export 'deep': the result has type 'Maybe (Maybe Int)', which cannot cross out to Lua from mata-ll (result direction) — the type 'Maybe (Maybe Int)' has a payload of type 'Maybe Int', whose Lua form can be nil, and `Just` of such a payload would reach Lua as nil, the value `Nothing` is.",
+        "in export declaration of 'deep'",
+        "Export 'deepAction': the result has type 'IO [Maybe ()]'",
+        "the type 'Maybe ()' (inside 'IO [Maybe ()]') has a payload of type '()'",
+        "Export 'deepValue': the result has type '(Int, Maybe Any)'",
+        "the type 'Maybe Any' (inside '(Int, Maybe Any)') has a payload of type 'Any'",
+        "Export 'toHost': argument 1 (a callback argument) has type",
+        "which cannot cross out to Lua from mata-ll (result direction)",
+    ]);
+}
+
+// W89a: a type variable an import leaves to its uses is judged by the same
+// rule at each use, at the type the use picks — the declaration cannot know
+// it. A use that picks a type with a nil form for a map value or a `Maybe`
+// payload going out is rejected at the call; a use of the same import at a
+// type without one compiles.
+#[test]
+fn ffi_nil_slot_is_rejected_at_the_use_of_a_polymorphic_import() {
+    let at_map = r#"
+put :: HashMap String row -> (row -> acc -> acc) -> acc -> LuaPure "host.put" acc
+
+main :: IO ()
+main = putStrLn (show (put (hmFromList [("a", Just 1)]) (\r acc -> acc + length [r :: Maybe Int]) 0))
+"#;
+    expect_compile_error(at_map, &[], &[
+        "FFI import 'put': argument 1 has type 'HashMap String (Maybe Int)', which cannot cross out to Lua from mata-ll (an argument to the host) — the map type 'HashMap String (Maybe Int)' has values of type 'Maybe Int', whose Lua form can be nil",
+        "in a use of the FFI import 'put'",
+        "a type variable of an FFI import stands for the type each call picks",
+    ]);
+    let at_payload = r#"
+each :: [Maybe row] -> (row -> acc -> acc) -> acc -> LuaPure "host.each" acc
+
+main :: IO ()
+main = putStrLn (show (each [Just ()] (\r acc -> acc + length [r :: ()]) 0))
+"#;
+    expect_compile_error(at_payload, &[], &[
+        "FFI import 'each': argument 1 has type '[Maybe ()]'",
+        "the type 'Maybe ()' (inside '[Maybe ()]') has a payload of type '()', whose Lua form can be nil",
+        "in a use of the FFI import 'each'",
+    ]);
+    let accepted = r#"
+put :: HashMap String row -> (row -> acc -> acc) -> acc -> LuaPure "host.put" acc
+each :: [Maybe row] -> (row -> acc -> acc) -> acc -> LuaPure "host.each" acc
+
+main :: IO ()
+main = do
+    putStrLn (show (put (hmFromList [("a", [1])]) (\r acc -> acc + length (r :: [Int])) 0))
+    putStrLn (show (each [Just 2, Nothing] (\r acc -> acc + (r :: Int)) 0))
+"#;
+    if let Err(e) = compile(accepted, Path::new("."), &[]) {
+        panic!("a use at a type whose Lua form is never nil must compile, got: {}", e);
+    }
+}
+
+// W89a: what stays accepted. INWARD, the rejected types have a form: a host
+// table has no nil entry and a host nil is `Nothing`, so no host value is
+// lost or read two ways (import results under every call form, a constant,
+// a mata-ll callback's argument, an export's argument, a host callback's
+// result). OUTWARD, a nil-formed value keeps its place in a list (the array
+// carries its length), a tuple slot, a record field, as a direct argument
+// and as an optional one; and the threaded state crosses raw whatever type
+// it is used at.
+#[test]
+fn ffi_nil_slot_types_are_accepted_inward_and_in_slots_that_hold_a_nil() {
+    let inward = r#"
+newtype Host = Host LuaUserData
+
+resMap :: Host -> LuaPure ":f" (HashMap String (Maybe Int))
+resUnitMap :: Host -> LuaIO ":f" (HashMap String ())
+resAnyMap :: Host -> LuaCatch ":f" (Either String (HashMap String Any))
+resDeep :: Host -> LuaTry ":f" (Either String (Maybe (Maybe Int)))
+resSteps :: Host -> LuaIterator ":f" [Maybe ()]
+resIOCatch :: Host -> LuaIOCatch ":f" (Either String [Maybe (Maybe Int)])
+constMap :: LuaPure "host.table" (HashMap String (Maybe Int))
+callbackArg :: Host -> (HashMap String (Maybe Int) -> Maybe (Maybe Int) -> Int) -> LuaPure ":f" Int
+eachRow :: Host -> (row -> acc -> acc) -> acc -> LuaPure ":each" acc
+
+export takes :: HashMap String (Maybe Int) -> Maybe (Maybe Int) -> Maybe () -> Int
+takes m _ _ = hmSize m
+
+export fromHost :: (Int -> LuaIO s (HashMap String ())) -> (Int -> LuaIO s (Maybe Any)) -> LuaIO s Int
+fromHost f _ = do
+    m <- f 1
+    pure (hmSize m)
+
+main :: IO ()
+main = do
+    let h = Host (error "no host")
+    putStrLn (show (eachRow h (\r acc -> acc + length [r :: Maybe (Maybe Int)]) 0))
+    putStrLn (show (eachRow h (\r acc -> acc + hmSize (r :: HashMap String ())) 0))
+"#;
+    if let Err(e) = compile(inward, Path::new("."), &[]) {
+        panic!("a nil-slot type whose values only arrive from Lua must compile, got: {}", e);
+    }
+    let outward_slots = r#"
+newtype Host = Host LuaUserData
+newtype Opt = Opt (Maybe Int)
+
+data Rec = Rec { rOpt as "opt" :: Maybe Int, rNew as "new" :: Opt, rUnit as "unit" :: (), rAny as "any" :: Any }
+    deriving (LuaDict)
+
+list :: Host -> [Maybe Int] -> [()] -> [Any] -> [Opt] -> LuaPure ":f" Int
+tuple :: Host -> (Maybe Int, (), Any, Opt) -> LuaPure ":f" Int
+record :: Host -> Rec -> HashMap String Rec -> Maybe Rec -> LuaPure ":f" Int
+direct :: Host -> () -> Any -> Maybe Int -> Opt -> LuaPure ":f" Int
+mapOf :: Host -> HashMap String [Maybe Int] -> HashMap String (Maybe Int, ()) -> LuaPure ":f" Int
+payloadOf :: Host -> Maybe [Maybe Int] -> Maybe (Maybe Int, ()) -> LuaPure ":f" Int
+fold :: Host -> (Int -> acc -> acc) -> acc -> LuaPure ":fold" acc
+
+export out :: Int -> ([Maybe Int], (Maybe Int, ()), Rec, HashMap String [Any], Maybe [()])
+out n = ([Just n, Nothing], (Nothing, ()), Rec Nothing (Opt Nothing) () AnyNull, hmFromList [("a", [AnyNull])], Just [()])
+
+main :: IO ()
+main = do
+    let h = Host (error "no host")
+    putStrLn (show (fold h (\_ acc -> acc) (Just (Nothing :: Maybe Int))))
+    putStrLn (show (hmSize (fold h (\_ acc -> acc) (hmFromList [("a", Nothing :: Maybe Int)]))))
+"#;
+    if let Err(e) = compile(outward_slots, Path::new("."), &[]) {
+        panic!("a nil-formed value in a list, a tuple slot, a record field or as an argument must compile, got: {}", e);
+    }
+}
+
+
 // W86 (review Q68, Q65): a type whose expansion never returns to itself has
 // no finite boundary description and is rejected at the declaration; a map
 // key that is not a scalar (or a newtype over one) is rejected with the

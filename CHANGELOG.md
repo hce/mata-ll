@@ -254,11 +254,11 @@ API of the `mllc` library crate.)
   - **U12** `[Just 1, Nothing]` came back `[Just 1]`, a map entry holding
     `Nothing` vanished, `Just Nothing` came back `Nothing`. A list whose
     elements can be nil for the host now carries its length in the field
-    `n` and round-trips every element; a nil-formed map value or `Maybe`
-    payload, which no Lua table can hold, is refused by the marshaller
-    with an error naming the type and the key instead of being dropped.
-    The types stay accepted: coming in they lose nothing, and going out
-    every other value crosses.
+    `n` and round-trips every element; a type with a nil-formed map
+    value or `Maybe` payload, which no Lua table can hold, is rejected
+    at the declaration where its values go out (see the Changed entry;
+    a first version of this fix refused the VALUE in the marshaller).
+    Coming in the types stay accepted: there they lose nothing.
   - **U11** an `IO` action was accepted as an import's argument, as a
     list element and under another action, and reached the host as a
     closure. An action is accepted as the result of an export or of a
@@ -274,11 +274,11 @@ API of the `mllc` library crate.)
   Behaviour changes for programs that compiled before: an opaque host
   value returned by an export is the host's own object (it was deep-
   copied, losing identity and metatable); arrays of nil-formed elements
-  gain the field `n`; a host array with a hole, a cyclic host table at a
-  recursive type, a nil-formed map value or `Maybe` payload going out now
-  raise; an action outside an export's or callback's result, and a use
-  of a callback's type variable at a type without an FFI form, are
-  compile errors. The untyped runtime walkers (`__mll_to_lua`,
+  gain the field `n`; a host array with a hole and a cyclic host table
+  at a recursive type now raise; an action outside an export's or
+  callback's result, a use of a callback's type variable at a type
+  without an FFI form, and a type with a nil-formed map value or `Maybe`
+  payload going out, are compile errors. The untyped runtime walkers (`__mll_to_lua`,
   `__lua_to_mll`, `__mll_wrap_callback`) are gone. (Self-asserting case
   `ffi_boundary_forms` on both hosts; `ffi_nil_convention` updated where
   it pinned the lost values; `ffi_export_recursive_and_newtype_forms`
@@ -4011,6 +4011,68 @@ API of the `mllc` library crate.)
 
 ### Changed
 
+- **A type that would need a `nil` where a Lua table has no place for
+  one is rejected at the declaration, not refused by the marshaller at
+  run time** (breaking for a program that hands such a type to Lua;
+  review item U12, decided by the user on 2026-12-01). Two positions
+  cannot hold a `nil`: a map VALUE (assigning `nil` to a table key
+  removes the key) and a `Maybe` PAYLOAD (`Just` of a value that is
+  `nil` for Lua is `nil`, the value `Nothing` is). A signature whose
+  type puts a value there whose Lua form can be `nil` — `Maybe a`,
+  `()`, `Any`, a newtype over one of them, or the threaded state of a
+  fold — is now a compile error in every position whose values go OUT
+  to Lua: an import's argument (an optional parameter included), what a
+  mata-ll callback returns to the host, an export's result, an exported
+  value or action, and what an export passes to a host callback; at
+  every depth of the type and under every call form. For a type
+  variable an import leaves to its uses the rule is applied at each
+  use. So `HashMap String (Maybe Int)`, `HashMap k ()`, `HashMap k
+  Any`, `Maybe (Maybe a)`, `Maybe ()` and `Maybe Any` no longer compile
+  there:
+
+  ```
+  FFI import 'put': argument 2 has type 'HashMap String (Maybe Int)',
+  which cannot cross out to Lua from mata-ll (an argument to the host) —
+  the map type 'HashMap String (Maybe Int)' has values of type 'Maybe
+  Int', whose Lua form can be nil, and a Lua table cannot hold nil as a
+  value: an entry with such a value would be lost.
+  ```
+
+  Before, such a signature compiled, values that happened to have a
+  host form crossed, and the marshaller raised `a value of type … cannot
+  cross to Lua` when an entry holding `Nothing` or a `Just Nothing`
+  arrived — a failure that depended on the data. To rewrite: for a map,
+  declare a list of pairs (`[(k, Maybe a)]`: a list keeps a `nil`
+  element, its array carries its length in `n`), a map to a `LuaDict`
+  record with a `Maybe` field, a map to a list, `HashMap k a` with the
+  absent entries left out, or `HashMap k Bool` / the list of keys for a
+  set; for a nested optional, one `Maybe` level, a default value, or a
+  `LuaDict` record with a `Maybe` field or an explicit tag as the
+  payload. INWARD the same types stay accepted — an import's result, a
+  constant, an iterator step, an argument of a mata-ll callback, an
+  export's argument, a host callback's result: a host table has no
+  `nil` entry, so every value of a `HashMap k (Maybe a)` arrives as a
+  `Just` (and `HashMap k ()` is the table's key set), and at `Maybe
+  (Maybe a)` a host `nil` is `Nothing` and any other value `Just (Just
+  x)`; no host value is lost or read two ways. A signature that echoes
+  such a type is rejected for its outward half. A list element, a tuple
+  slot, a record field and a direct argument keep a `nil`-formed value
+  as before. Mechanism: `boundary::Cx::form` asks `nil_form` of the
+  slot's type in the outward direction and returns `Why::NilMapValue` /
+  `Why::NilPayload`; the declaration check and the use check report it
+  with the map or `Maybe` type, the slot's type, the reason and the
+  rewrites; the form's `nil_value` / `nil_payload` flags, the `x` field
+  of the `maybe`, `just` and `hashmap` descriptors and the marshaller's
+  two refusals (`__mll_ffi_just_nil` and the map arm's error) are gone,
+  being unreachable. A module that marshals anything is a little smaller
+  for it: the refusals' message text had named `Just`, `map` and
+  `__mll_ffi_describe`, which kept those runtime definitions in the
+  output of programs that never use them. (The outward and echo cells
+  of `cases/ffi_nil_convention.mll` and `cases/ffi_boundary_forms.mll`
+  that pinned the run-time refusal are compile-error tests,
+  `ffi_nil_slot_*` in compile_errors.rs; the cases gained the rewrites
+  and the inward cells.)
+
 - **An `STArray` cannot be grown by writing past its end, and a read
   past its end raises** (breaking for a program that relied on either).
   `writeSTArray arr i x` with `i` outside `0 .. n-1` used to store into
@@ -4031,8 +4093,9 @@ API of the `mllc` library crate.)
   A host that tested `m[k] == nil` to mean "no items" now finds an empty
   table there (`next(m[k]) == nil`, `#m[k] == 0`), as it already did for
   an empty list in a record field, a tuple or another list; a host that
-  iterates the values with `ipairs` needs no change. `Nothing`, `()` and
-  `AnyNull` values still leave their key absent. In the other direction
+  iterates the values with `ipairs` needs no change. A map whose value
+  type is `nil` for Lua at some value (`Maybe a`, `()`, `Any`) is no
+  longer handed out at all (see the entry above). In the other direction
   a host array declared `[Any]` or `[()]` with a `nil` between two
   values is now read to its largest index, as `[Maybe a]` was; it used
   to end wherever `#` put the border.

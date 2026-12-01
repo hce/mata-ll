@@ -38,12 +38,21 @@
 //!     about the type it is instantiated at reaches the boundary;
 //!   * a value whose host form is `nil` keeps its place as a list element
 //!     in both directions, the array carrying its length in the field `n`
-//!     (`packed`). As a map value or a `Maybe` payload it has no host form
-//!     at all — a Lua table has no slot for a `nil`, and `Just` of it would
-//!     be `Nothing`'s `nil` — so the form records that the type can produce
-//!     such a value (`nil_value`, `nil_payload`) and the marshaller refuses
-//!     the VALUE when one arrives there, naming the type: every value that
-//!     crosses comes back as itself, and none is dropped on the way;
+//!     (`packed`); in a tuple slot and a record field it is the absent slot
+//!     or key, which the decoder — who knows the arity and the field names
+//!     from the type — reads back as the same value;
+//!   * a MAP VALUE and a `Maybe` PAYLOAD are the two positions that cannot
+//!     hold a `nil`: a Lua table has no entry for a key assigned `nil`, and
+//!     `Just` of a value that is `nil` for the host is `Nothing`'s `nil`. A
+//!     type that puts a value whose host form can be `nil` there has NO
+//!     FORM going OUT ([`Why::NilMapValue`], [`Why::NilPayload`]): the
+//!     conversion would lose an entry or turn one value into another, and
+//!     which values do so is not known before run time. Coming IN the same
+//!     type has a form: the conversion is a function of the host value, a
+//!     host table has no `nil` entry to lose, and a host `nil` is `Nothing`
+//!     — the type merely has values (`Just Nothing`, a `Nothing` entry) the
+//!     host can never send. So the question is asked per direction, and
+//!     every value of an accepted type that crosses comes back as itself;
 //!   * an action, a function anywhere but a direct argument, a type
 //!     variable that is not the state, a plain `data` type and a handle
 //!     without a Lua representation have no form.
@@ -154,12 +163,13 @@ pub enum Kind {
     /// array carries its length in `n` instead of relying on `#`.
     List { elem: Box<Form>, packed: bool },
     Tuple(Vec<Form>),
-    /// `nil_payload`: the payload's host form can be `nil`, so a `Just` of
-    /// such a payload has no host form of its own (it would be `Nothing`'s).
-    Maybe { payload: Box<Form>, nil_payload: bool },
-    /// `nil_value`: the value's host form can be `nil`, so an entry holding
-    /// such a value has none (a Lua table holds no `nil`).
-    Map { key: Scalar, value: Box<Form>, nil_value: bool },
+    /// `nil`, or the payload's form. Going out, the payload's host form is
+    /// never `nil` (`Why::NilPayload`), so `nil` is `Nothing` and nothing
+    /// else.
+    Maybe { payload: Box<Form> },
+    /// A keyed table. Going out, the value's host form is never `nil`
+    /// (`Why::NilMapValue`), so every entry has its key in the table.
+    Map { key: Scalar, value: Box<Form> },
     Record { name: String, fields: Vec<(String, Form)> },
     Any,
     /// A recursive named type (a record, or a newtype, that contains
@@ -194,6 +204,14 @@ pub enum Why {
     CallbackNotLuaIO,
     /// A type variable of an import that a use left undetermined.
     Undetermined,
+    /// Going out: a `HashMap` (the culprit) whose value type can be `nil`
+    /// for the host. A Lua table cannot hold `nil` as a value, so an entry
+    /// with such a value would be missing from the host's table.
+    NilMapValue,
+    /// Going out: a `Maybe` (the culprit) whose payload type can be `nil`
+    /// for the host. `Just` of such a payload would be `nil`, the host
+    /// value `Nothing` is.
+    NilPayload,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -403,18 +421,19 @@ impl<'a> Cx<'a> {
                         };
                         let Some(key) = key else { return Err(no(Why::MapKey)) };
                         let value = self.go(args[1], dir, stack)?;
-                        Ok(mk(Kind::Map {
-                            key,
-                            value: Box::new(value),
-                            nil_value: self.nil_form(args[1]),
-                        }))
+                        // The value's own faults first (the innermost
+                        // position is the one to rewrite), then the slot.
+                        if dir == Dir::Out && self.nil_form(args[1]) {
+                            return Err(no(Why::NilMapValue));
+                        }
+                        Ok(mk(Kind::Map { key, value: Box::new(value) }))
                     }
                     "Maybe" if args.len() == 1 => {
                         let payload = self.go(args[0], dir, stack)?;
-                        Ok(mk(Kind::Maybe {
-                            payload: Box::new(payload),
-                            nil_payload: self.nil_form(args[0]),
-                        }))
+                        if dir == Dir::Out && self.nil_form(args[0]) {
+                            return Err(no(Why::NilPayload));
+                        }
+                        Ok(mk(Kind::Maybe { payload: Box::new(payload) }))
                     }
                     "Any" => Ok(mk(Kind::Any)),
                     _ => match self.env.defs.get(name) {
@@ -484,7 +503,17 @@ impl<'a> Cx<'a> {
     /// Whether a value of `ty` can be `nil` on the host side: `()`, a
     /// `Maybe`, an `Any`, the threaded state (which may be any of them), and
     /// a newtype over one of these. Every other type's host form is a
-    /// string, a number, a boolean, a table or a host object.
+    /// string, a number, a boolean, a table or a host object. A variable
+    /// that each use instantiates answers no here and is asked again, as
+    /// the type it stands for, at every use.
+    ///
+    /// The answer decides the three container positions where a `nil`
+    /// matters: a list element (the array then carries its length, `packed`)
+    /// and, going out, a map value and a `Maybe` payload (no form:
+    /// `Why::NilMapValue`, `Why::NilPayload`). A tuple slot and a record
+    /// field need no answer: their decoder reads slot i of n and the key of
+    /// a declared field, so an absent one is unambiguously the `nil` value
+    /// of that position's type.
     pub fn nil_form(&self, ty: &Ty) -> bool {
         self.nil_form_at(ty, 0)
     }

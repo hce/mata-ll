@@ -22,9 +22,16 @@
 --                 host: the identity in every cell
 -- No value is lost on the way (review U12): a value whose host form is nil
 -- keeps its place as a list element, trailing ones included (the array
--- says its length in `n`), and where a Lua table has no slot for a nil —
--- a map value, a Maybe payload — the value is `refused` by the marshaller
--- instead of dropped. The host is a chunk compiled with the standard `load`;
+-- says its length in `n`), in a tuple slot and in a record field. Where a
+-- nil cannot stand — a map value, a Maybe payload — a type that would put
+-- one there has no outward form and its signature is a compile error
+-- (pinned in run_mll/compile_errors.rs); the cells here are the types to
+-- write instead (a list of pairs, a Maybe of a record with a Maybe field),
+-- which keep every entry, and the inward direction of the rejected types,
+-- which stays accepted: a host table has no nil entry, so every value of
+-- HashMap k (Maybe a) arrives a Just and HashMap k () is the table's key
+-- set, and at Maybe (Maybe a) a host nil is Nothing and a value Just (Just
+-- x). The host is a chunk compiled with the standard `load`;
 -- its functions are called as methods of the table it returns. Not
 -- GHC-twinnable (FFI declarations), so the case asserts its own output on
 -- both hosts.
@@ -35,6 +42,10 @@ data Rec = Rec
     { rItems as "items" :: [Int]
     , rJust as "just" :: Maybe [Int]
     , rNone as "none" :: Maybe [Int]
+    } deriving (Show, LuaDict)
+
+data Box = Box
+    { bVal as "val" :: Maybe Int
     } deriving (Show, LuaDict)
 
 data All = All
@@ -60,7 +71,8 @@ formMaybes :: Host -> (Maybe [Int], Maybe [Int]) -> LuaPure ":form" String
 formRec :: Host -> Rec -> LuaPure ":form" String
 formMap :: Host -> HashMap String [Int] -> LuaPure ":form" String
 formDeep :: Host -> HashMap Int [[Int]] -> LuaPure ":form" String
-formMapMaybe :: Host -> HashMap String (Maybe [Int]) -> LuaPure ":form" String
+formPairsMaybe :: Host -> [(String, Maybe [Int])] -> LuaPure ":form" String
+formMapBox :: Host -> HashMap String Box -> LuaPure ":form" String
 formMaps :: Host -> HashMap String (HashMap String Int) -> LuaPure ":form" String
 formEmptyMap :: Host -> HashMap String Int -> LuaPure ":form" String
 formRows :: Host -> [HashMap String [Int]] -> LuaPure ":form" String
@@ -68,8 +80,7 @@ formAll :: Host -> All -> LuaPure ":form" String
 formHoles :: Host -> [Maybe Int] -> LuaPure ":form" String
 formAnys :: Host -> [Any] -> LuaPure ":form" String
 formUnits :: Host -> [()] -> LuaPure ":form" String
-formUnitMap :: Host -> HashMap String () -> LuaPure ":form" String
-formNestedMaybe :: Host -> (Maybe (Maybe Int), Maybe (Maybe Int)) -> LuaPure ":form" String
+formBoxes :: Host -> (Maybe Box, Maybe Box) -> LuaPure ":form" String
 
 argsOptional :: Host -> Maybe [Int] -> LuaPure ":args" String
 argsUnit :: Host -> () -> LuaPure ":args" String
@@ -90,6 +101,9 @@ makeAll :: Host -> String -> LuaPure ":make" All
 makeAnys :: Host -> String -> LuaPure ":make" [Any]
 makeHoles :: Host -> String -> LuaPure ":make" [Maybe Int]
 makeUnits :: Host -> String -> LuaPure ":make" [()]
+makeMapMaybe :: Host -> String -> LuaPure ":make" (HashMap String (Maybe [Int]))
+makeUnitMap :: Host -> String -> LuaPure ":make" (HashMap String ())
+makeNestedMaybe :: Host -> String -> LuaPure ":make" (Maybe (Maybe Int))
 makeMapIO :: Host -> String -> LuaIO ":make" (HashMap String [Int])
 makeMapCatch :: Host -> String -> LuaCatch ":make" (Either String (HashMap String [Int]))
 makeMapTry :: Host -> String -> LuaTry ":make" (Either String (HashMap String [Int]))
@@ -103,6 +117,8 @@ stepMaps :: Host -> String -> LuaIterator ":steps" [HashMap String [Int]]
 withList :: Host -> ([Int] -> String) -> String -> LuaPure ":callWith" String
 withMap :: Host -> (HashMap String [Int] -> String) -> String -> LuaPure ":callWith" String
 withAll :: Host -> (All -> String) -> String -> LuaPure ":callWith" String
+withMapMaybe :: Host -> (HashMap String (Maybe [Int]) -> String) -> String -> LuaPure ":callWith" String
+withNestedMaybe :: Host -> (Maybe (Maybe Int) -> String) -> String -> LuaPure ":callWith" String
 
 echoList :: Host -> [Int] -> LuaPure ":echo" [Int]
 echoNested :: Host -> [[Int]] -> LuaPure ":echo" [[Int]]
@@ -111,15 +127,15 @@ echoMaybes :: Host -> [(Maybe [Int], Maybe [Int])] -> LuaPure ":echo" [(Maybe [I
 echoRec :: Host -> Rec -> LuaPure ":echo" Rec
 echoMap :: Host -> HashMap String [Int] -> LuaPure ":echo" (HashMap String [Int])
 echoDeep :: Host -> HashMap Int [[Int]] -> LuaPure ":echo" (HashMap Int [[Int]])
-echoMapMaybe :: Host -> HashMap String (Maybe [Int]) -> LuaPure ":echo" (HashMap String (Maybe [Int]))
+echoPairsMaybe :: Host -> [(String, Maybe [Int])] -> LuaPure ":echo" [(String, Maybe [Int])]
+echoMapBox :: Host -> HashMap String Box -> LuaPure ":echo" (HashMap String Box)
 echoMaps :: Host -> HashMap String (HashMap String Int) -> LuaPure ":echo" (HashMap String (HashMap String Int))
 echoEmptyMap :: Host -> HashMap String Int -> LuaPure ":echo" (HashMap String Int)
 echoAll :: Host -> All -> LuaPure ":echo" All
 echoHoles :: Host -> [Maybe Int] -> LuaPure ":echo" [Maybe Int]
 echoAnys :: Host -> [Any] -> LuaPure ":echo" [Any]
 echoUnits :: Host -> [()] -> LuaPure ":echo" [()]
-echoUnitMap :: Host -> HashMap String () -> LuaPure ":echo" (HashMap String ())
-echoNestedMaybe :: Host -> [(Maybe (Maybe Int), Maybe (Maybe Int))] -> LuaPure ":echo" [(Maybe (Maybe Int), Maybe (Maybe Int))]
+echoBoxes :: Host -> [(Maybe Box, Maybe Box)] -> LuaPure ":echo" [(Maybe Box, Maybe Box)]
 echoOptional :: Host -> Maybe [Int] -> LuaPure ":echo" (Maybe [Int])
 echoMapIO :: Host -> HashMap String [Int] -> LuaIO ":echo" (HashMap String [Int])
 
@@ -245,9 +261,8 @@ main = do
     check "out/arg map value: only []" (formMap host (hmFromList [("empty", [])])) "{empty={}}"
     check "out/arg map value: a computed []" (formMap host (hmFromList [("none", filter (\k -> k > one) [one])])) "{none={}}"
     check "out/arg map value: [[]] and [] under Int keys" (formDeep host (hmFromList [(1, [[]]), (2, [])])) "{1={1={}},2={}}"
-    check "out/arg map value: Just [] present" (formMapMaybe host (hmFromList [("just", Just [])])) "{just={}}"
-    nilEntry <- try (putStrLn (formMapMaybe host (hmFromList [("just", Just []), ("none", Nothing)])))
-    check "out/arg map value: a Nothing entry is refused" (mentions "the entry at key the string \"none\" holds a value whose Lua form is nil" "refused" nilEntry) "refused"
+    check "out/arg pairs for a map of Maybe: Just [] and Nothing" (formPairsMaybe host [("just", Just []), ("none", Nothing)]) "{1={1=just,2={}},2={1=none}}"
+    check "out/arg map to a record with a Maybe field" (formMapBox host (hmFromList [("just", Box (Just one)), ("none", Box Nothing)])) "{just={val=1},none={}}"
     check "out/arg map value: empty map" (formMaps host (hmFromList [("empty", hmFromList []), ("full", hmFromList [("k", one)])])) "{empty={},full={k=1}}"
     check "out/arg top-level: empty map" (formEmptyMap host (hmFromList [])) "{}"
     check "out/arg list element: maps" (formRows host [hmFromList [("empty", [])], hmFromList []]) "{1={empty={}},2={}}"
@@ -255,11 +270,8 @@ main = do
     check "out/arg nil form: interior and trailing Nothing" (formHoles host [Just one, Nothing, Just 3, Nothing]) "{1=1,3=3,n=4}"
     check "out/arg nil form: interior and trailing AnyNull" (formAnys host [AnyInt one, AnyNull, AnyString "s", AnyNull]) "{1=1,3=s,n=4}"
     check "out/arg nil form: [(),()]" (formUnits host [(), ()]) "{n=2}"
-    unitEntry <- try (putStrLn (formUnitMap host (hmFromList [("a", ())])))
-    check "out/arg nil form: a map entry holding () is refused" (mentions "a value of type HashMap String () cannot cross to Lua" "refused" unitEntry) "refused"
-    check "out/arg nil form: (Nothing,Just (Just 1))" (formNestedMaybe host (Nothing, Just (Just one))) "{2=1}"
-    justNothing <- try (putStrLn (formNestedMaybe host (Just Nothing, Just (Just one))))
-    check "out/arg nil form: Just Nothing is refused" (mentions "a value of type Maybe (Maybe Int) cannot cross to Lua" "refused" justNothing) "refused"
+    check "out/arg Maybe of a record: (Nothing,Just (Box (Just 1)))" (formBoxes host (Nothing, Just (Box (Just one)))) "{2={val=1}}"
+    check "out/arg Maybe of a record: (Just (Box Nothing),Nothing)" (formBoxes host (Just (Box Nothing), Nothing)) "{1={}}"
     check "out/arg nil form: ()" (argsUnit host ()) "1:nil"
 
     check "out/optional Just []" (argsOptional host (Just [])) "1:{}"
@@ -287,6 +299,10 @@ main = do
     check "in/result interior nil at [Maybe Int]" (show (makeHoles host sparse)) "[Just 1,Nothing,Just 3]"
     check "in/result interior nil at [Any]" (show (map showAny (makeAnys host sparse))) "[\"i:1\",\"null\",\"i:3\"]"
     check "in/result interior nil at [()]" (show (length (makeUnits host sparse))) "3"
+    check "in/result map of Maybe: every value a Just" (show (hmToList (makeMapMaybe host "{just={},full={1}}"))) "[(\"full\",Just [1]),(\"just\",Just [])]"
+    check "in/result map of (): the table's keys" (show (map fst (hmToList (makeUnitMap host "{a=true,b=1}")))) "[\"a\",\"b\"]"
+    check "in/result nil at Maybe (Maybe Int)" (show (makeNestedMaybe host "nil")) "Nothing"
+    check "in/result 5 at Maybe (Maybe Int)" (show (makeNestedMaybe host "5")) "Just (Just 5)"
     viaIO <- makeMapIO host "{empty={}}"
     check "in/result map value {} under LuaIO" (showMap viaIO) "[(\"empty\",[])]"
     check "in/result map value {} under LuaCatch" (showMap (right (makeMapCatch host "{empty={}}"))) "[(\"empty\",[])]"
@@ -311,6 +327,8 @@ main = do
     check "in/callback {} at [Int]" (withList host show "{}") "[]"
     check "in/callback map value {}" (withMap host showMap "{empty={},full={1,1}}") "[(\"empty\",[]),(\"full\",[1,1])]"
     check "in/callback every arm at once" (withAll host showAll everythingSource) everythingShown
+    check "in/callback map of Maybe: every value a Just" (withMapMaybe host (\m -> show (hmToList m)) "{just={}}") "[(\"just\",Just [])]"
+    check "in/callback nil and 5 at Maybe (Maybe Int)" (withNestedMaybe host show "nil" <> withNestedMaybe host show "5") "NothingJust (Just 5)"
 
     check "echo []" (show (echoList host [])) "[]"
     check "echo [[],[1],[]]" (show (echoNested host [[], [one], []])) "[[],[1],[]]"
@@ -332,11 +350,6 @@ main = do
     check "echo interior and trailing Nothing" (show (echoHoles host [Just one, Nothing, Just 3, Nothing])) "[Just 1,Nothing,Just 3,Nothing]"
     check "echo interior and trailing AnyNull" (show (map showAny (echoAnys host [AnyInt one, AnyNull, AnyString "s", AnyNull]))) "[\"i:1\",\"null\",\"s:s\",\"null\"]"
     check "echo [(),()]" (show (length (echoUnits host [(), ()]))) "2"
-    echoUnitEntry <- try (putStrLn (show (hmSize (echoUnitMap host (hmFromList [("a", ())])))))
-    check "echo map value () is refused" (mentions "a value of type HashMap String () cannot cross to Lua" "refused" echoUnitEntry) "refused"
-    check "echo map value Just []" (show (hmToList (echoMapMaybe host (hmFromList [("just", Just [])])))) "[(\"just\",Just [])]"
-    echoNilEntry <- try (putStrLn (show (hmToList (echoMapMaybe host (hmFromList [("just", Just []), ("none", Nothing)])))))
-    check "echo map value Nothing is refused" (mentions "the entry at key the string \"none\" holds a value whose Lua form is nil" "refused" echoNilEntry) "refused"
-    check "echo (Nothing,Just (Just 1))" (show (echoNestedMaybe host [(Nothing, Just (Just one))])) "[(Nothing,Just (Just 1))]"
-    echoJustNothing <- try (putStrLn (show (echoNestedMaybe host [(Just Nothing, Just (Just one))])))
-    check "echo Just Nothing is refused" (mentions "a value of type Maybe (Maybe Int) cannot cross to Lua" "refused" echoJustNothing) "refused"
+    check "echo pairs for a map of Maybe keep the Nothing entry" (show (echoPairsMaybe host [("just", Just []), ("none", Nothing)])) "[(\"just\",Just []),(\"none\",Nothing)]"
+    check "echo map to a record with a Maybe field keeps the entry" (show (hmToList (echoMapBox host (hmFromList [("just", Box (Just one)), ("none", Box Nothing)])))) "[(\"just\",Box {bVal = Just 1}),(\"none\",Box {bVal = Nothing})]"
+    check "echo Maybe of a record: the inner absence survives" (show (echoBoxes host [(Just (Box Nothing), Nothing), (Nothing, Just (Box (Just one)))])) "[(Just (Box {bVal = Nothing}),Nothing),(Nothing,Just (Box {bVal = Just 1}))]"

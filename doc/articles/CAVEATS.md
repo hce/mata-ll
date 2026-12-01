@@ -694,19 +694,26 @@ exists without it:
   array with `#` or `ipairs` stops at the first `nil`, as with any Lua
   array holding one; a host that builds one may set `n`, and without it
   the list ends at the array's largest index;
-- as a **map value** it has none: handing out a map with such an entry
-  (`hmFromList [("k", Nothing)]`) RAISES at the boundary, naming the
-  type and the key. A map of `Maybe` values all of which are `Just`
-  crosses, and coming in from the host every value is a `Just`;
-- as a **`Maybe` payload** it has none: handing out `Just Nothing` (or
-  `Just ()`, `Just AnyNull`) RAISES; `Nothing` and `Just (Just x)`
-  cross, and a host `nil` coming in is `Nothing`.
+- as a **map value** it has none, so the TYPE is rejected where its
+  values go out to Lua: a signature that hands the host a `HashMap k
+  (Maybe a)`, a `HashMap k ()` or a `HashMap k Any` (an import's
+  argument, an export's result, what a mata-ll callback returns to the
+  host, what an export passes to a host callback) is a compile error at
+  the declaration, naming the map type and its value type. Coming in
+  from the host the same type is accepted: a host table has no `nil`
+  entry, so every value arrives as a `Just`;
+- as a **`Maybe` payload** it has none, so `Maybe (Maybe a)`, `Maybe
+  ()` and `Maybe Any` are rejected the same way where they go out
+  (`Just Nothing` would be `Nothing`'s `nil`), and accepted coming in,
+  where a host `nil` is `Nothing` and anything else `Just (Just x)`.
 
 A tuple slot, a record field and a call's argument or result keep such
-a value's place. Where the entry itself matters, give the value a host
-form that is not `nil`: a list instead of a `Maybe` as a map value, a
-`LuaDict` record with a `Maybe` field instead of a nested `Maybe`. No
-value is dropped silently in either direction. The SPEC's "`nil` at the
+a value's place. Give the value a host form that is not `nil`: a list
+of pairs or a list instead of a `Maybe` as a map value, a `LuaDict`
+record with a `Maybe` field instead of a nested `Maybe`, one `Maybe`
+level instead of two. No value is dropped silently in either direction,
+and none is refused at run time: a signature that compiles converts
+every value of its types. The SPEC's "`nil` at the
 FFI boundary: one convention" has the full table.
 
 ## A host array with a hole is not a list
