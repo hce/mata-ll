@@ -1771,6 +1771,53 @@ constant folding (§7) can then recognize them.
 If you ever see runtime `nil` where a method should be, suspect a missing
 specialization or a call site the rewrite didn't reach — start in `mono.rs`.
 
+### The order of generated definitions
+
+The module `run` returns lists the program's own functions first, in the
+order the checker gave them (source order, an imported module's before
+the importing one's), and after them every definition the pass generated
+(`generated`), in the order its generation FINISHED. What that order is:
+
+- The main walk takes the instance methods first, then the functions, each
+  list in order; inside a definition, a clause's body before its `where`
+  bindings, an expression's parts left to right. A copy is generated at
+  its first demand (`specialize_at`), and pushed once its own body has
+  been walked — so a copy its body demands precedes it.
+- The dictionary phase follows: the dictionary-passing bodies are
+  rewritten in the order of their names (`dict_fns.sort()`), which is
+  where dictionary forms and shape copies are generated; the call-site
+  pass runs over the functions in list order; the ground dictionaries are
+  decided in first-demand order (`dict_demands`). The copies regenerated
+  at a cap trip come in the order of their names (`trip_spec_cap`).
+
+Every step is a walk of the typed program or of a sorted list: no
+`HashMap`/`HashSet` is iterated on a path whose order reaches the module
+(each place that would have is sorted, and says so), and nothing of type
+inference's own state — the numbering of its variables, the order it
+solved constraints in — takes part. So the emitted text is a function of
+the program text, the same in every process; `emission_order.rs` compiles
+in five processes and compares.
+
+It is not a function of each definition alone. The order follows first
+demand, so swapping two use sites swaps the copies they demand, and a
+definition added elsewhere — a dead one too, since dead code is removed
+after this pass — moves a generated definition it is the first to demand.
+Both permute the emitted definitions and change none (measured over the
+test corpus with two dead definitions added to every file: of 838
+programs, 98 came out permuted, 13 differed in the source positions
+their messages carry, none in anything else). What the order can and
+cannot do to a program is §8's subject ("The order of the emitted
+definitions"). Three numberings in the emitted text follow the same
+order and move with it: a definition's `__mll_fn` slot (its position in
+the module), a lifted thunk body's `__mll_tkf` index (emission order),
+and the binder of a captured existential dictionary (`__exd<k>_<i>`,
+numbered by `ex_binder_counter` across the module so that no two
+binders meet when one body is inlined into another). A generated NAME
+(`count·IntTInt`) is a function of what it names — base and type — and
+never reaches the Lua; the one exception to "of what it names" is the
+`·_2` disambiguator `mangle_name` appends when two types' suffixes
+collide, which goes to the later-generated one.
+
 ---
 
 ## 5. Demand / strictness analysis (`demand.rs`)
@@ -2142,7 +2189,24 @@ finished tree), and `runtime.rs` + `runtime.lua` +
 `runtime_integer.lua` (the runtime prelude, emitted as an on-demand
 subset of the definitions the program references). Generated
 output is deterministic (guarded by the `codegen_is_deterministic`
-test).
+test, and across processes by `emission_order.rs`).
+
+**The order of the emitted definitions.** `module_stmts` emits the
+constructors (data definitions in order), the newtype constructors, the
+record accessors, the instance methods, then the functions in the
+module's order — the program's own, then the generated ones in the
+order §4 describes — with `main` last, then the entry point and the
+export table. Every one of these is an assignment to a slot of the one
+`__mll_fn` table (numbered in that same order before any body is
+emitted), so the order costs no Lua local and no definition is a
+forward-declared `local`. The order cannot make a program fail to
+load or change what it does: a slot is read at load only by a value
+binding emitted eagerly, and such a binding evaluates no reference to
+another definition (`expr_evaluates_global_ref`; anything that would
+is a thunk, forced at first use, after the whole chunk has run) — it
+may apply constructors, and those are assigned before every instance
+method and function. Every other read of a slot is inside a function
+or thunk body, which runs after the chunk has assigned them all.
 
 Responsibilities beyond the obvious translation:
 - **Laziness:** emits thunks for non-strict values; uses `demand_info` to skip

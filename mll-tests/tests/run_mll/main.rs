@@ -150,6 +150,7 @@ fn expect_compile_error_in(source: &str, dir: &Path, libs: &[&Path], needles: &[
 
 mod registration;
 mod codegen_shape;
+mod emission_order;
 mod compile_errors;
 mod ffi;
 mod runtime;

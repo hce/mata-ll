@@ -623,7 +623,27 @@ their passes \texttt{thunklift.rs}, \texttt{tailloop.rs}, \texttt{ioloop.rs},
 (the runtime prelude).
 Generated output is deterministic --- the same source compiles to
 byte-identical Lua, guarded by the \texttt{codegen\_is\_deterministic}
-test.
+test and, across processes, by \texttt{emission\_order.rs}.
+
+The definitions are emitted in a fixed order: constructors, newtype
+constructors, record accessors, instance methods, then the functions ---
+the program's own in source order, after them the definitions the
+monomorphizer generated (specialized copies, arrow-shape copies,
+structural implementations, dictionary forms) in the order their
+generation finished, which is the order its walk of the typed program
+first demands them: instance methods before functions, a clause's body
+before its \texttt{where} bindings, an expression left to right, a copy
+demanded by another copy's body before that copy --- and \texttt{main}
+last.  No hash table's iteration order and no state of type inference
+takes part.  The order is a property of the program text, not of each
+definition: swapping two use sites swaps the copies they demand, and a
+definition added elsewhere, dead or not, moves a generated definition it
+is the first to demand; both permute the emitted definitions and change
+none.  The order cannot break a program: every definition is an
+assignment to an \texttt{\_\_mll\_fn} slot, a slot is read at load
+only by an eagerly emitted value binding, and such a binding evaluates no
+reference to another definition (\texttt{expr\_evaluates\_global\_ref})
+--- it may apply constructors, which are assigned first.
 
 Key design decisions:
 \begin{itemize}[nosep]
