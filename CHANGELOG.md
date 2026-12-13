@@ -44,6 +44,50 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A class constraint the program wrote is a constraint the checker
+  has** (Q26, Q158). Two places dropped or refused a context GHC2021
+  accepts. A *signature's context at a compound type* was not a given:
+  `total :: Size (Pair a b) => Pair a b -> Int; total p = size p` was
+  "No instance for 'Size a'", because the wanted `Size (Pair a b)` was
+  reduced through the instance for `Pair` to `Size a` and `Size b`,
+  which the signature never promised; `shl :: Show [a] => a -> String;
+  shl x = show [x, x]` failed the same way. And a *class method's own
+  context* was carried only at one of the method's own variables: `eqm
+  :: Eq a => a -> a -> Bool` (the class variable; GHC's
+  ConstrainedClassMethods, in GHC2021) and `showIt :: Show (f a) => f a
+  -> String` (a compound type; FlexibleContexts) were rejected at the
+  class declaration. GHC accepts all of it: a context is a set of
+  givens at the types it is written at, a wanted is solved by a given
+  at exactly that type before any instance is tried, a caller owes the
+  context at the type it picks, and a method's context is given to each
+  instance's body at the instance's type. Now the givens at compound
+  types of the definition being checked are looked up first by the one
+  entailment step every solver walk goes through, so `Size (Pair a b)`
+  is solved by the given, `Size [Pair a b]` reduces through the list
+  instance to it, and `Size a` is still "could not deduce" — with a
+  note naming the context that does not cover it. A method's
+  constraints keep their structured argument; at `instance Key [a]` the
+  body of `eqm` is given `Eq [a]`, so a default `eqm x y = x == y`
+  needs no `Eq a` from the instance, and an instance at a type without
+  the class (`instance Key Blob`, no `Eq Blob`) is still an instance
+  whose other methods work. In the dictionary-passing world a compound
+  given is one dictionary parameter found by its type, and it stands
+  for that type alone: under `Size [a] =>` the polymorphic recursion
+  `grow (n - 1) [x]` passes the list instance's dictionary built over
+  the parameter (the parameter itself was handed over for `Size [[a]]`,
+  a latent miscompile no accepted program could reach); a method's
+  constraint on the class variable is a dictionary parameter of the
+  method, built by each use at the type the class variable has there.
+  Still rejected, as in GHC: a given read backwards (`Show [a]` for
+  `Show a`), a use at a type without the instance, a method context
+  that names a variable the method's type does not (ambiguous). Not
+  changed: instance heads must still be a constructor applied to
+  distinct variables (Q119, FlexibleInstances — see HASKDIFF.md), and a
+  local signature or an existential constructor takes no compound
+  context. An instance method's missing-context message now names the
+  variable as the instance head spells it (`Eq a`, it was `Eq _inst`).
+  (GHC-goldened cases `signature_context_compound`,
+  `method_context_flexible`.)
 - **A library module that carries a GHC module's name exports what that
   GHC module exports** (Q54, Q55, Q77, Q101, Q140, Q163). `import
   Data.List (sort)` was "module 'Data.List' does not export 'sort'"
@@ -2864,8 +2908,9 @@ API of the `mllc` library crate.)
   through ConstrainedClassMethods, on by default since GHC2021: a
   documented deviation, see HASKDIFF.md), a compound constraint argument
   (`Show (f a)`), a class not in scope, and a constraint on a variable
-  the method's type does not mention (GHC: ambiguous). Found by the
-  2026-10 fresh-eyes review (T15).
+  the method's type does not mention (GHC: ambiguous). (The first two
+  are accepted since Q26, above.) Found by the 2026-10 fresh-eyes
+  review (T15).
 - **An instance declaration's superclass requirement is decided by
   instance resolution under the instance's context, as GHC decides it**
   (`class Eq a => Container a` with `instance Eq a => Container [a]` or

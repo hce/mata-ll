@@ -830,8 +830,22 @@ Order matters because later passes depend on earlier registrations:
    table a function's compound constraints (`GEncode (Rep a)`) already
    used, read through `dict_param_for_arg` by method uses
    (`dict_method_use`) and by dictionary construction (`build_dict_expr`)
-   alike. A constraint at an applied variable matches its own type only;
-   the looser `arg_matches` remains for type-family arguments.
+   alike. A constraint at an applied variable or at a type constructor
+   (`Size [a]`, `Size (Pair a b)`) matches its own type only — under
+   `Size [a] =>` the polymorphic recursion `grow (n - 1) [x]` owes `Size
+   [[a]]`, the list instance over the parameter, not the parameter;
+   the looser `arg_matches` remains for type-family arguments. A class
+   method's own constraints travel the same way (`method_dict_args`,
+   parallel to `method_dict_constraints`): a dictionary-routed use
+   builds each at the argument under the use's binding of the
+   signature's variables (`dict_method_use`), and an instance's
+   dictionary form keys its parameter by a variable name when the
+   argument at the instance is a bare variable and by type otherwise
+   (`generate_dictform`). A method whose function at a concrete-head
+   instance is monomorphic although it has constraints of its own (`eqm
+   :: Eq a => a -> a -> Bool` at `instance C Int`) gets a dictionary
+   form that takes the dictionaries and ignores them (`ensure_dictform`),
+   since every reader applies the field to them.
    `build_body_dict_args` builds a callee's compound constraints at the
    use's types (it used to hand over the enclosing body's first
    dictionary of the class).
@@ -1073,9 +1087,18 @@ argument. Pinned, position by position against GHC, in
   method — `traverse`'s `Traversable t` and `Applicative f` —
   `register_class` synthesizes the class's and keeps the source
   signature's through `class_method_own_context`, which rejects at the
-  declaration what the list cannot hold: a constraint on the class
-  variable, a compound argument, an unknown class, a variable the type
-  does not mention), and `emit_use_constraints` turns each use into a
+  declaration what GHC rejects there: an unknown class, a variable the
+  type does not mention. A source method's constraints also keep their
+  structured argument, `method_constraint_args`, parallel to
+  `method_constraints` and read through `method_context_args`: the
+  argument is one of the method's variables, the class variable
+  (`eqm :: Eq a => …`) or a compound type (`Show (f b)`), and only the
+  first has a variable name to be keyed by — the same pairing
+  `fn_contexts` keeps for a function's context. `check_instance`
+  declares each of them for the method's function at the instance with
+  the class variable replaced by the instance's type (`Eq [a]` at
+  `instance C [a]`), so it is a given of the body like a signature's),
+  and `emit_use_constraints` turns each use into a
   *wanted* at the instantiated type, tagged with the position it arose at
   (`arising_at`, the innermost `Expr::Spanned` / `Pattern::Spanned` marker
   being checked: the variable or operator being instantiated, a literal,
@@ -1130,8 +1153,29 @@ argument. Pinned, position by position against GHC, in
   satisfied nor refuted — and only a given at exactly that type provides
   it: a compound constraint the enclosing signature declares
   (`FnContext::at_dict`, compared in family-normal form, a superclass
-  counting: `stuck_leaf_given`), an instance context's constraint at an
-  applied variable. `discharge_wanted_constraints` demands one for every
+  counting: `given_provides`), an instance context's constraint at an
+  applied variable. The givens at compound types of the definition being
+  checked are `Checker::ctx_givens`, and `entail_step` looks a
+  constraint up there FIRST, whatever its shape — GHC's order, givens
+  before instances — so `total :: Size (Pair a b) => …` solves its
+  body's `Size (Pair a b)` by the given and is never reduced through
+  the `Pair` instance to a `Size a` nobody promised, and `Size [Pair a
+  b]` reduces through the list instance and stops at the given. Because
+  the lookup sits in `entail_step`, every walk over it (solved?,
+  residual variables, stuck leaves, the let-generalization's bound
+  variables, defaulting) sees the same givens. They are spelled as the
+  wanteds are at the time: over the signature skolems while the clauses
+  are checked, over the demoted variables at the discharge
+  (`check_function` sets both and clears them). The match is syntactic:
+  a given is no evidence for what an instance would reduce it to, and a
+  diagnostic about such a constraint names the context that does not
+  cover it (`given_context_note`, GHC's "from the context: …"). A given
+  no instance can ever provide (`Num Bool =>`; `Eq Blob` for a method
+  constrained on the class variable at `instance C Blob`) makes the
+  definition one nothing can use — every use owes the constraint — so
+  its checked body is replaced by a failure: the monomorphizer compiles
+  a class use at a ground type from the type's instance, and there is
+  none. `discharge_wanted_constraints` demands one for every
   stuck leaf of every wanted and reports the rest as "No instance for
   'Show (F a)'", with the reason the application does not reduce
   (`types::family_stuck_note`: no equation matches and none can; which

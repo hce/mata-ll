@@ -511,7 +511,7 @@ impl FnContext {
 /// a type-variable name (it contains punctuation), so name-matching consumers
 /// simply never match a compound constraint — those are routed by their
 /// structured argument instead (`get_fn_constraint_args`).
-fn constraint_var_spelling(arg: &Ty) -> String {
+pub(super) fn constraint_var_spelling(arg: &Ty) -> String {
     match arg {
         Ty::Var(v) => v.name.clone(),
         _ => format!("<compound: {:?}>", arg),
@@ -863,10 +863,42 @@ pub struct Checker {
     /// — a compound constraint like `GEncode (Rep a)` keeps its shape — with
     /// a field per spelling. See [`FnContext`].
     fn_contexts: HashMap<String, FnContext>,
+    /// The GIVENS at compound types of the definition being checked: the
+    /// constraints of its declared context whose argument is not a bare
+    /// variable (`Size (Pair a b)`, `Show [a]`, `Show (F a)`, `Show (f
+    /// a)`), in type-family normal form. A signature's context is a set
+    /// of givens, and GHC's solver looks a wanted up among the givens
+    /// BEFORE it tries any instance: `total :: Size (Pair a b) => …` owes
+    /// its body `Size (Pair a b)` and nothing else — not the `Size a` and
+    /// `Size b` the instance for `Pair` would reduce it to, which the
+    /// signature never promised. `entail_step` is the one place that
+    /// reads this, so every consumer of the entailment rules (solved?,
+    /// residual variables, stuck leaves, defaulting) sees the same
+    /// givens. Spelled as the wanteds are at the time: over the signature
+    /// skolems while the clauses are checked, over the demoted flexible
+    /// variables when the wanteds are discharged (`check_function` sets
+    /// both). The givens at a bare variable travel separately (the
+    /// skolem's `ExSkolemInfo::givens`, `declared_cvars`).
+    ctx_givens: Vec<(String, Ty)>,
+    /// `ctx_givens` as the program wrote them (`Size (Pair a b)`), with
+    /// the class of each: what a diagnostic about a constraint those
+    /// givens do not provide names as "the context" (`given_context_note`).
+    ctx_givens_shown: Vec<(String, String)>,
     /// Class constraints carried by a class method, keyed by method name
     /// (e.g. "show" -> [Show a]). Instantiating the method emits a wanted
     /// constraint on the freshened type so it can be discharged.
     method_constraints: HashMap<String, Vec<TyConstraint>>,
+    /// The structured argument of each `method_constraints` entry of a
+    /// source class's method, parallel to it by position, over the
+    /// variable names of the method's signature (the pairing
+    /// `fn_contexts` keeps for a function's context). A method's own
+    /// context may constrain any type GHC2021 allows — one of the
+    /// method's variables (`Show b`), the class variable (`Eq a`:
+    /// ConstrainedClassMethods), a compound type (`Show (f b)`, `Show
+    /// [a]`: FlexibleContexts) — and only the first has a variable name
+    /// to be keyed by. Read through `method_context_args`, which gives
+    /// a builtin method's hand-registered constraints the same form.
+    method_constraint_args: HashMap<String, Vec<(String, Ty)>>,
     /// Wanted class constraints collected while checking the current function:
     /// (class name, the instantiated type the constraint applies to, the
     /// statement the constraint arose in). Discharged at the function
@@ -1117,7 +1149,10 @@ impl Checker {
             local_types: HashSet::new(),
             orphan_check_enabled: false,
             fn_contexts: HashMap::new(),
+            ctx_givens: Vec::new(),
+            ctx_givens_shown: Vec::new(),
             method_constraints: HashMap::new(),
+            method_constraint_args: HashMap::new(),
             wanted: Vec::new(),
             wanted_eqs: std::rc::Rc::new(Vec::new()),
             eq_givens: SkolemMap::new(),

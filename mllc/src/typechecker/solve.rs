@@ -73,6 +73,15 @@ impl Checker {
     /// the collector never learned the family-reduction and
     /// context-carrying-List rules that were added to `has_instance`.
     fn entail_step<'a>(&'a self, class: &str, ty: &Ty) -> Entailment<'a> {
+        // A given first, as in GHC's solver: a constraint the enclosing
+        // declaration's context states at this very type is solved by
+        // it, whatever instance would also apply (`Size (Pair a b)`
+        // given while `instance (Size a, Size b) => Size (Pair a b)`
+        // exists: the instance would ask for `Size a`, which nobody
+        // promised).
+        if !self.ctx_givens.is_empty() && self.given_provides(&self.ctx_givens, class, ty) {
+            return Entailment::Satisfied;
+        }
         match ty {
             // Polymorphic — not this definition's job to discharge.
             Ty::Var(_) => Entailment::Deferred,
@@ -344,7 +353,7 @@ impl Checker {
             // `Show (f a)` is not evidence for `Show (f Int)` (GHC: "Could
             // not deduce (Show (f Int)) from the context: Show (f a)").
             Entailment::Stuck => {
-                if self.stuck_leaf_given(applied, class, ty) {
+                if self.given_provides(&self.normal_givens(applied.iter().cloned()), class, ty) {
                     Ok(())
                 } else {
                     Err((class.to_string(), ty.clone()))
@@ -521,16 +530,58 @@ impl Checker {
         }
     }
 
-    /// Does one of `givens` — declared constraints at compound types —
-    /// provide the stuck leaf `class ty`? A given provides the leaf when
-    /// it is at the same type (compared in family-normal form: `Show (F
-    /// (G Int))` is the given `Show (F Bool)` when `G Int` is `Bool`) and
-    /// its class is the leaf's or has it as a superclass (`Ord (F a)`
-    /// gives `Eq (F a)`).
-    pub(super) fn stuck_leaf_given(&self, givens: &[(String, Ty)], class: &str, ty: &Ty) -> bool {
-        let norm = |t: &Ty| self.reduce_family_ty(t).unwrap_or_else(|| t.clone());
-        let ty = norm(ty);
-        givens.iter().any(|(g, gt)| self.class_satisfies(g, class) && norm(gt) == ty)
+    /// Does one of `givens` — declared constraints at compound types, in
+    /// family-normal form — provide `class ty`? A given provides a
+    /// constraint when it is at the same type (compared in family-normal
+    /// form: `Show (F (G Int))` is the given `Show (F Bool)` when `G Int`
+    /// is `Bool`) and its class is the wanted one or has it as a
+    /// superclass (`Ord (F a)` gives `Eq (F a)`). The match is syntactic,
+    /// as GHC's is: `Show [a]` is no evidence for `Show a` (an instance
+    /// is not run backwards), nor `Show (f a)` for `Show (f Int)`.
+    pub(super) fn given_provides(&self, givens: &[(String, Ty)], class: &str, ty: &Ty) -> bool {
+        if matches!(ty, Ty::Var(_)) {
+            return false;
+        }
+        let mut normal: Option<Ty> = None;
+        givens.iter().any(|(g, gt)| {
+            self.class_satisfies(g, class) && {
+                let ty = normal.get_or_insert_with(|| self.reduce_family_ty(ty).unwrap_or_else(|| ty.clone()));
+                gt == ty
+            }
+        })
+    }
+
+    /// GHC's "from the context: …" for an unsolved `class …` in a
+    /// definition whose context holds the class (or a subclass of it) at
+    /// a compound type: the constraint the program may have expected to
+    /// cover it, and why it does not. `None` when no given is about the
+    /// class.
+    pub(super) fn given_context_note(&self, class: &str, wanted: &str) -> Option<String> {
+        let about: Vec<&str> = self.ctx_givens_shown.iter()
+            .filter(|(g, _)| self.class_satisfies(g, class))
+            .map(|(_, shown)| shown.as_str())
+            .collect();
+        if about.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "the context provides '{}', which is used at exactly the type it is stated at: \
+             it is no evidence for '{}' (an instance is not read backwards from its head \
+             to its context, and a constraint at one type says nothing of another). GHC \
+             reports this as \"Could not deduce ({}) from the context: {}\"",
+            about.join("', '"), wanted, wanted,
+            if about.len() == 1 { about[0].to_string() } else { format!("({})", about.join(", ")) },
+        ))
+    }
+
+    /// `givens` in the form `given_provides` compares against: each
+    /// argument in family-normal form, the constraints at a bare variable
+    /// left out (they are the variable's own givens).
+    pub(super) fn normal_givens(&self, givens: impl IntoIterator<Item = (String, Ty)>) -> Vec<(String, Ty)> {
+        givens.into_iter()
+            .map(|(c, t)| { let n = self.reduce_family_ty(&t).unwrap_or(t); (c, n) })
+            .filter(|(_, t)| !matches!(t, Ty::Var(_)))
+            .collect()
     }
 
     /// Why nothing decides the stuck leaf `class ty`, for a diagnostic's
@@ -664,58 +715,70 @@ impl Checker {
     /// whose signature carries constraints (e.g. `print :: Show a => …`), so a
     /// constraint is checked wherever the function is called.
     pub(super) fn emit_use_constraints(&mut self, name: &str, inst_map: &HashMap<TyVar, Ty>) {
-        // (class, constrained variable name) pairs to match against the
-        // instantiation map: the method's class constraints, then the
-        // function's own declared context in its at-use spelling.
-        let mut constraints: Vec<(String, String)> = Vec::new();
-        if let Some(cs) = self.method_constraints.get(name) {
-            constraints.extend(cs.iter().map(|c| (c.class_name.clone(), c.type_var.clone())));
+        // The constraints a use owes, as (class, argument) over the
+        // variable names of the scheme the use instantiated: the method's
+        // constraints — its class's and its own — then the function's
+        // declared context in its at-use spelling
+        // (`FnContext::at_use`: the scheme and this spelling are always
+        // made together — `preregister_signatures`, then `check_function`).
+        // The variable names are freshened ones, unique to that scheme,
+        // so a local binder that shadows `name` matches none of them.
+        let mut constraints: Vec<(String, Ty)> = self.method_context_args(name);
+        if let Some(cx) = self.fn_contexts.get(name) {
+            constraints.extend(cx.at_use.iter().cloned());
         }
-        // The context over the variables of the scheme the use
-        // instantiated (`FnContext::at_use`: the scheme and this spelling
-        // are always made together — `preregister_signatures`, then
-        // `check_function`). The variable names are freshened ones, unique
-        // to that scheme, so a local binder that shadows `name` matches
-        // none of them.
-        let context: Vec<(String, Ty)> = self.fn_contexts.get(name)
-            .map(|cx| cx.at_use.clone())
-            .unwrap_or_default();
-        constraints.extend(context.iter().filter_map(|(cls, arg)| match arg {
-            Ty::Var(v) => Some((cls.clone(), v.name.clone())),
-            _ => None,
-        }));
-        for (class_name, var_name) in &constraints {
-            if let Some(fresh) = inst_map.iter()
-                .find(|(v, _)| v.name == *var_name)
-                .map(|(_, t)| t.clone())
-            {
-                self.wanted.push((class_name.clone(), fresh, self.arising_at));
-            }
+        if constraints.is_empty() {
+            return;
         }
-        // A constraint at a compound type (`Show (F a)`, `GEncode (Rep a)`,
-        // `Show (f a)`) is owed by the caller like any other: the wanted is
-        // the constraint at the instantiation of its variables. It is then
-        // solved where the use is — by an instance once the family
-        // application reduces or the applied variable is bound (`f (1 ::
-        // Int)` owes `Show (F Int)`), by the caller's own declared context
-        // while it does not (`Entailment::Stuck`). Emitting nothing, as
-        // this did, let a use through at a type whose constraint has no
-        // instance at all.
-        let compound: Vec<&(String, Ty)> = context.iter()
-            .filter(|(_, arg)| !matches!(arg, Ty::Var(_)))
+        // One rule for every shape of argument: the wanted is the
+        // constraint at the instantiation of its variables. At a bare
+        // variable that is the type the use picked for it; at a compound
+        // type (`Show (F a)`, `GEncode (Rep a)`, `Show (f a)`, `Size (Pair
+        // a b)`) the argument with each variable replaced — owed by the
+        // caller like any other, and solved where the use is: by a given
+        // of the caller at that type, by an instance once a family
+        // application reduces or an applied variable is bound (`f (1 ::
+        // Int)` owes `Show (F Int)`). A constraint one of whose variables
+        // the use did not instantiate is not a use of that scheme (a
+        // shadowing local binder).
+        let inst: HashMap<&str, &Ty> = inst_map.iter()
+            .map(|(v, t)| (v.name.as_str(), t))
             .collect();
-        if !compound.is_empty() {
-            let inst: HashMap<String, Ty> = inst_map.iter()
-                .map(|(v, t)| (v.name.clone(), t.clone()))
-                .collect();
-            for (class_name, arg) in compound {
-                // Every variable of the constraint is one the use
-                // instantiated — or this is not a use of that scheme.
-                if arg.free_vars().iter().all(|v| inst.contains_key(&v.name)) {
-                    self.wanted.push((class_name.clone(), arg.subst_names(&inst), self.arising_at));
+        for (class_name, arg) in constraints {
+            let wanted = match &arg {
+                Ty::Var(v) => match inst.get(v.name.as_str()) {
+                    Some(t) => (*t).clone(),
+                    None => continue,
+                },
+                _ => {
+                    let vars = arg.free_vars();
+                    if !vars.iter().all(|v| inst.contains_key(v.name.as_str())) {
+                        continue;
+                    }
+                    let binds: HashMap<String, Ty> = vars.iter()
+                        .map(|v| (v.name.clone(), inst[v.name.as_str()].clone()))
+                        .collect();
+                    arg.subst_names(&binds)
                 }
-            }
+            };
+            self.wanted.push((class_name, wanted, self.arising_at));
         }
+    }
+
+    /// The constraints the class method `method` carries, as (class,
+    /// argument) pairs over the variable names of its signature, in the
+    /// order of `method_constraints`: the class's own `C classvar` first
+    /// (when the signature mentions the class variable), then the
+    /// method's own context. Empty for a name that is no class method.
+    pub(super) fn method_context_args(&self, method: &str) -> Vec<(String, Ty)> {
+        if let Some(args) = self.method_constraint_args.get(method) {
+            return args.clone();
+        }
+        self.method_constraints.get(method)
+            .map(|cs| cs.iter()
+                .map(|c| (c.class_name.clone(), Ty::Var(TyVar { name: c.type_var.clone(), id: u32::MAX })))
+                .collect())
+            .unwrap_or_default()
     }
 
     // --- Typeclass handling ---
@@ -814,37 +877,44 @@ impl Checker {
             // "determined" and never reported as ambiguous — the same reason
             // `show x` resolves silently while `show (read s)` does not.
             let mentions_class_var = ty.free_vars().iter().any(|v| v.name == type_var);
-            let mut constraints: Vec<TyConstraint> = Vec::new();
+            let mut context: Vec<(String, Ty)> = Vec::new();
             if mentions_class_var {
-                constraints.push(TyConstraint {
-                    class_name: name.to_string(),
-                    type_var: type_var.to_string(),
-                });
+                context.push((name.to_string(), Ty::Var(tv.clone())));
             }
             // The method's OWN context (`describeWith :: Show b => a -> b
-            // -> String`) is part of the method's type, exactly as
-            // `traverse`'s `Applicative f` is part of traverse's: each
-            // (class, variable) pair joins the class's constraint in
-            // `method_constraints`, and the three consumers of that list
-            // carry it from there — a use emits it as a wanted at the
-            // instantiated type (`emit_use_constraints`), an instance or
-            // default body receives it as a given on the method's own
-            // variables (`method_context` in check_instance), and the
-            // monomorphizer's dictionary convention gives it a dictionary
-            // parameter (`method_dict_constraints`). `ast_type_to_ty` above
-            // strips the context from the scheme, which is right: the
-            // scheme is the method's TYPE, this list its CONTEXT, as for
-            // every builtin method. Only the Haskell 2010 form `C tyvar`
-            // over one of the method's own variables can travel this way;
-            // the other shapes are rejected here, at the declaration, with
-            // the reason, rather than silently dropped (the old behaviour:
-            // the context vanished and every body using it was refused
-            // with a misleading "the signature does not require").
-            constraints.extend(self.class_method_own_context(name, type_var, method, &ty));
-            if !constraints.is_empty() {
-                self.method_constraints
-                    .entry(method.name.clone())
-                    .or_insert(constraints);
+            // -> String`, `eqm :: Eq a => a -> a -> Bool`, `showIt :: Show
+            // (f b) => f b -> String`) is part of the method's type,
+            // exactly as `traverse`'s `Applicative f` is part of
+            // traverse's: it is quantified with the method's variables,
+            // and each constraint joins the class's own in
+            // `method_constraints` (with its structured argument in
+            // `method_constraint_args`), from where the three consumers
+            // carry it — a use emits it as a wanted at the instantiated
+            // type (`emit_use_constraints`), an instance or default body
+            // receives it as a given at the instance's type
+            // (`method_context` in check_instance: `Eq a` at `instance C
+            // [a]` is the given `Eq [a]`), and the monomorphizer's
+            // dictionary convention gives it a dictionary parameter
+            // (`method_dict_constraints`). `ast_type_to_ty` above strips
+            // the context from the scheme, which is right: the scheme is
+            // the method's TYPE, this list its CONTEXT, as for every
+            // builtin method.
+            for own in self.class_method_own_context(name, method, &ty) {
+                if !context.contains(&own) {
+                    context.push(own);
+                }
+            }
+            if !context.is_empty() && !self.method_constraints.contains_key(&method.name) {
+                self.method_constraints.insert(
+                    method.name.clone(),
+                    context.iter()
+                        .map(|(cls, arg)| TyConstraint {
+                            class_name: cls.clone(),
+                            type_var: super::constraint_var_spelling(arg),
+                        })
+                        .collect(),
+                );
+                self.method_constraint_args.insert(method.name.clone(), context);
             }
 
             // Store default implementation if present
@@ -875,39 +945,30 @@ impl Checker {
     }
 
     /// The constraints a class method's own signature context adds to the
-    /// class's (see `register_class`), as `method_constraints` entries,
-    /// after the shapes the machinery cannot carry are rejected at the
-    /// declaration: a class that is not in scope; a compound constraint
-    /// argument (`Show (f a)`), which no name-keyed consumer could match;
-    /// a constraint on the class variable itself, which Haskell 2010
-    /// (§4.1.3) forbids and GHC admits only through
-    /// ConstrainedClassMethods — an instance body would need that class's
-    /// evidence at the INSTANCE type, which neither the givens (bare
-    /// variables) nor the dictionary convention carries; and a constraint
-    /// on a variable the method's type does not mention, which GHC rejects
-    /// as ambiguous (no use could ever determine it, so no use could ever
-    /// discharge it). `ty` is the converted method type (context stripped).
+    /// class's (see `register_class`), as (class, argument) pairs over the
+    /// signature's variable names. Every shape GHC2021 admits is carried:
+    /// a constraint on one of the method's own variables (Haskell 2010),
+    /// on the class variable (ConstrainedClassMethods), at a compound
+    /// type (FlexibleContexts). Rejected at the declaration, with the
+    /// reason, is what GHC rejects there: a class that is not in scope,
+    /// and a constraint that mentions a variable the method's type does
+    /// not — ambiguous, since no use could ever determine the variable
+    /// and so none could discharge the constraint. `ty` is the converted
+    /// method type (context stripped).
     fn class_method_own_context(
         &mut self,
         class_name: &str,
-        type_var: &str,
         method: &ClassMethod,
         ty: &Ty,
-    ) -> Vec<TyConstraint> {
+    ) -> Vec<(String, Ty)> {
         let (constraints, _) = method.ty.signature_context();
         if constraints.is_empty() {
             return Vec::new();
         }
         let ctx = format!("the signature of method '{}' in class '{}'", method.name, class_name);
         let method_vars: HashSet<String> = ty.free_vars().into_iter().map(|v| v.name).collect();
-        let mut own: Vec<TyConstraint> = Vec::new();
+        let mut own: Vec<(String, Ty)> = Vec::new();
         for c in constraints {
-            let arg = c.type_arg.bare();
-            let shown_arg = super::kind::show_ast_type(arg);
-            let spelled = match arg {
-                Type::App(..) | Type::Arrow(..) => format!("{} ({})", c.class_name, shown_arg),
-                _ => format!("{} {}", c.class_name, shown_arg),
-            };
             // Known: a builtin or previously registered class, or any class
             // this module declares (registered by the kind pass, pass 1b,
             // whatever its position in the file).
@@ -923,56 +984,23 @@ impl Checker {
                         c.class_name));
                 return Vec::new();
             }
-            let Type::Var(v) = arg else {
+            let arg = self.ast_type_to_ty(&c.type_arg);
+            if let Some(stray) = arg.free_vars().into_iter().find(|v| !method_vars.contains(&v.name)) {
                 self.push_error_ctx_note(
                     DiagnosticKind::Other(format!(
-                        "Constraint '{}' in the signature of method '{}' must apply the class \
-                         to a plain type variable (the Haskell 2010 form 'C a')",
-                        spelled, method.name)),
-                    ctx,
-                    "a class method's context travels with the method as (class, type \
-                     variable) pairs: a use site checks each pair at the type it \
-                     instantiates the variable to, and an instance body assumes it of \
-                     that variable. A compound argument names no single variable, so \
-                     mata-ll cannot carry it. GHC accepts it; move the constraint to the \
-                     functions that use the method, or constrain the variable itself.");
-                return Vec::new();
-            };
-            if v == type_var {
-                self.push_error_ctx_note(
-                    DiagnosticKind::Other(format!(
-                        "Constraint '{}' in the signature of method '{}' constrains the class \
-                         variable '{}' of class '{}'",
-                        spelled, method.name, type_var, class_name)),
-                    ctx,
-                    format!(
-                        "Haskell 2010 (§4.1.3) does not allow a method's context to constrain \
-                         the class variable, and mata-ll does not carry one: an instance body \
-                         would need '{}' at the instance type as evidence, and the method's \
-                         context reaches a body only as constraints on the method's own \
-                         variables. GHC accepts it with ConstrainedClassMethods (on by default \
-                         since GHC2021). Make '{}' a superclass ('class {} {} => {} {}') or put \
-                         the constraint on the functions that use '{}'.",
-                        c.class_name, c.class_name, c.class_name, type_var, class_name, type_var,
-                        method.name));
-                return Vec::new();
-            }
-            if !method_vars.contains(v) {
-                self.push_error_ctx_note(
-                    DiagnosticKind::Other(format!(
-                        "Constraint '{}' in the signature of method '{}' mentions the type \
+                        "Constraint '{} {}' in the signature of method '{}' mentions the type \
                          variable '{}', which the method's type does not",
-                        spelled, method.name, v)),
+                        c.class_name, crate::types::paren_ty(&arg), method.name, stray.name)),
                     ctx,
                     format!(
                         "nothing at a use of '{}' could determine '{}', so the constraint \
                          could never be discharged — GHC rejects the signature as ambiguous \
                          (\"Could not deduce ({} {}0)\").",
-                        method.name, v, c.class_name, v));
+                        method.name, stray.name, c.class_name, stray.name));
                 return Vec::new();
             }
-            let entry = TyConstraint { class_name: c.class_name.clone(), type_var: v.clone() };
-            if !own.iter().any(|o| o.class_name == entry.class_name && o.type_var == entry.type_var) {
+            let entry = (c.class_name.clone(), arg);
+            if !own.contains(&entry) {
                 own.push(entry);
             }
         }
@@ -1854,12 +1882,27 @@ impl Checker {
         // `show b` printed a constructor tag. The class's own constraint is
         // the instance itself (its context above says what the instance's
         // variables provide).
+        //
+        // Each of the method's constraints is taken at this instance: the
+        // class variable in its argument is the instance's type, so `eqm
+        // :: Eq a => a -> a -> Bool` declares `Eq [a]` at `instance C
+        // [a]` — a given at a compound type like a signature's (GHC: the
+        // method's context is instantiated with the instance type and
+        // given to the body; it is the USE that owes `Eq [a]`, so an
+        // instance whose type has no `Eq` is still an instance) — and a
+        // constraint on the method's own variables is itself.
+        let class_var = TyVar { name: class_info.type_var.clone(), id: u32::MAX };
+        let at_instance = Subst::singleton(class_var.clone(), fresh_target_ty.clone());
         let method_context = |checker: &Self, method: &str| -> Vec<(String, Ty)> {
             let mut declared = ctx_fresh.clone();
-            if let Some(cs) = checker.method_constraints.get(method) {
-                declared.extend(cs.iter()
-                    .filter(|c| !(c.class_name == class_name && c.type_var == class_info.type_var))
-                    .map(|c| (c.class_name.clone(), Ty::Var(TyVar { name: c.type_var.clone(), id: u32::MAX }))));
+            for (cls, arg) in checker.method_context_args(method) {
+                if cls == class_name && arg == Ty::Var(class_var.clone()) {
+                    continue;
+                }
+                let entry = (cls, arg.apply_subst(&at_instance));
+                if !declared.contains(&entry) {
+                    declared.push(entry);
+                }
             }
             declared
         };
@@ -2048,6 +2091,17 @@ impl Checker {
     /// dictionaries (see mono's `method_dict_constraints`).
     pub fn get_method_constraints(&self) -> &HashMap<String, Vec<TyConstraint>> {
         &self.method_constraints
+    }
+
+    /// The structured argument of every `get_method_constraints` entry,
+    /// parallel to it by position, over the variable names of the
+    /// method's signature (`method_context_args`): how the monomorphizer
+    /// carries a method's constraint on the class variable or at a
+    /// compound type, which no variable name keys.
+    pub fn get_method_constraint_args(&self) -> HashMap<String, Vec<(String, Ty)>> {
+        self.method_constraints.keys()
+            .map(|m| (m.clone(), self.method_context_args(m)))
+            .collect()
     }
 
     /// Expose the constructor table for the monomorphizer (the existential

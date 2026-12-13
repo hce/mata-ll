@@ -1298,33 +1298,85 @@ main = putStrLn (describeWith True undefined)
     expect_compile_error(source, &[], &["Ambiguous type", "'Show' instance", "definition of 'main'"]);
 }
 
-// The shapes the method-context machinery cannot carry are rejected at
-// the class declaration with the reason, never dropped: a constraint on
-// the class variable (Haskell 2010 §4.1.3 forbids it; GHC admits it
-// through ConstrainedClassMethods — a documented deviation), a compound
-// constraint argument, a class not in scope, and a constraint on a
-// variable the method's type does not mention (GHC: ambiguous).
+// Q26: a method's own context may constrain the class variable
+// (ConstrainedClassMethods) or a compound type (FlexibleContexts), both
+// part of GHC2021 and accepted (the cases `method_context_flexible` and
+// `signature_context_compound` pin the accepted programs; these two
+// declarations were rejected at the class until W95a). What GHC rejects
+// about such a context stays rejected, at the place GHC names: the USE
+// owes the constraint at the type it picks; a caller's context that lacks
+// it is "could not deduce"; an instance body gets the constraint at the
+// INSTANCE type and nothing its instance would reduce it to; a class not
+// in scope and a variable the method's type does not mention (GHC:
+// ambiguous) are refused at the declaration.
 #[test]
-fn method_context_on_class_variable_is_rejected() {
+fn method_context_on_class_variable_is_owed_by_the_use() {
     let source = r#"
-class C a where
-    m :: Eq a => a -> Bool
+data Blob = Blob
+
+class Key a where
+    eqm :: Eq a => a -> a -> Bool
+    eqm x y = x == y
+    label :: a -> String
+
+instance Key Blob where
+    label _ = "blob"
+
+main :: IO ()
+main = print (eqm Blob Blob)
+"#;
+    expect_compile_error(source, &[], &["No instance for 'Eq Blob'", "definition of 'main'"]);
+}
+
+#[test]
+fn method_context_on_class_variable_is_owed_by_the_caller_context() {
+    let source = r#"
+class Key a where
+    eqm :: Eq a => a -> a -> Bool
+    eqm x y = x == y
+    label :: a -> String
+
+noEq :: Key a => a -> Bool
+noEq x = eqm x x
 
 main :: IO ()
 main = putStrLn "x"
 "#;
     expect_compile_error(source, &[], &[
-        "Constraint 'Eq a' in the signature of method 'm' constrains the class variable 'a' of class 'C'",
-        "note:",
-        "Haskell 2010",
-        "ConstrainedClassMethods",
-        "class Eq a => C a",
+        "No instance for 'Eq a'",
+        "signature does not require 'Eq a'",
+        "definition of 'noEq'",
     ]);
 }
 
 #[test]
-fn method_context_compound_argument_is_rejected() {
+fn method_context_at_the_instance_type_is_not_read_backwards() {
     let source = r#"
+class Key a where
+    eqm :: Eq a => a -> a -> Bool
+    label :: a -> String
+
+instance Key a => Key [a] where
+    label xs = mconcat (map label xs)
+    eqm (x : _) (y : _) = x == y
+    eqm _ _ = False
+
+main :: IO ()
+main = putStrLn "x"
+"#;
+    expect_compile_error(source, &[], &[
+        "No instance for 'Eq a'",
+        "the instance method 'eqm' of 'Key [a]'",
+        "the context provides 'Eq [a]'",
+        "Could not deduce (Eq a) from the context: Eq [a]",
+    ]);
+}
+
+#[test]
+fn method_context_compound_argument_is_owed_at_the_use_type() {
+    let source = r#"
+data Blob = Blob
+
 class Container f where
     showIt :: Show (f a) => f a -> String
     showIt x = show x
@@ -1335,12 +1387,93 @@ instance Container Maybe where
     toL (Just x) = [x]
 
 main :: IO ()
-main = putStrLn (showIt (Just (1 :: Int)))
+main = putStrLn (showIt (Just Blob))
 "#;
     expect_compile_error(source, &[], &[
-        "Constraint 'Show (f a)' in the signature of method 'showIt' must apply the class to a plain type variable",
-        "note:",
-        "compound argument names no single variable",
+        "No instance for 'Show (Maybe Blob)'",
+        "needs 'Show Blob'",
+        "definition of 'main'",
+    ]);
+}
+
+// Q158: a signature's context at a compound type is a given at exactly
+// that type. It is no evidence for what an instance would reduce it to
+// (GHC: "Could not deduce (Size a) from the context: Size (Pair a b)"),
+// nor for the class at another type; the caller owes it at the type it
+// picks.
+#[test]
+fn compound_given_is_not_read_backwards_through_the_instance() {
+    let source = r#"
+class Size a where
+    size :: a -> Int
+
+data Pair a b = Pair a b
+
+instance (Size a, Size b) => Size (Pair a b) where
+    size (Pair a b) = size a + size b
+
+first :: Size (Pair a b) => Pair a b -> Int
+first (Pair a _) = size a
+
+main :: IO ()
+main = putStrLn "x"
+"#;
+    expect_compile_error(source, &[], &[
+        "No instance for 'Size a'",
+        "signature does not require 'Size a'",
+        "definition of 'first'",
+        "note: the context provides 'Size (Pair a b)', which is used at exactly the type it is stated at",
+        "Could not deduce (Size a) from the context: Size (Pair a b)",
+    ]);
+}
+
+#[test]
+fn compound_given_at_a_list_is_no_evidence_for_the_element() {
+    let source = r#"
+shl :: Show [a] => a -> String
+shl x = show x
+
+main :: IO ()
+main = putStrLn (shl True)
+"#;
+    expect_compile_error(source, &[], &[
+        "No instance for 'Show a'",
+        "definition of 'shl'",
+        "Could not deduce (Show a) from the context: Show [a]",
+    ]);
+}
+
+#[test]
+fn compound_given_at_an_applied_variable_is_that_type_alone() {
+    let source = r#"
+showF :: (Show (f a), Functor f) => f a -> String
+showF x = show (fmap (\_ -> True) x)
+
+main :: IO ()
+main = putStrLn (showF (Just (1 :: Int)))
+"#;
+    expect_compile_error(source, &[], &[
+        "No instance for 'Show (f Bool)'",
+        "definition of 'showF'",
+        "Could not deduce (Show (f Bool)) from the context: Show (f a)",
+    ]);
+}
+
+#[test]
+fn compound_given_is_owed_by_the_caller() {
+    let source = r#"
+data Blob = Blob
+
+shl :: Show [a] => a -> String
+shl x = show [x]
+
+main :: IO ()
+main = putStrLn (shl Blob)
+"#;
+    expect_compile_error(source, &[], &[
+        "No instance for 'Show [Blob]'",
+        "needs 'Show Blob'",
+        "definition of 'main'",
     ]);
 }
 

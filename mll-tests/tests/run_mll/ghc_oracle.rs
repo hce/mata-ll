@@ -361,6 +361,8 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_superclass_structural, "cases", "superclass_structural.mll"),
         (ghc_oracle_method_context, "cases", "method_context.mll"),
         (ghc_oracle_method_context_dict, "cases", "method_context_dict.mll"),
+        (ghc_oracle_method_context_flexible, "cases", "method_context_flexible.mll"),
+        (ghc_oracle_signature_context_compound, "cases", "signature_context_compound.mll"),
         (ghc_oracle_derived_dictform, "cases", "derived_dictform.mll"),
         (ghc_oracle_derive_functor_shapes, "cases", "derive_functor_shapes.mll"),
         (ghc_oracle_derive_functor_strictness, "cases", "derive_functor_strictness.mll"),

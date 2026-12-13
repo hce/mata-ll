@@ -270,6 +270,16 @@ mll_test!(method_context, "method_context.mll");
 // siblings has a dictionary form, a nullary method with its own context
 // is a closure, a context instance at a ground type is composed.
 mll_test!(method_context_dict, "method_context_dict.mll");
+// Q26: a method's own context on the class variable (`eqm :: Eq a => a
+// -> a -> Bool`) and at a compound type (`showIt :: Show (f a) => …`):
+// a wanted at each use, a given at the instance's type in each instance
+// body, a dictionary parameter of the method in the dictionary world; an
+// instance whose type lacks the class is still an instance.
+mll_test!(method_context_flexible, "method_context_flexible.mll");
+// Q158: a signature's context at a compound type (`Size (Pair a b) =>`,
+// `Show [a] =>`) is a given at that type, looked up before any instance
+// is tried, in the specialized and the dictionary-passing world.
+mll_test!(signature_context_compound, "signature_context_compound.mll");
 // T2: a derived instance of a parameterized type records GHC's derived
 // context and has a dictionary form, so it stays correct past the
 // specialization limit and inside dictionary-passing bodies; a phantom

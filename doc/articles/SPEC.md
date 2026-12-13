@@ -1366,13 +1366,20 @@ gaps locally.
   own context (`traverse`'s `Applicative f`; a source class's
   `describeWith :: Show b => a -> b -> String`) is part of the method's
   type: inside an instance body or a default body it is in scope as a
-  given on the method's own variables, and a use of the method emits it
-  at the instantiated type alongside the class's constraint, as in GHC.
-  It must be in the Haskell 2010 form `C tyvar` over one of the
-  method's own variables — a constraint on the class variable itself,
-  a compound argument such as `Show (f a)`, or a variable the method's
-  type does not mention is rejected at the class declaration (see
-  HASKDIFF.md, "Foldable and Traversable are narrower than GHC's").
+  given at the instance's type, and a use of the method emits it at the
+  instantiated type alongside the class's constraint, as in GHC. It may
+  constrain one of the method's own variables, the class variable
+  (`eqm :: Eq a => a -> a -> Bool`: at `instance C [a]` the body is
+  given `Eq [a]`) or a compound type (`showIt :: Show (f a) => f a ->
+  String`) — what GHC2021 allows. A class that is not in scope and a
+  variable the method's type does not mention (GHC: ambiguous) are
+  rejected at the class declaration.
+- A signature's context is a set of givens at the types it is written
+  at, whatever their shape (`Size (Pair a b) =>`, `Show [a] =>`, `Show
+  (F a) =>`, `Show Int =>`): a wanted is solved by a given at exactly
+  that type (or a subclass's) before any instance is tried, and a given
+  is never read backwards — `Show [a]` is no evidence for `Show a`. A
+  use owes the context at the types it instantiates it at.
 - Every use of a class method emits that class's constraint — `succ`
   wants `Enum a`, `>>=` wants `Monad m`, exactly as `show` wants `Show
   a` — and the constraints left over at a definition's boundary are

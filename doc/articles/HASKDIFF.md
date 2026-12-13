@@ -847,14 +847,26 @@ at the declaration, as GHC rejects it; GHC then suggests a standalone
 **Instance contexts.** A written instance context holds `C a` and `C (f
 t …)` — the class at a head variable, bare or applied to arguments:
 `instance Show (f a) => Show (T f a)`, `instance (Show (f Int), Show (f
-a)) => Show (W f a)`. Function signatures take the same constraints
-(`showT :: Show (f a) => T f a -> String`). Narrower than GHC2021's
-FlexibleContexts in two ways: a constraint at a concrete type
-constructor (`Show [a]`, `Show (Maybe a)`) is rejected — write what it
-reduces to (`Show a`) — and there is no UndecidableInstances, so a
-constraint must satisfy Haskell's Paterson conditions (no variable more
-often than in the head, smaller than the head): `instance Show (f (Fix
-f)) => Show (Fix f)` is rejected.
+a)) => Show (W f a)`. Narrower than GHC2021's FlexibleContexts in two
+ways: a constraint at a concrete type constructor (`Show [a]`, `Show
+(Maybe a)`) is rejected in an instance context — write what it reduces
+to (`Show a`) — and there is no UndecidableInstances, so a constraint
+must satisfy Haskell's Paterson conditions (no variable more often than
+in the head, smaller than the head): `instance Show (f (Fix f)) => Show
+(Fix f)` is rejected.
+
+**Signature contexts.** A function signature's context and a class
+method's own context take every constraint GHC2021 does (`total :: Size
+(Pair a b) => …`, `shl :: Show [a] => …`, `showT :: Show (f a) => …`,
+`f :: Show (F a) => …`, `g :: Show Int => …`), with GHC's meaning: the
+constraint is a given at exactly the type it is written at, used before
+any instance, and owed by each caller at the type the caller picks.
+`first :: Size (Pair a b) => Pair a b -> Int; first (Pair a _) = size a`
+is rejected as GHC rejects it ("Could not deduce (Size a) from the
+context: Size (Pair a b)"). A given no instance can ever provide (`f ::
+Num Bool => Bool`) is accepted, as in GHC; no program can use `f`. Not
+accepted where GHC accepts it: a context on a *local* signature and a
+compound constraint in an *existential constructor's* context.
 
 **Derived Functor.** GHC's rule: a field is mapped through tuples (by a
 `case`, so an undefined tuple field stays undefined), function results,
@@ -1883,18 +1895,15 @@ generic over them, as in GHC. The differences:
   `class Describe a where describeWith :: Show b => a -> b -> String`
   lets an instance body (or a default body) use `show b`, and a use of
   `describeWith` at a `b` with no Show instance is a compile-time "No
-  instance" at the use. Two shapes GHC accepts are rejected at the class
-  declaration, with the reason: a constraint on the **class variable
-  itself** (`class C a where m :: Eq a => a -> Bool`) — Haskell 2010
-  §4.1.3 forbids it and GHC admits it only through
-  ConstrainedClassMethods (on by default since GHC2021); mata-ll carries
-  a method's context as constraints on the method's own variables, so
-  make `Eq` a superclass (`class Eq a => C a`) or put the constraint on
-  the functions that use `m` — and a **compound constraint argument**
-  (`showIt :: Show (f a) => f a -> String`), which names no single
-  variable for a use site to check or an instance body to assume: move
-  it to the functions that use the method, or constrain the variable
-  itself.
+  instance" at the use. The context may also constrain the **class
+  variable** (`class C a where m :: Eq a => a -> a -> Bool`: GHC's
+  ConstrainedClassMethods, part of GHC2021) or a **compound type**
+  (`showIt :: Show (f a) => f a -> String`: FlexibleContexts), with
+  GHC's meaning: a use owes the constraint at the type it picks, and an
+  instance's body is given it at the instance's type — `Eq [a]` inside
+  `instance C [a]`, which is no evidence for `Eq a`. An instance at a
+  type that lacks the class (`instance C Blob`, no `Eq Blob`) is still
+  an instance; `m` cannot be used at `Blob`.
 - **User instances of Functor, Applicative and Monad carry GHC's
   defaults.** An instance writes `fmap`; `pure` and either `<*>` or
   `liftA2`; and `>>=` — `<$>` defaults to `fmap`, `<*>`/`liftA2` to each

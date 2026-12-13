@@ -1,0 +1,50 @@
+<Just 1>
+L[True,False]
+False
+True
+False
+True
+True
+lt
+maybe
+ge
+1
+1&"s"
+[True]&2
+[Just 3,Just 3]
+i5=eq5&[5][5,5]
+t=eq[[True]]&[[[True]]][[[True]],[[True]]]
+ji1=eq[Just 1]&[[Just 1]][[Just 1],[Just 1]]
+i7eq=[7,7]7&True
+jteq=[[Just True],[Just True]][Just True]&True
+feq=[False,False]False&True
+i1i2eq=[[1,2],[1,2]][1,2]&True
+<Just True>=1
+L[1,2]=2
+<Just "x">=
+L[Just 1]=
+blob
+blobblob
+blob
+blob
+jblob
+False
+True
+True
+False
+True
+False
+True
+False
+True
+False
+True
+False
+True
+True
+True
+False
+True
+True
+True
+False

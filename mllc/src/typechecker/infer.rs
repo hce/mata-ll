@@ -467,6 +467,26 @@ impl Checker {
                 _ => None,
             })
             .collect();
+        // The givens at compound types, for the clauses: over the signature
+        // skolems, as the wanteds a body raises are (`ctx_givens`).
+        self.ctx_givens = self.normal_givens(
+            at_use.iter()
+                .filter(|(_, at)| !matches!(at, Ty::Var(_)))
+                .map(|(cls, at)| (cls.clone(), at.apply_subst(&Subst::from_map(sig_skolems.clone())))),
+        );
+        // And as the program wrote them, for a diagnostic: the declared
+        // spelling, an instance's variables under the names its head
+        // gives them.
+        self.ctx_givens_shown = declared_context.declared.iter()
+            .filter(|(_, arg)| !matches!(arg, Ty::Var(_)))
+            .map(|(cls, arg)| {
+                let named: HashMap<String, Ty> = arg.free_vars().into_iter()
+                    .filter_map(|v| self.instance_var_spelling.get(&v.name)
+                        .map(|src| (v.name.clone(), Ty::Var(TyVar { name: src.clone(), id: v.id }))))
+                    .collect();
+                (cls.clone(), format!("{} {}", cls, paren_ty(&arg.subst_names(&named))))
+            })
+            .collect();
         if !at_use.is_empty() && let Some(cx) = self.fn_contexts.get_mut(name) {
             cx.at_use = at_use;
         }
@@ -686,8 +706,31 @@ impl Checker {
             self.wanted.clear();
             self.empty_cases.clear();
         }
+        // The same givens over the demoted variables, as the wanteds are
+        // judged in (`ctx_givens`).
+        //
+        // A given no instance can ever provide (`Num Bool`, `Num [a]`: the
+        // class has no instance at the type's constructor) is still a
+        // given — GHC checks the body under it and accepts the definition
+        // — but it makes the definition one no program can use: every use
+        // owes the constraint and is refused where it stands. That is what
+        // a class method's constraint on the class variable is at an
+        // instance whose type lacks the class (`zero :: Num a => a` at
+        // `instance Key Bool`). Its body, checked, is then replaced by a
+        // failure (below, where the function is finished): the
+        // monomorphizer compiles a class use at a ground type from the
+        // type's instance, and there is none to compile this body's uses
+        // from. Judged without the givens in force — with them every
+        // given is provided, by itself.
+        self.ctx_givens.clear();
+        let unusable = compound_givens.iter()
+            .find(|(cls, t)| !self.has_instance(cls, t))
+            .map(|(cls, t)| format!("{} {}", cls, crate::types::paren_ty(t)));
+        self.ctx_givens = self.normal_givens(compound_givens);
         self.discharge_wanted_constraints(
-            name, span, &final_ty, &declared_cvars, &compound_givens, &overall_subst, &demote, &renames);
+            name, span, &final_ty, &declared_cvars, &overall_subst, &demote, &renames);
+        self.ctx_givens.clear();
+        self.ctx_givens_shown.clear();
         // Coverage of the equations' patterns — every argument column, and
         // the equations as the program wrote them (`written_rows`). Only
         // rows of the common arity participate (an arity mismatch is its
@@ -738,6 +781,31 @@ impl Checker {
         // The usage check is the last reader of the cases as written; every
         // later stage gets an alternative to evaluate.
         let mut tfun = tfun;
+        if let Some(given) = unusable {
+            let arity = tfun.clauses.first().map_or(0, |c| c.patterns.len());
+            let mut result = &tfun.ty;
+            for _ in 0..arity {
+                if let Ty::Arrow(_, to, _) = result { result = to; }
+            }
+            tfun.clauses = vec![TClause {
+                span: None,
+                patterns: vec![TPattern::Wildcard; arity],
+                guards: vec![],
+                body: Some(TExpr::new(
+                    TExprKind::App(
+                        Box::new(TExpr::new(TExprKind::Var("error".into()), Ty::Unit)),
+                        Box::new(TExpr::new(
+                            TExprKind::Lit(TLiteral::Str(
+                                format!("unusable definition: its context requires '{}', which has no instance", given)
+                                    .into_bytes())),
+                            Ty::Con("String".into()),
+                        )),
+                    ),
+                    result.clone(),
+                )),
+                where_binds: vec![],
+            }];
+        }
         for clause in &mut tfun.clauses {
             clause.map_exprs(&mut |mut e| {
                 lower_match_failures(&mut e);
@@ -786,7 +854,6 @@ impl Checker {
         span: Span,
         final_ty: &Ty,
         declared_cvars: &[(String, TyVar)],
-        compound_givens: &[(String, Ty)],
         overall_subst: &Subst,
         demote: &HashMap<u32, Ty>,
         renames: &HashMap<String, String>,
@@ -901,9 +968,6 @@ impl Checker {
                 let mut leaves: Vec<(String, Ty)> = Vec::new();
                 self.stuck_leaves(&class, &rty, &mut leaves);
                 for (lc, lty) in leaves {
-                    if self.stuck_leaf_given(compound_givens, &lc, &lty) {
-                        continue;
-                    }
                     let leaf_vars = lty.free_vars();
                     // The leaf under the SOURCE spelling of the signature's
                     // variables (they carry freshened names here, as in the
@@ -943,13 +1007,17 @@ impl Checker {
                     if self.already_reported(&mut reported, "stuck", &lc, &shown, span) {
                         continue;
                     }
+                    let lc_shown = (lc.clone(), shown.clone());
                     self.push_error_span(
                         DiagnosticKind::NoInstance { class: lc, ty: shown },
                         self.def_context(name),
                         span,
                     );
+                    let from_context = self.given_context_note(
+                        &lc_shown.0, &format!("{} {}", lc_shown.0, paren_ty(&lc_shown.1)));
                     if let Some(diag) = self.errors.last_mut() {
                         diag.notes.push(why);
+                        diag.notes.extend(from_context);
                         diag.notes.extend(remedy);
                     }
                 }
@@ -979,13 +1047,17 @@ impl Checker {
                         let shown = renames.iter()
                             .find(|(_, fresh)| fresh.as_str() == v.name)
                             .map(|(src, _)| TyVar { name: src.clone(), id: v.id })
+                            // An instance's variable (alpha-renamed by
+                            // `check_instance`, so not in the freshening
+                            // map) under the name the instance head
+                            // gives it.
+                            .or_else(|| self.instance_var_spelling.get(&v.name)
+                                .map(|src| TyVar { name: src.clone(), id: v.id }))
                             .unwrap_or_else(|| {
                                 // Not in the freshening map (already fresh
-                                // in the signature — an alpha-renamed
-                                // instance-method variable): strip the
-                                // appended id digits here, where the name
-                                // is KNOWN to be freshened. The display
-                                // prints verbatim.
+                                // in the signature): strip the appended id
+                                // digits here, where the name is KNOWN to
+                                // be freshened. The display prints verbatim.
                                 let stem = v.stem();
                                 let name = if stem.is_empty() { "a" } else { stem };
                                 TyVar { name: name.to_string(), id: v.id }
@@ -1002,6 +1074,8 @@ impl Checker {
                         ) {
                             continue;
                         }
+                        let from_context = self.given_context_note(
+                            &rc, &format!("{} {}", rc, shown.name));
                         self.push_error_span(
                             DiagnosticKind::MissingContextConstraint { class: rc, ty: Ty::Var(shown) },
                             self.def_context(name),
@@ -1010,6 +1084,7 @@ impl Checker {
                         if let Some(diag) = self.errors.last_mut() {
                             diag.notes.extend(fail_note);
                             diag.notes.extend(lit_pat_note);
+                            diag.notes.extend(from_context);
                         }
                     }
                 }

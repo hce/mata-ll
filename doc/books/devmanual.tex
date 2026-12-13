@@ -875,7 +875,13 @@ monomorphizer.
         given at exactly that type provides it --- a compound constraint
         of the enclosing signature --- and
         \texttt{discharge\_wanted\_constraints} reports every other
-        one as ``No instance''.  A use owes the callee's compound
+        one as ``No instance''.  The givens at compound types of the
+        definition being checked (\texttt{Checker::ctx\_givens}) are
+        looked up by \texttt{entail\_step} before any instance, for a
+        constraint of any shape: \texttt{Size (Pair a b) =>} solves
+        \texttt{Size (Pair a b)} without the \texttt{Pair} instance,
+        and a class method's constraint on the class variable is such a
+        given at the instance's type.  A use owes the callee's compound
         constraints at its own type (\texttt{emit\_use\_constraints}).
   \item \emph{Equalities}: unifying an application that does not
         reduce with another type decides nothing, so the checker's
