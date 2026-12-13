@@ -44,6 +44,66 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **An equality with a type-family application is settled when it can
+  be, not where it is met** (Q90, Q130). `to (from x)` over a derived
+  `Generic` was rejected — in every spelling: `let r = from x in to r`,
+  `(to . from) x`, an annotated `to (from (P 3 True)) :: P` — and so was
+  `t :: T Int; t = T True` with `data T a = T (F a)`: "Cannot unify 'F
+  a' with 'Bool'", with a note that said what was missing ("mata-ll
+  settles a type equality where it meets it, in the order the
+  expression is written, and does not come back to it once the argument
+  is known; GHC defers such an equality"). The unifier decided `F a ~
+  Bool` on the spot, while `a` was a variable the rest of the expression
+  had yet to fix, and a mismatch was all it could say. GHC keeps such an
+  equality as a wanted, rewrites it when `a` is solved, and reports it
+  only if it never is. mata-ll does that now, with one mechanism beside
+  the class-constraint solver: the checker's unifier
+  (`types::unify_deferring`) hands an undecidable pair back instead of
+  refusing it, the checker keeps it (`wanted_eqs`), and after every
+  unification `settle_equalities` looks again at each equality that
+  mentions a variable the unification solved — it holds (and what it
+  binds joins the substitution, which may wake the next one), still
+  waits, or is false. What still waits at the end of a definition is
+  reported there, once per equality, at the expression that raised it
+  and with the reason its application does not reduce
+  (`discharge_wanted_equalities`); one that turned out false is
+  reported where it arose, not at the expression that fixed its
+  variable. So the order an expression is written in no longer decides
+  whether it types — an argument of type `F a` before the argument
+  that fixes `a`, through `flip`, `.`, `$`, a section, a lambda, a let-
+  or where-bound intermediate, an annotation inside or outside — and a
+  class at an application solved late (`Show`, `Eq`, a literal's `Num`)
+  is judged at the reduct, an application that turns out to be a
+  function type is called at its arity, an equality raised inside a
+  GADT alternative holds under the alternative's refinement also when
+  its variable is solved afterwards. Three things GHC does with such an
+  equality are kept: a variable it still mentions is not generalized by
+  a local binding (`let k = \x -> hf True x in (k (1 :: Int), k ())` is
+  rejected by GHC2021 with TypeFamilies too), is not defaulted (`h 1
+  False` with `h :: a -> F a -> F a` is "the type variable 'a0' is
+  ambiguous" whatever `F Integer` is), and no class constraint is
+  reported beside an unsolved equality. `a ~ F a` is an equality that
+  waits as well, not an "Infinite type".
+  The unifier's shortcut for two applications of one family is gone
+  with it: `F α ~ F t` used to bind `α := t`, which is how `to (from
+  x)` typed where it did — and how a program GHC calls ambiguous was
+  accepted (`twice x = to (from (poly (to (from x))))`, a function with
+  the signature `idF :: F a -> F a` applied to anything). A family is
+  not injective; such an equality waits like every other and, if
+  nothing fixes the variable, is the error GHC reports. This is the one
+  change for a program that compiled before: it must have relied on
+  that shortcut with nothing else determining the type.
+  A diagnostic that prints a derived representation no longer shows the
+  generated marker type names (`D1 __Meta_D (C1 __Meta_C …)`): they are
+  spelled in the program's names, `D1 (MetaData "P") (C1 (MetaCons "P")
+  (… (S1 (MetaSel "P" 0) (K1 Int)) …))` (`register_meta_type`). The
+  audit of diagnostics already refuses such a name in a debug build; no
+  test had produced a diagnostic with one, and several do now.
+  Not there (HASKDIFF, "Closed type families"): equality constraints in
+  a signature (`(F a ~ Int) => …` does not parse), a family-application
+  equality as the GIVEN of a GADT match, and GHC's ambiguity check of a
+  signature where it is written.
+
 - **Every block may be written with braces and semicolons, and it is the
   same block** (Q88, Q67). `let { a = 1; b = 2 } in a + b`, `where { y =
   x; z = 2 }`, `do { print (f 1); print 2 }`, a class, instance, GADT or

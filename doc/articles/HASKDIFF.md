@@ -886,6 +886,11 @@ the wrapper's head under mata-ll's head-keyed instance resolution);
 `deriving (Generic)` is for concrete (parameterless) types. `conName`
 and `selName` reflect a constructor's / field's *effective* external
 name (the `as "…"` rename when present, the source name otherwise).
+The marker type in the first argument of `D1`/`C1`/`S1` has no name a
+program can write; a diagnostic that prints a representation spells it
+`(MetaData "T")`, `(MetaCons "C")`, `(MetaSel "C" i)` — the type, the
+constructor, the constructor's i-th field (GHC prints `'MetaData "T"
+…`, `'MetaCons "C" …`, `'MetaSel …` there).
 
 The JSON module offers a generic encoder and decoder over this
 substrate — `genericToJSON :: (Generic a, GEncode (Rep a)) => a ->
@@ -1326,13 +1331,37 @@ type-checks and stays sound. Differences from GHC:
   and `deriving` over a field of such a type is rejected as in GHC,
   whose remedy — standalone deriving with the context written out — does
   not exist here.
-- **A type equality is decided where it is met.** GHC defers `F t ~ Bool`
-  until `t` is known; mata-ll unifies left to right and reports "Cannot
-  unify 'F a' with 'Bool'" when the application's argument is not yet
-  determined at that point — `T True :: T Int` with `data T a = T (F a)`,
-  or an argument of type `F a` written before the argument that fixes
-  `a`. The error's note says so; put the determining argument first or
-  annotate.
+- **An equality with a family application waits until it can be
+  decided**, as in GHC: `F a ~ Bool` is neither true nor false while `a`
+  is unknown, so it is kept as a wanted, looked at again whenever a
+  variable it mentions is solved, and reported only if nothing in the
+  definition ever decides it ("Cannot unify 'F a' with 'Bool'", at the
+  expression that needs the two to be equal, with the reason the
+  application does not reduce; GHC: "Couldn't match type 'F a0' with
+  'Bool'. The type variable 'a0' is ambiguous"). The order an expression
+  is written in therefore does not matter: `T True :: T Int` with `data T
+  a = T (F a)`, an argument of type `F a` before the argument that fixes
+  `a`, `to (from x)`. What the equality leaves different from GHC:
+  - *There are no equality constraints to write.* A signature cannot say
+    `(F a ~ Int) => …` (it is a parse error), so an equality over a
+    signature's own type variable has nobody to be handed to and is an
+    error in the definition — as it is in GHC for a signature without
+    that context.
+  - *A GADT match gives equalities between an index and a type, not
+    between a family application and a type.* Matching `GI :: G Int`
+    against a scrutinee of type `G (F a)` would give `F a ~ Int` in GHC;
+    mata-ll rejects the pattern ("Cannot unify 'F a' with 'Int'").
+  - *A signature is not checked for ambiguity where it is written.*
+    `idF :: F a -> F a` is rejected by GHC at the signature (no use can
+    ever fix `a`: a family is not injective); mata-ll accepts the
+    definition and rejects every use, each with the unsolved equality.
+  - *A local binding stays monomorphic in a variable such an equality
+    still mentions* when the binding is generalized. This is GHC's
+    behaviour for a `let`/`where` binding too (GHC2021 with TypeFamilies:
+    `let k = \x -> hf True x in (k (1 :: Int), k ())` with `hf :: F a ->
+    a -> F a` is rejected there as well); it is listed because GHC would
+    quantify a *top-level* binding without a signature over the
+    equality, a binding mata-ll does not have.
 - **A function type behind a family application can outrun the
   compiler's copies.** A function value is one Lua function with a
   parameter per arrow of its type, so code compiled with a type variable
@@ -1847,6 +1876,20 @@ the constraint is at a type the signature or an instance gives
 (`showEv (P x y) = … show (ev x) …` needs `Show b`, which GHC also
 rejects; a `Show (a, a)` context, or a separate function at the pair
 type, states what is wanted).
+
+A second deviation is a constraint raised inside a refined alternative
+at a type that inference connects to the refined index only *after*
+the alternative: `late g x = k x where k = \y -> (case g of { GI ->
+show y; GB -> show y } :: String)` with `late :: G a -> a -> String`.
+While the alternative is checked `y` has an unknown type; `k x` then
+makes it `a`. GHC solves `Show a` under the alternative's `a ~ Int`;
+mata-ll judges the class constraint at the function boundary, at `a`,
+and asks for `Show a` in the signature. (A type *equality* with a
+family application raised in such an alternative is decided under the
+alternative's refinement, whenever its variable is solved.) Give the
+lambda's parameter its type where it is written — match in the clause
+(`late GI x = show x`) or pass the indexed value to a function with a
+signature.
 
 ## Linear types match GHC's `LinearTypes`
 

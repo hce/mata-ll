@@ -458,8 +458,7 @@ impl Checker {
             let (before, after) = (instantiate(self), instantiate(self));
             // A record that is not of the constructor's type is what is
             // wrong; a new value of the wrong type, below, is.
-            let s = self.unify(&rec_ty.apply_subst(&subst), &info.result_type.apply_subst(&before))
-                .inspect_err(|_| self.blame(expr.fault()))?;
+            let s = self.unify_at(&rec_ty.apply_subst(&subst), &info.result_type.apply_subst(&before), expr.fault())?;
             subst = subst.compose(&s);
             for (i, field_ty) in info.field_types.iter().enumerate() {
                 if positions.contains(&i) {
@@ -477,8 +476,7 @@ impl Checker {
                 let (te, val_ty, s) = self.infer_expr(field_expr, &env2)?;
                 subst = subst.compose(&s);
                 let field_ty = info.field_types[*pos].apply_subst(&after);
-                let s = self.unify(&field_ty.apply_subst(&subst), &val_ty.apply_subst(&subst))
-                    .inspect_err(|_| self.blame(field_expr.fault()))?;
+                let s = self.unify_at(&field_ty.apply_subst(&subst), &val_ty.apply_subst(&subst), field_expr.fault())?;
                 subst = subst.compose(&s);
                 typed_updates.push((field_name.clone(), pos + 1, te));
             }

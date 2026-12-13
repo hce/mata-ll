@@ -2417,8 +2417,16 @@ impl Checker {
     /// `Datatype`/`Constructor`/`Selector` instance can be keyed on it. Each
     /// datatype, constructor and field gets its own marker, so the per-name
     /// instances never collide under head-keyed dispatch.
-    pub(super) fn register_meta_type(&mut self, name: &str) {
+    ///
+    /// `shown` is how a diagnostic spells the marker: it has no name in
+    /// the program, and a type that contains it can be printed — the
+    /// representation `Rep T` reduces to, in a mismatch or a missing
+    /// instance. The spelling says what the marker stands for in the
+    /// program's names (`(MetaData "T")`, after GHC's `'MetaData "T" …`),
+    /// parenthesized because it is always an argument of `D1`/`C1`/`S1`.
+    pub(super) fn register_meta_type(&mut self, name: &str, shown: String) {
         self.kinds.insert(name.to_string(), Kind::Type);
+        self.generated_names.insert(name.to_string(), shown);
     }
 
     /// A metadata reflection function `\_ -> lit` returning a compile-time
@@ -2567,7 +2575,7 @@ impl Checker {
 
         // Datatype metadata marker + instance (name + constructor count).
         let d_marker = meta_name("__Meta_D", &[type_name]);
-        self.register_meta_type(&d_marker);
+        self.register_meta_type(&d_marker, format!("(MetaData \"{}\")", self.source_name(type_name)));
         let dt_fn = meta_name("__meta_datatypeName", &[type_name]);
         let dc_fn = meta_name("__meta_datatypeConCount", &[type_name]);
         // The name the program sees at runtime is the type's own, not
@@ -2601,7 +2609,7 @@ impl Checker {
 
             // Constructor metadata marker + instance (name, arity, record-ness).
             let c_marker = meta_name("__Meta_C", &[type_name, &con.name]);
-            self.register_meta_type(&c_marker);
+            self.register_meta_type(&c_marker, format!("(MetaCons \"{}\")", self.source_name(&con.name)));
             let cn_fn = meta_name("__meta_conName", &[type_name, &con.name]);
             let ca_fn = meta_name("__meta_conArity", &[type_name, &con.name]);
             let cr_fn = meta_name("__meta_conIsRecord", &[type_name, &con.name]);
@@ -2629,7 +2637,10 @@ impl Checker {
             let mut field_reps: Vec<Ty> = Vec::new();
             for (fi, fty) in field_tys.iter().enumerate() {
                 let s_marker = meta_name("__Meta_S", &[type_name, &con.name, &fi.to_string()]);
-                self.register_meta_type(&s_marker);
+                self.register_meta_type(
+                    &s_marker,
+                    format!("(MetaSel \"{}\" {})", self.source_name(&con.name), fi),
+                );
                 let sn_fn = meta_name("__meta_selName", &[type_name, &con.name, &fi.to_string()]);
                 out_fns.push(self.meta_string_fn(&sn_fn, &field_names[fi]));
                 self.register_derived_instance(

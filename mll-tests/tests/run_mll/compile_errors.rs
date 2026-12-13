@@ -14073,3 +14073,227 @@ fn import_qualified_is_written_once() {
         &["Multiple occurrences of 'qualified'", "at 1:28"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// W92 — an equality with a type-family application is settled when it can
+// be, not where it is met (reviews Q90, Q130). The accepted halves are
+// tests/cases/type_family_deferred_equalities.mll and
+// generic_deferred_equalities.mll; what follows must stay rejected — the
+// programs GHC rejects, each for the reason GHC gives — and reported at the
+// expression the equality arose at.
+// ---------------------------------------------------------------------------
+
+const EQ_FAMILY: &str = "type family F a where\n  F Int = Bool\n  F Bool = Int\n\nh :: a -> F a -> F a\nh _ v = v\n\nhf :: F a -> a -> F a\nhf v _ = v\n\n";
+
+const EQ_GENERIC: &str = "import Data.Generics\n\ndata P = P Int Bool deriving (Show, Generic)\n\ndata Q = Q Int Bool deriving (Show, Generic)\n\n";
+
+// An equality nothing in the definition ever decides. GHC: "Couldn't match
+// expected type 'F a0' with actual type 'Bool'. The type variable 'a0' is
+// ambiguous", at the argument (14:19 of the twin's `h 1 False`). The
+// literal's type is open and a default is NOT picked through an equality
+// (GHC defaults a variable only when every constraint on it is a class
+// constraint on the variable itself), whatever `F Integer` would be; and
+// the class constraints of the definition are not reported beside it.
+#[test]
+fn an_equality_nothing_decides_is_reported_at_the_expression_that_raised_it() {
+    let source = format!("{EQ_FAMILY}main :: IO ()\nmain = print (h 1 False)\n");
+    let msg = expect_error_at(&source, &[(12, 19)], &[
+        "Cannot unify 'F a' with 'Bool'",
+        "in definition of 'main'",
+        "the type family application 'F a' does not reduce: which equation of 'F' applies (the one for 'F Int' could) depends on the type variable 'a', which is not known here",
+        "nothing in the definition determines it",
+        "The type variable … is ambiguous",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "one equality, one report — no class constraint beside it:\n{msg}");
+    assert!(!msg.contains("Ambiguous type") && !msg.contains("No instance"), "got:\n{msg}");
+    // With an equation for the default type the verdict is the same.
+    let source = "type family F a where\n  F Int = Bool\n  F Integer = Bool\n\nh :: a -> F a -> F a\nh _ v = v\n\nmain :: IO ()\nmain = print (h 1 False)\n";
+    expect_error_at(source, &[(9, 19)], &["Cannot unify 'F a' with 'Bool'"]);
+    // The argument that would fix the type is `undefined`. GHC 20:14 of the
+    // twin (`hf True undefined`: the first argument).
+    let source = format!("{EQ_FAMILY}s :: String\ns = show (hf True undefined)\n{TF_MAIN}");
+    let msg = expect_error_at(&source, &[(12, 14)], &["Cannot unify 'F a' with 'Bool'", "in definition of 's'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+}
+
+// The same equality raised by two expressions is one equality: GHC solves
+// the second wanted from the first and reports one. Reported at the first
+// place in the source.
+#[test]
+fn an_unsolved_equality_is_reported_once_per_definition() {
+    let source = format!("{EQ_FAMILY}outer :: Bool\nouter = (hf True 2 :: Bool)\n{TF_MAIN}");
+    let msg = expect_error_at(&source, &[(12, 10)], &["Cannot unify 'F a' with 'Bool'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    let source = format!("{EQ_FAMILY}g :: F a -> F a -> Bool\ng _ _ = True\n\nmain :: IO ()\nmain = print (g True False)\n");
+    let msg = expect_error_at(&source, &[(15, 17)], &["Cannot unify 'F a' with 'Bool'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+}
+
+// An equality that waited and then turned out false is reported where it
+// arose — the argument that does not fit — not at the expression that
+// fixed the type variable. GHC: "Couldn't match type 'Int' with 'Bool'.
+// Expected: F Int. Actual: Int", at the argument.
+#[test]
+fn an_equality_that_turns_out_false_is_reported_where_it_arose() {
+    let source = format!("{EQ_FAMILY}data T a = T (F a)\n\nt :: T Int\nt = T (5 :: Int)\n{TF_MAIN}");
+    let msg = expect_error_at(&source, &[(14, 8)], &[
+        "Cannot unify 'Bool' with 'Int'",
+        "in definition of 't'",
+        "the expression needs 'F Int' and 'Int' to be the same type",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    // In either argument order, and next to another, independent mistake of
+    // the same definition: both are reported (GHC reports every insoluble
+    // equality).
+    let source = format!(
+        "{EQ_FAMILY}both :: a -> b -> F a -> F b -> Bool\nboth _ _ _ _ = True\n\nmain :: IO ()\nmain = do\n  print (hf True (1 :: Int) && hf (2 :: Int) (3 :: Int))\n  print (both (1 :: Int) True False False)\n");
+    let msg = expect_error_at(&source, &[(16, 36), (17, 37)], &[
+        "Cannot unify 'Bool' with 'Int'",
+        "Cannot unify 'Int' with 'Bool'",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 2, "got:\n{msg}");
+    // The result type decides it: `hf True (1 :: Int)` is a Bool.
+    let source = format!("{EQ_FAMILY}t :: Int\nt = hf True (1 :: Int)\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["Cannot unify 'Bool' with 'Int'", "in definition of 't'"]);
+}
+
+// A family is not injective: `F a ~ F b` says nothing about `a` and `b`.
+// The unifier used to bind a flexible argument to make the two
+// applications the same (`F α ~ F t ⟹ α := t`), which accepted programs
+// GHC calls ambiguous. GHC rejects `idF`'s SIGNATURE (its ambiguity
+// check: "Couldn't match type: F a0 with: F a … 'F' is a non-injective
+// type family"); mata-ll has no such check and rejects the use (HASKDIFF,
+// "Closed type families").
+#[test]
+fn two_applications_of_one_family_are_not_unified_argument_by_argument() {
+    let source = format!("{EQ_FAMILY}idF :: F a -> F a\nidF x = x\n\nuse :: a -> F a -> F a\nuse _ v = idF v\n{TF_MAIN}");
+    let msg = expect_error_at(&source, &[(15, 11)], &[
+        "Cannot unify 'F b' with 'F a'",
+        "in definition of 'use'",
+        "'a' is a rigid type variable from the signature of 'use'",
+        "the type family application 'F b' does not reduce",
+        "nothing in the definition determines it",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    // Two rigid arguments: false where it is met, as before.
+    let source = format!("{EQ_FAMILY}conv :: a -> b -> F a -> F b\nconv _ _ v = v\n{TF_MAIN}");
+    expect_error_at(&source, &[(12, 14)], &["Cannot unify 'F a' with 'F b'", "in definition of 'conv'"]);
+}
+
+// The round trip through a representation with nothing to say which type
+// comes back. GHC: "Couldn't match type: Rep a0 with: M1 D … The type
+// variable 'a0' is ambiguous" (r01), "Couldn't match type '"P"' with
+// '"Q"'. Expected: Rep Q x0. Actual: Rep P x0" (r02), "Couldn't match
+// type: Rep a with: M1 D …" (r13). The representation is printed with the
+// metadata markers spelled in the program's names: the generated type
+// names `__Meta_D·P` … were shown as they are (the audit of diagnostics
+// refuses them in a debug build; no test produced one).
+#[test]
+fn a_generic_round_trip_nothing_fixes_is_rejected_and_names_no_generated_type() {
+    let libs: &[&Path] = &[Path::new("../lib")];
+    let source = format!("{EQ_GENERIC}x :: String\nx = show (to (from (P 1 True)))\n\nmain :: IO ()\nmain = putStrLn x\n");
+    let msg = expect_compile_error(&source, libs, &[
+        "Cannot unify 'Rep a' with 'D1 (MetaData \"P\") (C1 (MetaCons \"P\") (:*: (S1 (MetaSel \"P\" 0) (K1 Int)) (S1 (MetaSel \"P\" 1) (K1 Bool))))'",
+        "at 8:15, in definition of 'x'",
+        "the type family application 'Rep a' does not reduce: which equation of 'Rep' applies (the one for 'Rep P' could) depends on the type variable 'a'",
+        "nothing in the definition determines it",
+    ]);
+    assert!(mllc::audit::generated_names(&msg).is_empty(), "got:\n{msg}");
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    // Another type's representation.
+    let source = format!("{EQ_GENERIC}x :: Q\nx = to (from (P 1 True))\n\nmain :: IO ()\nmain = print x\n");
+    let msg = expect_compile_error(&source, libs, &[
+        "Cannot unify '(MetaData \"Q\")' with '(MetaData \"P\")'",
+        "at 8:9, in definition of 'x'",
+        "the expression needs 'Rep Q' and 'D1 (MetaData \"P\")",
+    ]);
+    assert!(mllc::audit::generated_names(&msg).is_empty(), "got:\n{msg}");
+    // A concrete result from a polymorphic argument: `Rep a` is rigid.
+    let source = format!("{EQ_GENERIC}bad :: Generic a => a -> P\nbad x = to (from x)\n\nmain :: IO ()\nmain = print (bad (P 1 True))\n");
+    let msg = expect_compile_error(&source, libs, &[
+        "with 'Rep a'",
+        "at 8:13, in definition of 'bad'",
+        "'a' is a rigid type variable from the signature of 'bad'",
+    ]);
+    assert!(mllc::audit::generated_names(&msg).is_empty(), "got:\n{msg}");
+    // Nothing between two round trips fixes the type in the middle. GHC:
+    // "Couldn't match type: Rep a0 with: Rep a … The type variable 'a0' is
+    // ambiguous". Accepted before, by the argument-wise unification.
+    let source = format!(
+        "{EQ_GENERIC}poly :: Generic a => a -> a\npoly x = to (from x)\n\ntwice :: Generic a => a -> a\ntwice x = to (from (poly (to (from x))))\n\nmain :: IO ()\nmain = print (twice (P 1 True))\n");
+    let msg = expect_compile_error(&source, libs, &[
+        "Cannot unify 'Rep a' with 'Rep b'",
+        "at 11:15, in definition of 'twice'",
+        "the type family application 'Rep b' does not reduce",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "the equality and its mirror image are one:\n{msg}");
+}
+
+// A local binding whose type is tied by an equality that still waits is
+// monomorphic in the variable: GHC2021 with TypeFamilies does not
+// quantify a let binding over `F a ~ Bool` either ("Couldn't match
+// expected type 'Int' with actual type '()'" for the second use).
+#[test]
+fn a_local_binding_tied_by_a_waiting_equality_is_monomorphic() {
+    let source = "type family F a where\n  F Int = Bool\n  F () = Bool\n\nhf :: F a -> a -> F a\nhf v _ = v\n\ntwo :: (Bool, Bool)\ntwo =\n  let k = \\x -> hf True x\n  in (k (1 :: Int), k ())\n\nmain :: IO ()\nmain = print two\n";
+    let msg = expect_error_at(source, &[(11, 23)], &["Cannot unify 'Int' with '()'", "in definition of 'two'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+}
+
+// A variable against an application that mentions it is an equality that
+// waits, not an infinite type — the application may reduce to a type
+// without the variable — and one nothing decides is reported as that.
+// GHC: "Couldn't match expected type 'F t0' with actual type 't0'. The
+// type variable 't0' is ambiguous".
+#[test]
+fn a_variable_under_its_own_family_application_is_no_occurs_failure() {
+    let source = format!("{EQ_FAMILY}occ :: a -> F a -> a\nocc x _ = x\n\nloop :: Bool\nloop = let y = occ undefined y in True\n{TF_MAIN}");
+    let msg = expect_compile_error(&source, &[], &[
+        "Cannot unify 'a' with 'F a'",
+        "in the let-binding 'y' (definition of 'loop')",
+        "nothing in the definition determines it",
+    ]);
+    assert!(!msg.contains("Infinite type"), "got:\n{msg}");
+    // Outside every application the occurrence is rigid: the occurs check.
+    let source = format!("{EQ_FAMILY}occ :: a -> [F a] -> a\nocc x _ = x\n\nloop :: Bool\nloop = let y = occ undefined [y] in True\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["Cannot unify 'a' with 'F a'"]);
+    let source = format!("{EQ_FAMILY}pr :: a -> (a, F a) -> a\npr x _ = x\n\nloop :: Bool\nloop = let y = pr undefined y in True\n{TF_MAIN}");
+    expect_compile_error(&source, &[], &["Infinite type"]);
+}
+
+// A family whose reduction does not terminate is found out when the
+// equality that was waiting is looked at again, and reported at the
+// expression that raised it. GHC: "Reduction stack overflow" at the same
+// argument (18:13 of the twin).
+#[test]
+fn a_waiting_equality_over_a_divergent_family_is_reported_not_looped_on() {
+    let source = "type family L a where\n  L Int = L [Int]\n  L [a] = L [[a]]\n  L Bool = Int\n\nwl :: L a -> a -> Int\nwl _ _ = 0\n\nmain :: IO ()\nmain = do\n  print (wl 1 True)\n  print (wl True (1 :: Int))\n";
+    let msg = expect_error_at(source, &[(12, 13)], &[
+        "Type family 'L' did not terminate",
+        "found while deciding whether 'L Int' and 'Bool' are the same type",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+}
+
+// What a signature's own type variable would need is an equality nobody
+// can give: the language has no equality constraints. GHC rejects each of
+// these too ("Couldn't match expected type 'F a' with actual type 'Bool'",
+// 'a' rigid).
+#[test]
+fn an_equality_over_a_rigid_variable_is_false_where_it_is_met() {
+    let source = format!("{EQ_FAMILY}f :: a -> F a\nf x = True\n{TF_MAIN}");
+    expect_error_at(&source, &[(12, 7)], &[
+        "Cannot unify 'Bool' with 'F a'",
+        "'a' is a rigid type variable from the signature of 'f'",
+        "until it reduces it is equal to no type but itself",
+    ]);
+    let source = format!("{EQ_FAMILY}f :: a -> a\nf x = x\n  where\n    y = hf True x\n{TF_MAIN}");
+    expect_error_at(&source, &[(14, 12)], &["Cannot unify 'F a' with 'Bool'", "in the where-binding 'y' (definition of 'f')"]);
+    let source = format!("{EQ_FAMILY}f :: [a] -> Int\nf xs = length (map (hf True) xs)\n{TF_MAIN}");
+    expect_error_at(&source, &[(12, 24)], &["Cannot unify 'F a' with 'Bool'", "'a' is a rigid type variable"]);
+    // A GADT match gives an equality between an index and a type; between
+    // a family application and a type it does not (HASKDIFF — GHC accepts
+    // this one, with `F a ~ Int` as a given of the clause).
+    let source = format!("{EQ_FAMILY}data G a where\n  GI :: G Int\n  GB :: G Bool\n\nk :: G (F a) -> a -> F a\nk GI _ = 1\nk GB _ = True\n{TF_MAIN}");
+    expect_error_at(&source, &[(16, 3)], &["Cannot unify 'F a' with 'Int'", "in clause 1 of 'k'"]);
+}

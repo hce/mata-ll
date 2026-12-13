@@ -230,13 +230,16 @@ equation per derive to the equation-less `Rep` family that
 A stuck family application participates in inference rather than
 blocking it: instance checking defers a constraint whose head is an
 unreduced family application (treated like a bare variable — reduce if
-concrete, satisfiable otherwise), and the unifier decomposes two
-applications of the SAME family argument-wise so a fresh metavariable
-can be bound (`Rep α ~ Rep a  ⟹  α := a`, the most-general unifier —
-not an injectivity deduction; two distinct rigids still fail with the
-family-level mismatch). This is what lets `to (from x)` type-check and
-lets a `GC (Rep a)` constraint ride a polymorphic signature until
-monomorphization fixes `a`.
+concrete, satisfiable otherwise), and an equality between a stuck
+application and another type is a wanted that waits until the
+application's argument is known (COMPILER.md, "Equalities that wait").
+`to (from x)` type-checks that way: `to`'s argument type `Rep α` and
+the `Rep a` that `from x` produced are equal once the context fixes
+`α` — the result type, a signature, an annotation — and the same
+application once `α := a`. A family is not injective, so nothing is
+concluded from `Rep α ~ Rep a` itself: where no context fixes `α` the
+program is ambiguous, as in GHC. A `GC (Rep a)` constraint rides a
+polymorphic signature until monomorphization fixes `a`.
 
 ### Generics
 
@@ -253,8 +256,10 @@ ordinary library code (`Data.Generics`):
   under head-keyed instance resolution.
 - **Derive synthesis** (`derive_generic`): one `Rep T` family equation;
   `from`/`to` conversion functions as TIR; and per-datatype /
-  constructor / field MARKER types (`__Meta_D_T`, `__Meta_C_T_Con`,
-  `__Meta_S_T_Con_i` — nullary, kind `Type`, never inhabited) carrying
+  constructor / field MARKER types (`__Meta_D·T`, `__Meta_C·T·Con`,
+  `__Meta_S·T·Con·i` — nullary, kind `Type`, never inhabited; a
+  diagnostic spells them `(MetaData "T")`, `(MetaCons "Con")`,
+  `(MetaSel "Con" i)`) carrying
   baked-string `Datatype`/`Constructor`/`Selector` instances
   (`datatypeName`, `datatypeConCount`, `conName`, `conArity`,
   `conIsRecord`, `selName`). Marker-keyed instances are how per-name

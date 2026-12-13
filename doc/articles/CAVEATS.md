@@ -761,10 +761,12 @@ variables (so `Vec (Plus n m) a`-style length arithmetic works — see
 SPEC.md). Two consequences to be aware of:
 
 - **A family is not injective.** From `F a ~ F b` the compiler will not
-  conclude `a ~ b`, and two *stuck* family applications (each blocked on
-  a type variable no equation matches) will not unify. A program that
-  silently relies on such an equality is rejected with a "Cannot unify"
-  error naming the two family applications — annotate to pin the types.
+  conclude `a ~ b`: the equality waits until both arguments are known,
+  and a program in which nothing else fixes them is rejected with a
+  "Cannot unify" error naming the two family applications — annotate to
+  pin the types. A function whose signature mentions a type variable
+  only inside family applications (`idF :: F a -> F a`) can therefore
+  never be called: no use determines `a`.
 - **A non-terminating family is rejected, not run forever.** Reduction
   is bounded; a family whose equation reduces to itself
   (`Loop x = Loop x`) is reported as "type family '…' did not
@@ -777,11 +779,13 @@ SPEC.md). Two consequences to be aware of:
   then provides it at its own type. An instance context and an
   existential constructor's context cannot hold such a constraint
   (HASKDIFF, "Closed type families").
-- **Give the argument that fixes the type first.** An equality with a
-  family application whose argument is not known yet is decided on the
-  spot, as a mismatch — `T True :: T Int` with `data T a = T (F a)` is
-  "Cannot unify 'F a' with 'Bool'". Order the arguments so the
-  determining one comes first, or annotate.
+- **An equality with a family application needs the argument fixed
+  somewhere.** `T True :: T Int` with `data T a = T (F a)` is fine in
+  any order — the equality `F a ~ Bool` waits for `a`. Where nothing in
+  the definition ever fixes it (`h 1 False` with `h :: a -> F a -> F a`:
+  the literal's type is open, and a default is not picked through an
+  equality) the error is "Cannot unify 'F a' with 'Bool'" with the
+  reason; annotate the expression that decides the type.
 - **A family application that is a function type at some types** cannot
   be called through in a polymorphic recursion, or in a function with a
   class context that is used at more than 17 types; that is a compile

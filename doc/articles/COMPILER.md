@@ -673,10 +673,59 @@ unification (`unify_tf` normalizes both sides) and by the monomorphizer.
   dictionary-form copy). An instance method's declared type is the class
   signature reduced at the instance. What stays unreduced after that
   waits on a type variable.
-- *Not there:* an equality between a stuck application over a variable
-  inference has not determined yet and another type is decided where it
-  is met — a mismatch — and not deferred as GHC defers it (the error's
-  note says so).
+- *Equalities that wait.* Unifying a stuck application with a type
+  that is not the same application decides nothing: `F a ~ Bool` holds
+  or fails once `a` is known. `types::unify_deferring` — the checker's
+  unifier, `Checker::unify` — hands such a pair back instead of refusing
+  it and goes on as if it held; so does a variable against a type that
+  mentions it only inside family applications (`a ~ F a` is no occurs
+  failure). Two applications of one family are not unified argument by
+  argument either (a family is not injective; the unifier used to bind
+  `F α ~ F t ⟹ α := t`, which accepted programs GHC calls ambiguous).
+  The pairs are the checker's second kind of wanted, `wanted_eqs`
+  (`WantedEq`: the two types, where the equality arose — the place the
+  caller of the unification names, `unify_at`: an application names its
+  argument; else where the innermost expression being checked begins,
+  `expr_at` — and the GADT givens in force there), kept beside the
+  wanted class constraints and by the
+  same discipline — raised where they arise, rolled back with a failed
+  expression or clause (`pending_mark` / `rollback_pending`; the list is
+  a shared snapshot because, unlike a class wanted, an equality is
+  rewritten in place), judged at the function boundary. What an
+  equality has that a class constraint has not is that deciding it can
+  BIND variables, so it cannot wait for the boundary:
+  `settle_equalities` runs after every unification, applies the new
+  substitution to each equality that mentions a variable it binds and
+  unifies the two sides again. The equality then holds (its bindings
+  join the substitution the unification returns, and the pass repeats
+  until nothing more is bound), still waits — possibly as smaller
+  equalities — or is false. A false equality of the unification under
+  way fails that unification, blamed like any mismatch; one that had
+  been waiting is recorded as failed and reported where it arose, since
+  the unification that solved its last variable is not what is wrong.
+  An equality with no variable left for inference to solve is false at
+  once (`F a ~ Bool` at a rigid `a`), which is the mismatch the unifier
+  reported before there was anything to wait for. This rests on the
+  invariant of the substitution-threading checker that every binding is
+  made by a unification (`Checker::unify`, `unify_refining`) and is in
+  the substitution that call returns. A constructor pattern's refining
+  match defers the same way, the pair read over the original types and
+  under the match's own givens; an equality deferred inside a clause or
+  a case alternative carries the refinements in force
+  (`Checker::eq_givens`), so a variable solved to a rigid index after
+  the alternative still reads as the type the match proved it to be.
+  At a let/where generalization a variable a waiting equality mentions
+  is not quantified (`equality_bound_vars`; GHC keeps such a variable of
+  a local binding monomorphic too), and it is not defaulted (GHC
+  defaults a variable only when every constraint on it is a class
+  constraint on the variable itself). `check_function` settles the
+  equalities once more against the merged substitution of the clauses,
+  before the defaults, and `discharge_wanted_equalities` reports what is
+  left — once per equality, at its first place in the source — before
+  the class constraints are judged, which are then not judged at all
+  (GHC reports no unsolved class constraint beside an unsolved
+  equality). `unify_tf`, the unifier without a place to keep an
+  equality (`Subst::merge`), still refuses one.
 
 ### Kinds: one solution for the program, walked in dependency order (`typechecker/kind.rs`)
 `infer_declared_kinds` (before pass 1) gives every data type, newtype,
@@ -861,7 +910,11 @@ A diagnostic speaks the program's language. Three mechanisms keep that:
   generated definition (`ast::minted`) as the source name it stands for —
   by the checker's table for instance methods, whose generated part is a
   printed type (`Checker::generated_names`), by the name's stem
-  otherwise; a respelled local binder, a wired-in reference, a field
+  otherwise; a generated TYPE by the same table — the metadata marker
+  types of `deriving (Generic)`, which a printed representation contains
+  (`D1 (MetaData "T") (C1 (MetaCons "C") …)`; `register_meta_type`
+  registers each marker with the spelling that says what it stands for);
+  a respelled local binder, a wired-in reference, a field
   selection as the name inside; and the type variables the compiler
   numbered (`types::VAR_MARK`: `a°7246`, `_i°700`) under names chosen
   once for the whole diagnostic (`VarNames`: the signature's name where

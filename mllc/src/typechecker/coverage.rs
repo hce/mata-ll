@@ -1352,7 +1352,7 @@ impl Checker {
             (Ty::Arrow(x1, y1, _), Ty::Arrow(x2, y2, _)) => {
                 self.gadt_reachable(x1, x2) && self.gadt_reachable(y1, y2)
             }
-            _ => self.unify(con_result, scrut).is_ok(),
+            _ => self.unifiable(con_result, scrut),
         }
     }
 }

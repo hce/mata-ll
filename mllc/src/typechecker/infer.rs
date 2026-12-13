@@ -6,6 +6,19 @@
 use super::*;
 use super::coverage::{type_head, written_rows};
 
+/// What is pending of the constraints inference collects, at one point of
+/// a definition's check (`Checker::pending_mark`): how many class
+/// constraints, literal-pattern comparisons and empty cases there are, and
+/// the equalities that wait as they stand (a shared snapshot — they are
+/// rewritten in place as variables are solved, so a count would not bring
+/// them back).
+struct PendingMark {
+    wanted: usize,
+    lit_pat_eq_wanted: usize,
+    empty_cases: usize,
+    wanted_eqs: std::rc::Rc<Vec<WantedEq>>,
+}
+
 /// A `where`/`let` binding's declared type (C6), converted and freshened
 /// by `Checker::local_sig`.
 pub(super) struct LocalSig {
@@ -218,8 +231,24 @@ impl Checker {
 
     /// What is pending of the constraints inference collects, to roll back
     /// to when an expression fails (`recover`).
-    fn pending_mark(&self) -> (usize, usize, usize) {
-        (self.wanted.len(), self.lit_pat_eq_wanted.len(), self.empty_cases.len())
+    fn pending_mark(&self) -> PendingMark {
+        PendingMark {
+            wanted: self.wanted.len(),
+            lit_pat_eq_wanted: self.lit_pat_eq_wanted.len(),
+            empty_cases: self.empty_cases.len(),
+            wanted_eqs: self.wanted_eqs.clone(),
+        }
+    }
+
+    /// Roll the pending constraints back to `mark`: what was raised since
+    /// is dropped, and the equalities that were waiting then wait again as
+    /// they stood — an equality the abandoned part had solved or rewritten
+    /// was solved with bindings that are abandoned with it.
+    fn rollback_pending(&mut self, mark: PendingMark) {
+        self.wanted.truncate(mark.wanted);
+        self.lit_pat_eq_wanted.truncate(mark.lit_pat_eq_wanted);
+        self.empty_cases.truncate(mark.empty_cases);
+        self.wanted_eqs = mark.wanted_eqs;
     }
 
     /// ONE MISTAKE, ONE REPORT. An expression whose check failed is
@@ -233,14 +262,12 @@ impl Checker {
     /// this stopped at the first of each equation). What the failed
     /// expression would have determined is lost with it, so everything
     /// that could only be judged with that knowledge is left unjudged:
-    /// the class constraints the expression raised are dropped here, and
-    /// the definition's remaining ones are not reported
+    /// the class constraints and the equalities the expression raised are
+    /// dropped here, and the definition's remaining ones are not reported
     /// (`discharge_wanted_constraints`, GHC's rule: an insoluble equality
     /// suppresses the unsolved-class reports).
-    fn recover(&mut self, e: DiagnosticKind, mark: (usize, usize, usize), at: Option<Span>) -> Ty {
-        self.wanted.truncate(mark.0);
-        self.lit_pat_eq_wanted.truncate(mark.1);
-        self.empty_cases.truncate(mark.2);
+    fn recover(&mut self, e: DiagnosticKind, mark: PendingMark, at: Option<Span>) -> Ty {
+        self.rollback_pending(mark);
         let ctx = self.error_ctx.take()
             .or_else(|| self.context_now())
             .unwrap_or_else(|| "this definition".to_string());
@@ -302,6 +329,10 @@ impl Checker {
     pub(super) fn check_function(&mut self, name: &str, clauses: &[Clause], declared_ty: &Ty) -> Option<TFunction> {
         self.current_fn = Some(name.to_string());
         self.wanted.clear();
+        self.wanted_eqs = std::rc::Rc::new(Vec::new());
+        self.eq_givens.clear();
+        self.eq_site = None;
+        self.expr_at = None;
         self.empty_cases.clear();
         self.lit_pat_eq_wanted.clear();
         self.binder_types.clear();
@@ -467,9 +498,10 @@ impl Checker {
             // unification recording it died with the clause). Dropping them is
             // safe: the clause's own error is reported and fails compilation,
             // and once it is fixed the constraints are checked for real.
-            let wanted_before = self.wanted.len();
-            let lit_pat_before = self.lit_pat_eq_wanted.len();
-            let empty_cases_before = self.empty_cases.len();
+            // The equalities that wait are snapshot with them, for the same
+            // reason: one the failed clause raised is dropped, and one an
+            // earlier clause left is as that clause left it.
+            let mark = self.pending_mark();
             let errors_before = self.errors.len();
             match self.check_clause(clause, &fresh_ty, &sig_skolems, &clause_ctx) {
                 Ok((tc, clause_subst)) => {
@@ -483,10 +515,21 @@ impl Checker {
                     // unsolved class constraint next to an insoluble
                     // equality either. The other equations' constraints
                     // are theirs and are judged.
+                    //
+                    // An equality is dropped on the same ground while it
+                    // merely waits. One that has turned out FALSE is a
+                    // mistake of its own — the types that made it false
+                    // were determined, by unifications that stand — and
+                    // is reported beside the other, as GHC reports every
+                    // insoluble equality.
                     if self.errors.len() > errors_before {
-                        self.wanted.truncate(wanted_before);
-                        self.lit_pat_eq_wanted.truncate(lit_pat_before);
-                        self.empty_cases.truncate(empty_cases_before);
+                        let before = mark.wanted_eqs.len();
+                        let kept: Vec<WantedEq> = self.wanted_eqs.iter().enumerate()
+                            .filter(|(i, eq)| *i < before || eq.failed.is_some())
+                            .map(|(_, eq)| eq.clone())
+                            .collect();
+                        self.rollback_pending(mark);
+                        self.wanted_eqs = std::rc::Rc::new(kept);
                     }
                     tclauses.push(tc);
                     // Merge, don't just compose: each clause is checked against
@@ -505,9 +548,7 @@ impl Checker {
                     overall_subst = overall_subst.merge(&clause_subst);
                 }
                 Err(e) => {
-                    self.wanted.truncate(wanted_before);
-                    self.lit_pat_eq_wanted.truncate(lit_pat_before);
-                    self.empty_cases.truncate(empty_cases_before);
+                    self.rollback_pending(mark);
                     // The error is where inference found it (`error_span`);
                     // the clause head is the fallback for one that is about
                     // the equation itself (its arity against a type that is
@@ -578,6 +619,22 @@ impl Checker {
                 cx.at_dict = at_dict;
             }
         }
+        // ---- The equalities that wait, against the function's whole
+        // substitution: each clause's unifications have already been seen
+        // by them one by one (`settle_equalities`); this is the same step
+        // for the substitution as merged, and what an equality binds now
+        // is the function's like any other binding. Before the defaults,
+        // because a variable an equality still mentions is not one a
+        // default may pick (`equality_bound_vars`). ----
+        if !self.wanted_eqs.is_empty() {
+            let outer = std::mem::take(&mut self.eq_givens);
+            // (Only equalities that have been waiting are settled here: none
+            // is this call's own, so it cannot fail.)
+            if let Ok(s) = self.settle_equalities(overall_subst.clone(), Vec::new(), None) {
+                overall_subst = s;
+            }
+            self.eq_givens = outer;
+        }
         // ---- Numeric defaulting (`default (Integer, Number)` — GHC's
         // Haskell-2010 `default (Integer, Double)`, with Number standing in for
         // Double). An unconstrained literal defaults to arbitrary-precision
@@ -623,6 +680,12 @@ impl Checker {
             .collect();
 
         let span = clauses.first().map(|c| c.span).unwrap_or_default();
+        // The equalities first: a class constraint is judged only when
+        // every type it could depend on is decided.
+        if self.discharge_wanted_equalities(name, span, &overall_subst) {
+            self.wanted.clear();
+            self.empty_cases.clear();
+        }
         self.discharge_wanted_constraints(
             name, span, &final_ty, &declared_cvars, &compound_givens, &overall_subst, &demote, &renames);
         // Coverage of the equations' patterns — every argument column, and
@@ -1008,6 +1071,7 @@ impl Checker {
             mentioned.extend(fvs);
         }
         kept.extend(fresh_ty.apply_subst(subst).free_vars());
+        kept.extend(self.equality_bound_vars(subst));
         let out: HashMap<TyVar, Ty> = mentioned.into_iter()
             .filter(|v| !kept.contains(v))
             .map(|v| (v, Ty::Unit))
@@ -1056,6 +1120,9 @@ impl Checker {
         }
 
         let sig_vars = fresh_ty.apply_subst(subst).free_vars();
+        // A variable an unsolved equality mentions is not defaulted
+        // (`equality_bound_vars`).
+        let equality_bound = self.equality_bound_vars(subst);
         // Accumulate the chosen defaults as a plain map. Each candidate
         // variable is a distinct map key and every image is a ground default
         // type (`Int`/`Number`), so folding candidates in with `merge` (as
@@ -1067,7 +1134,7 @@ impl Checker {
         for (v, info) in &groups {
             // A variable that survives in the binding's own type is genuinely
             // polymorphic — the caller (or its declared context) discharges it.
-            if sig_vars.contains(v) { continue; }
+            if sig_vars.contains(v) || equality_bound.contains(v) { continue; }
             // All residual classes standard, at least one numeric (GHC's rule).
             // A user (non-standard) class on the variable blocks defaulting
             // exactly as in GHC — such a use is genuinely ambiguous.
@@ -1201,6 +1268,31 @@ impl Checker {
             local_env = local_env.refined(&givens);
         }
         let expected_ret = remaining_ty.apply_subst(&subst).demote_skolems(&givens);
+        // The refinements hold for everything the clause's right-hand side
+        // contains — its where-bindings, guards and body — and so for
+        // every equality that is deferred there (`WantedEq::givens`).
+        let outer_givens = self.eq_givens.clone();
+        Self::extend_givens(&mut self.eq_givens, givens.clone());
+        let r = self.check_clause_rhs(
+            clause, fun_ty, ctx, local_env, subst, expected_ret, tpatterns, skolems_before);
+        self.eq_givens = outer_givens;
+        r
+    }
+
+    /// The right-hand side of one equation — where-bindings, guards, body
+    /// — in the environment its patterns made (`check_clause_in`).
+    #[allow(clippy::too_many_arguments)]
+    fn check_clause_rhs(
+        &mut self,
+        clause: &Clause,
+        fun_ty: &Ty,
+        ctx: &str,
+        mut local_env: TypeEnv,
+        mut subst: Subst,
+        expected_ret: Ty,
+        tpatterns: Vec<TPattern>,
+        skolems_before: usize,
+    ) -> Result<(TClause, Subst), DiagnosticKind> {
 
         // Pre-register where-bound names so the group is mutually recursive
         // (a binding sees itself and its siblings at the shared monomorphic
@@ -1299,7 +1391,10 @@ impl Checker {
                 local_env.insert(ld.name.clone(), old_scheme.apply_subst(&subst));
             }
         }
-        let constraint_bound = self.constraint_bound_vars(&subst);
+        let mut constraint_bound = self.constraint_bound_vars(&subst);
+        // Nor is a variable generalized that an equality still waiting
+        // mentions (`equality_bound_vars`).
+        constraint_bound.extend(self.equality_bound_vars(&subst));
         let mut where_schemes: Vec<Scheme> = Vec::with_capacity(clause.where_binds.len());
         let mut quantified: HashSet<TyVar> = HashSet::new();
         for (ld, reg_ty) in clause.where_binds.iter().zip(&where_reg_tys) {
@@ -1344,8 +1439,7 @@ impl Checker {
                 // class constraint on it — spuriously unresolved.
                 let cond_env = local_env.applied(&subst);
                 let (tcond, cond_ty, s1) = self.infer_expr(&guard.condition, &cond_env)?;
-                let s2 = self.unify(&cond_ty.apply_subst(&s1), &Ty::Con("Bool".into()))
-                    .inspect_err(|_| self.blame(guard.condition.fault()))?;
+                let s2 = self.unify_at(&cond_ty.apply_subst(&s1), &Ty::Con("Bool".into()), guard.condition.fault())?;
                 let combined = s1.compose(&s2);
                 subst = subst.compose(&combined);
                 let body_env = local_env.applied(&subst);
@@ -1691,8 +1785,7 @@ impl Checker {
                     env.apply_subst_mut(&us);
                 }
                 // The definition against its uses in the group: at the binding.
-                let us = ck.unify(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst))
-                    .inspect_err(|_| ck.blame(bind.span))?;
+                let us = ck.unify_at(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst), bind.span)?;
                 subst.compose_with(&us);
                 env.apply_subst_mut(&us);
                 Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te })
@@ -1751,7 +1844,13 @@ impl Checker {
         // `constraint_bound_vars`): `Monad (ST s)` from a do-block's `>>=`
         // pins nothing, `Num a` from a literal pins `a`. Computed once per
         // group over every pending wanted.
-        let constraint_bound = self.constraint_bound_vars(&subst);
+        let mut constraint_bound = self.constraint_bound_vars(&subst);
+        // The same for a variable an equality still waiting mentions
+        // (`equality_bound_vars`): GHC would quantify the binding over
+        // the equality itself; here the variable stays the enclosing
+        // definition's, and the equality is decided by how the binding is
+        // used.
+        constraint_bound.extend(self.equality_bound_vars(&subst));
         // Generalize ALL binds against the outer environment BEFORE inserting
         // any of the new schemes: a sibling's scheme is not part of the outer
         // environment and must not influence what a binding may quantify.
@@ -2241,8 +2340,12 @@ impl Checker {
             // is erased.
             Pattern::Spanned(span, inner) => {
                 let outer = self.arising_at.replace(*span);
+                // (An equality the pattern's match leaves waiting is
+                // reported at the pattern too.)
+                let outer_site = self.eq_site.replace(*span);
                 let r = self.check_pattern(inner, expected, env);
                 self.arising_at = outer;
+                self.eq_site = outer_site;
                 if r.is_err() {
                     self.blame(Some(*span));
                 }
@@ -2281,7 +2384,7 @@ impl Checker {
     /// earlier image may still mention a skolem the nested pattern refines
     /// (`a ~ [b]` then `b ~ Int`), so the earlier images are resolved
     /// through the new givens.
-    fn extend_givens(acc: &mut SkolemMap, new: SkolemMap) {
+    pub(super) fn extend_givens(acc: &mut SkolemMap, new: SkolemMap) {
         if new.is_empty() {
             return;
         }
@@ -2321,6 +2424,10 @@ impl Checker {
     pub(super) fn infer_expr(&mut self, expr: &Expr, env: &TypeEnv) -> Result<(TExpr, Ty, Subst), DiagnosticKind> {
         let mark = self.pending_mark();
         let outer = self.arising_at;
+        let outer_at = self.expr_at;
+        if let Some(start) = expr.start() {
+            self.expr_at = Some(start);
+        }
         let inner = self.enter_marked(expr);
         let r = if self.expr_depth >= crate::MAX_NESTING_DEPTH {
             Err(Self::expr_too_deep())
@@ -2330,6 +2437,7 @@ impl Checker {
             self.expr_depth -= 1;
             r
         };
+        self.expr_at = outer_at;
         // Where this expression is, should its check have failed: where it
         // begins, or — a compound the compiler wrote, an expression whose
         // marker a caller took off — the innermost marked expression it
@@ -2601,8 +2709,7 @@ impl Checker {
             }
             Expr::If { cond, then_branch, else_branch } => {
                 let (tc, cond_ty, s1) = self.infer_expr(cond, env)?;
-                let sb = self.unify(&cond_ty, &Ty::Con("Bool".into()))
-                    .inspect_err(|_| self.blame(cond.fault()))?;
+                let sb = self.unify_at(&cond_ty, &Ty::Con("Bool".into()), cond.fault())?;
                 let s1 = s1.compose(&sb);
                 let env2 = env.applied(&s1);
                 let (tt, then_ty, s2) = self.infer_expr(then_branch, &env2)?;
@@ -2610,8 +2717,7 @@ impl Checker {
                 let (te, else_ty, s3) = self.infer_expr(else_branch, &env3)?;
                 // then/else agree cleanly on their own; a mismatch reconciling
                 // them belongs at the else branch, not the clause head.
-                let s4 = self.unify(&then_ty.apply_subst(&s3), &else_ty)
-                    .inspect_err(|_| self.blame(else_branch.fault()))?;
+                let s4 = self.unify_at(&then_ty.apply_subst(&s3), &else_ty, else_branch.fault())?;
                 let final_ty = then_ty.apply_subst(&s3).apply_subst(&s4);
                 Ok((
                     TExpr::new(TExprKind::If {
@@ -2891,8 +2997,7 @@ impl Checker {
                     ));
                     // A statement that is no action of the block's monad
                     // is where the error is.
-                    let s_unify = self.unify(&op_ty, &expected_op)
-                        .inspect_err(|_| self.blame(lhs.fault()))?;
+                    let s_unify = self.unify_at(&op_ty, &expected_op, lhs.fault())?;
                     subst.compose_with(&s_unify);
                     local_env.apply_subst_mut(&s_unify);
                     let bound_ty = param_ty.apply_subst(&s_unify);
@@ -2942,8 +3047,7 @@ impl Checker {
         for (tstmt, stmt) in typed_stmts.iter().zip(&stmts).rev() {
             if let (TypedStmt::Bind(tb), BindStmt::Bind { lhs, .. }) = (tstmt, stmt) {
                 let rt = tb.result_ty.apply_subst(&subst);
-                let s = self.unify(&rt, &cont_ty.apply_subst(&subst))
-                    .inspect_err(|_| self.blame(cont_at))?;
+                let s = self.unify_at(&rt, &cont_ty.apply_subst(&subst), cont_at)?;
                 subst.compose_with(&s);
                 cont_ty = rt.apply_subst(&s);
                 cont_at = lhs.start();
@@ -3071,32 +3175,46 @@ impl Checker {
                 branch.guards.len(),
                 if branch.body.is_some() { "Some" } else { "None" },
             );
-            let mut tguards = Vec::new();
-            for guard in &branch.guards {
-                let genv = Self::branch_env(&branch_env, &subst, &givens);
-                let (tcond, cond_ty, gs1) = self.infer_expr(&guard.condition, &genv)?;
-                let gs2 = self.unify(&cond_ty.apply_subst(&gs1), &Ty::Con("Bool".into()))
-                    .inspect_err(|_| self.blame(guard.condition.fault()))?;
-                subst = subst.compose(&gs1).compose(&gs2);
-                let genv2 = Self::branch_env(&branch_env, &subst, &givens);
-                let ret = result_ty.apply_subst(&subst).demote_skolems(&givens);
-                let (tgbody, gbs) = self.check_branch_body(&guard.body, &ret, &genv2, checking, refined)?;
-                subst = subst.compose(&gbs);
-                tguards.push(TGuard { condition: tcond, body: tgbody });
-            }
-
-            let tb = match &branch.body {
-                Some(body) => {
-                    let benv = Self::branch_env(&branch_env, &subst, &givens);
+            // The branch's refinements hold for its guards and its body,
+            // and for every equality deferred there (`WantedEq::givens`).
+            let outer_givens = (!givens.is_empty()).then(|| {
+                let outer = self.eq_givens.clone();
+                Self::extend_givens(&mut self.eq_givens, givens.clone());
+                outer
+            });
+            let rhs = (|| -> Result<(Vec<TGuard>, Option<TExpr>), DiagnosticKind> {
+                let mut tguards = Vec::new();
+                for guard in &branch.guards {
+                    let genv = Self::branch_env(&branch_env, &subst, &givens);
+                    let (tcond, cond_ty, gs1) = self.infer_expr(&guard.condition, &genv)?;
+                    let gs2 = self.unify_at(
+                        &cond_ty.apply_subst(&gs1), &Ty::Con("Bool".into()), guard.condition.fault())?;
+                    subst = subst.compose(&gs1).compose(&gs2);
+                    let genv2 = Self::branch_env(&branch_env, &subst, &givens);
                     let ret = result_ty.apply_subst(&subst).demote_skolems(&givens);
-                    let (tb, body_subst) = self.check_branch_body(body, &ret, &benv, checking, refined)?;
-                    subst = subst.compose(&body_subst);
-                    Some(tb)
+                    let (tgbody, gbs) = self.check_branch_body(&guard.body, &ret, &genv2, checking, refined)?;
+                    subst = subst.compose(&gbs);
+                    tguards.push(TGuard { condition: tcond, body: tgbody });
                 }
-                // A guarded branch: its guard bodies were checked
-                // against the result type above; there is no body.
-                None => None,
-            };
+
+                let tb = match &branch.body {
+                    Some(body) => {
+                        let benv = Self::branch_env(&branch_env, &subst, &givens);
+                        let ret = result_ty.apply_subst(&subst).demote_skolems(&givens);
+                        let (tb, body_subst) = self.check_branch_body(body, &ret, &benv, checking, refined)?;
+                        subst = subst.compose(&body_subst);
+                        Some(tb)
+                    }
+                    // A guarded branch: its guard bodies were checked
+                    // against the result type above; there is no body.
+                    None => None,
+                };
+                Ok((tguards, tb))
+            })();
+            if let Some(outer) = outer_givens {
+                self.eq_givens = outer;
+            }
+            let (tguards, tb) = rhs?;
             // The case's result outlives the branch, so an unpacked
             // existential's skolem must not appear in it (e.g.
             // `case s of Foo x -> x`). Leaks into longer-lived types
@@ -3222,9 +3340,8 @@ impl Checker {
                 .inspect_err(|_| self.blame(body.fault()));
         }
         let (tb, body_ty, body_subst) = self.infer_expr(body, env)?;
-        let s = self.unify(&ret.apply_subst(&body_subst), &body_ty)
+        let s = self.unify_at(&ret.apply_subst(&body_subst), &body_ty, body.fault())
             .inspect_err(|_| {
-                self.blame(body.fault());
                 if refined {
                     self.inferred_result_refinement_note();
                 }
@@ -3313,8 +3430,7 @@ impl Checker {
             if let Ty::Forall(..) = **param_ty {
                 let (skolem_body, skolems) = self.skolemize_rank2_param(param_ty);
                 // Directly check the argument against the skolemized param type
-                let s_arg = self.unify(&arg_ty, &skolem_body)
-                    .inspect_err(|_| self.blame(arg.fault()))?;
+                let s_arg = self.unify_at(&arg_ty, &skolem_body, arg.fault())?;
                 // Connect return type
                 let s_ret = self.unify(&ret_ty, &func_ret.apply_subst(&s_arg))?;
                 let combined = s_arg.compose(&s_ret);
@@ -3326,13 +3442,14 @@ impl Checker {
                 // its parameter type and this argument: the argument is
                 // what is wrong (GHC: "In the first argument of 'f',
                 // namely 'x'").
-                self.unify(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult))
-                    .inspect_err(|_| self.blame(arg.fault()))?
+                self.unify_at(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult), arg.fault())?
             }
         } else {
             // Not (yet) a function type: the application as a whole is
-            // blamed, by `infer_expr`.
-            self.unify(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult))?
+            // blamed, by `infer_expr` — it begins where its function does,
+            // which is also where an equality is reported that waits for
+            // the function's type to become one (`Fn a ~ b -> c`).
+            self.unify_sited(&func_ty, &Ty::arrow_m(arg_ty, ret_ty.clone(), app_mult), func.start())?
         };
 
         let final_ty = ret_ty.apply_subst(&s3);
@@ -3363,8 +3480,7 @@ impl Checker {
             Ty::arrow_m(source_ty, ret_ty.clone(), m_source),
             m_each,
         );
-        let s2 = self.unify(&head_ty.apply_subst(&s1), &wanted)
-            .inspect_err(|_| self.blame(source.fault()))?;
+        let s2 = self.unify_at(&head_ty.apply_subst(&s1), &wanted, source.fault())?;
         let subst = s0.compose(&s1).compose(&s2);
         let env2 = env.applied(&subst);
         let (teach, s3) = self.check_lambda(params, body, &each_ty.apply_subst(&subst), &env2)?;
@@ -3539,6 +3655,10 @@ impl Checker {
         // Position markers come off here, as in `infer_expr`.
         let mark = self.pending_mark();
         let outer = self.arising_at;
+        let outer_at = self.expr_at;
+        if let Some(start) = expr.start() {
+            self.expr_at = Some(start);
+        }
         let inner = self.enter_marked(expr);
         let r = if self.expr_depth >= crate::MAX_NESTING_DEPTH {
             Err(Self::expr_too_deep())
@@ -3548,6 +3668,7 @@ impl Checker {
             self.expr_depth -= 1;
             r
         };
+        self.expr_at = outer_at;
         let here = expr.start().or(self.arising_at);
         self.arising_at = outer;
         match r {
@@ -3588,8 +3709,7 @@ impl Checker {
             }
             Expr::If { cond, then_branch, else_branch } => {
                 let (tc, cond_ty, s1) = self.infer_expr(cond, env)?;
-                let sb = self.unify(&cond_ty, &Ty::Con("Bool".into()))
-                    .inspect_err(|_| self.blame(cond.fault()))?;
+                let sb = self.unify_at(&cond_ty, &Ty::Con("Bool".into()), cond.fault())?;
                 let s1 = s1.compose(&sb);
                 let env2 = env.applied(&s1);
                 let (tt, s2) = self.check_expr_typed(then_branch, &expected.apply_subst(&s1), &env2)

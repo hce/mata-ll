@@ -380,6 +380,20 @@ impl Ty {
         }
     }
 
+    /// Is there an arrow in this type whose multiplicity inference has not
+    /// decided (`Mult::Var`)?
+    pub fn has_flexible_mult(&self) -> bool {
+        match self {
+            Ty::Con(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) | Ty::Var(_) => false,
+            Ty::Arrow(a, b, m) => {
+                matches!(m, Mult::Var(_)) || a.has_flexible_mult() || b.has_flexible_mult()
+            }
+            Ty::App(a, b) => a.has_flexible_mult() || b.has_flexible_mult(),
+            Ty::List(a) | Ty::IO(a) | Ty::LuaIO(_, a) | Ty::Forall(_, a) => a.has_flexible_mult(),
+            Ty::Tuple(es) => es.iter().any(|e| e.has_flexible_mult()),
+        }
+    }
+
     /// Collect the ids of EVERY multiplicity variable on this type's arrows —
     /// flexible (`Mult::Var`) and rigid (`Mult::Rigid`) alike. This is the
     /// "could a substitution's multiplicity bindings rewrite this type?"
@@ -1320,8 +1334,9 @@ fn peel_app(ty: &Ty) -> (&Ty, Vec<&Ty>) {
 /// equation matched, typically because a scrutinee position holds a type
 /// variable.) Such an application is irreducible for now and must NOT be
 /// unified structurally: a family is not assumed injective, so `F a ~ F b`
-/// may not conclude `a ~ b`. It behaves like an opaque, rigid-ish type that
-/// only unifies with a syntactically identical one (or binds a variable).
+/// may not conclude `a ~ b`. It is equal to a syntactically identical one
+/// and a variable can be bound to it; whether it is equal to any other
+/// type is not decided while it is stuck (`unify_deferring`).
 fn is_stuck_family_app(ty: &Ty, fams: &TyFamilies) -> bool {
     let (head, _args) = peel_app(ty);
     matches!(head, Ty::Con(name) if fams.contains(name))
@@ -1629,7 +1644,7 @@ fn tf_compatible(earlier: &(Vec<Ty>, Ty), later: &(Vec<Ty>, Ty)) -> bool {
     };
     let (lhs1, rhs1) = side(earlier, "__tfc1_");
     let (lhs2, rhs2) = side(later, "__tfc2_");
-    match unify_inner(&lhs1, &lhs2, &TyFamilies::new()) {
+    match unify_inner(&lhs1, &lhs2, &TyFamilies::new(), &mut Deferred::off()) {
         Ok(s) => rhs1.apply_subst(&s) == rhs2.apply_subst(&s),
         Err(DiagnosticKind::OccursCheck(..)) => false,
         Err(_) => true,
@@ -2022,12 +2037,14 @@ pub type SkolemMap = HashMap<u32, Ty>;
 /// binding. A skolem variable that was equated with a bare flexible
 /// variable is turned around (`flex := skolem`): the flexible variable is
 /// the one that adopts the rigid type, no refinement is needed.
-pub fn unify_refining(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<(Subst, SkolemMap), DiagnosticKind> {
+pub fn unify_refining(
+    t1: &Ty, t2: &Ty, fams: &TyFamilies, deferred: &mut Vec<(Ty, Ty)>,
+) -> Result<(Subst, SkolemMap), DiagnosticKind> {
     let mut sks: Vec<(String, u32)> = Vec::new();
     t1.collect_skolems(&mut sks);
     t2.collect_skolems(&mut sks);
     if sks.is_empty() || head_is_skolem(t1) || head_is_skolem(t2) {
-        return Ok((unify_tf(t1, t2, fams)?, SkolemMap::new()));
+        return Ok((unify_deferring(t1, t2, fams, deferred)?, SkolemMap::new()));
     }
     let as_var = |name: &str, id: u32| TyVar { name: format!("__sk_{}", name), id };
     let mut promote: SkolemMap = HashMap::new();
@@ -2037,7 +2054,8 @@ pub fn unify_refining(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<(Subst, Sko
         back.insert(as_var(name, *id), Ty::Skolem(name.clone(), *id));
     }
     let back = Subst::from_map(back);
-    let raw = unify_tf(&t1.demote_skolems(&promote), &t2.demote_skolems(&promote), fams)
+    let mut raw_deferred: Vec<(Ty, Ty)> = Vec::new();
+    let raw = unify_deferring(&t1.demote_skolems(&promote), &t2.demote_skolems(&promote), fams, &mut raw_deferred)
         .map_err(|e| match e {
             // Report the failure over the ORIGINAL types: the promoted
             // variables are an internal device and must not be shown.
@@ -2077,6 +2095,14 @@ pub fn unify_refining(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<(Subst, Sko
     for img in givens.values_mut() {
         *img = img.apply_subst(&subst);
     }
+    // An equality the match left undecided is one between the ORIGINAL
+    // types: the promoted variables go back to their skolems, and the
+    // match's own givens hold for it (`G a (F a)` against `G Int Bool`
+    // leaves `F a ~ Bool` beside `a ~ Int`, which is `F Int ~ Bool`).
+    for (l, r) in raw_deferred {
+        let read = |t: Ty| t.apply_subst(&raw).apply_subst(&back).demote_skolems(&givens);
+        deferred.push((read(l), read(r)));
+    }
     Ok((subst, givens))
 }
 
@@ -2094,14 +2120,93 @@ fn head_is_skolem(t: &Ty) -> bool {
 /// both sides before matching, so length arithmetic like `Plus 'Z m ~ m` and
 /// `Plus ('S n) m ~ 'S (Plus n m)` succeeds. When `fams` is empty this is the
 /// plain syntactic unifier (no normalization overhead).
+///
+/// An equality this unifier cannot decide — one side is a family
+/// application that does not reduce (yet) and the other is a different
+/// type — is a MISMATCH here: this is the unifier for a caller that has
+/// nowhere to keep an undecided equality (`Subst::merge`, a probe). The
+/// checker's own unification is `unify_deferring`.
 pub fn unify_tf(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticKind> {
+    unify_go(t1, t2, fams, &mut Deferred::off())
+}
+
+/// `unify_tf` for the type checker: an equality that cannot be decided
+/// where it is met is not refused but handed back in `deferred`, as the
+/// pair of (normal-form) types that must turn out equal, and unification
+/// goes on as if it held. GHC's rule for a wanted equality over a type
+/// family application: `F a ~ Bool` is neither true nor false while `a` is
+/// unknown, so it waits — the caller (`Checker::unify`) keeps it beside
+/// the wanted class constraints and looks at it again whenever a variable
+/// it mentions is solved.
+///
+/// What is deferred:
+///   * a family application that does not reduce against any type that is
+///     not syntactically the same application (a family is not injective:
+///     `F a ~ F b` says nothing about `a` and `b`, so it waits like every
+///     other such equality and binds nothing);
+///   * a variable against a type that mentions it only inside family
+///     applications (`a ~ F a`, `a ~ [F a]` are no occurs-check failures:
+///     the application may reduce to a type without `a`).
+///
+/// A pair is recorded as it stood when it was met; the caller applies the
+/// returned substitution to it.
+pub fn unify_deferring(
+    t1: &Ty, t2: &Ty, fams: &TyFamilies, deferred: &mut Vec<(Ty, Ty)>,
+) -> Result<Subst, DiagnosticKind> {
     if fams.is_empty() {
-        return unify_inner(t1, t2, fams);
+        return unify_inner(t1, t2, fams, &mut Deferred::off());
+    }
+    let mut sink = Deferred { on: true, eqs: std::mem::take(deferred) };
+    let r = unify_go(t1, t2, fams, &mut sink);
+    *deferred = sink.eqs;
+    r
+}
+
+/// Where a unification keeps the equalities it cannot decide
+/// (`unify_deferring`), or `off` for one that refuses them (`unify_tf`).
+struct Deferred {
+    on: bool,
+    eqs: Vec<(Ty, Ty)>,
+}
+
+impl Deferred {
+    fn off() -> Deferred {
+        Deferred { on: false, eqs: Vec::new() }
+    }
+}
+
+/// One unification step: both sides to family normal form, then the
+/// structural core.
+fn unify_go(t1: &Ty, t2: &Ty, fams: &TyFamilies, defer: &mut Deferred) -> Result<Subst, DiagnosticKind> {
+    if fams.is_empty() {
+        return unify_inner(t1, t2, fams, defer);
     }
     let mut fuel = TF_FUEL;
     let n1 = tf_normalize(t1, fams, &mut fuel)?;
     let n2 = tf_normalize(t2, fams, &mut fuel)?;
-    unify_inner(&n1, &n2, fams)
+    unify_inner(&n1, &n2, fams, defer)
+}
+
+/// Does `v` occur in `ty` outside every family application? Such an
+/// occurrence is rigid — no reduction can remove it — so `v ~ ty` has no
+/// solution (the occurs check); an occurrence inside an application may
+/// reduce away.
+fn occurs_outside_families(ty: &Ty, v: &TyVar, fams: &TyFamilies) -> bool {
+    if let Some((_, _, extra)) = tf_saturated(ty, fams) {
+        // The arguments beyond the family's arity are outside it.
+        return extra.iter().any(|t| occurs_outside_families(t, v, fams));
+    }
+    match ty {
+        Ty::Var(w) => w == v,
+        Ty::Con(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => false,
+        Ty::App(a, b) | Ty::Arrow(a, b, _) => {
+            occurs_outside_families(a, v, fams) || occurs_outside_families(b, v, fams)
+        }
+        Ty::List(e) | Ty::IO(e) => occurs_outside_families(e, v, fams),
+        Ty::LuaIO(s, e) => s == v || occurs_outside_families(e, v, fams),
+        Ty::Forall(bound, inner) => bound != v && occurs_outside_families(inner, v, fams),
+        Ty::Tuple(es) => es.iter().any(|e| occurs_outside_families(e, v, fams)),
+    }
 }
 
 /// Unify two arrow multiplicities. Equal constants unify; a flexible
@@ -2126,9 +2231,10 @@ fn unify_mult(m1: Mult, m2: Mult) -> Option<Subst> {
 
 /// The structural core of unification. `t1`/`t2` are already in
 /// family-normal-form when `fams` is non-empty; recursive calls go back
-/// through `unify_tf` so a substitution that exposes a new reduction is
-/// re-normalized.
-fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticKind> {
+/// through `unify_go` so a substitution that exposes a new reduction is
+/// re-normalized. `defer` takes the equalities that cannot be decided
+/// (`unify_deferring`).
+fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies, defer: &mut Deferred) -> Result<Subst, DiagnosticKind> {
     match (t1, t2) {
         (Ty::Con(a), Ty::Con(b)) if a == b => Ok(Subst::empty()),
         (Ty::Promoted(a), Ty::Promoted(b)) if a == b => Ok(Subst::empty()),
@@ -2175,13 +2281,21 @@ fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticK
         // polymorphic argument is being supplied.
         (Ty::Forall(v1, b1), Ty::Forall(v2, b2)) => {
             let constant = fresh_forall_constant(&v1.name);
-            let s = unify_tf(
+            let deferred_before = defer.eqs.len();
+            let s = unify_go(
                 &b1.apply_subst(&Subst::singleton(v1.clone(), constant.clone())),
                 &b2.apply_subst(&Subst::singleton(v2.clone(), constant.clone())),
-                fams,
+                fams, defer,
             ).map_err(|_| DiagnosticKind::Mismatch(t1.clone(), t2.clone()))?;
             let Ty::Skolem(cname, cid) = &constant else { unreachable!() };
             if s.map.values().any(|img| img.contains_skolem(cname, *cid)) {
+                return Err(DiagnosticKind::Mismatch(t1.clone(), t2.clone()));
+            }
+            // Nor may the constant leave in an equality that waits: it
+            // would be judged where the bound variable is not in scope.
+            if defer.eqs[deferred_before..].iter().any(|(l, r)| {
+                l.contains_skolem(cname, *cid) || r.contains_skolem(cname, *cid)
+            }) {
                 return Err(DiagnosticKind::Mismatch(t1.clone(), t2.clone()));
             }
             Ok(s)
@@ -2207,6 +2321,14 @@ fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticK
             if t == &Ty::Var(v.clone()) {
                 Ok(Subst::empty())
             } else if t.occurs(v) {
+                // `a ~ F a`: the variable occurs only where a reduction
+                // may remove it, so this is an equality that waits, not an
+                // infinite type (GHC does not report an occurs check under
+                // a type family either).
+                if defer.on && !occurs_outside_families(t, v, fams) {
+                    defer.eqs.push((Ty::Var(v.clone()), t.clone()));
+                    return Ok(Subst::empty());
+                }
                 Err(DiagnosticKind::OccursCheck(v.clone(), t.clone()))
             } else {
                 Ok(Subst::singleton(v.clone(), t.clone()))
@@ -2215,50 +2337,28 @@ fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticK
 
         // Stuck (irreducible) type-family applications. After normalization
         // these did not reduce — a scrutinee is a type variable no equation
-        // matches yet. A family is NOT assumed injective, so we must not unify
-        // two family applications structurally (that would wrongly conclude
-        // `a ~ b` from `F a ~ F b`). Two stuck applications unify only when
-        // they are syntactically identical (e.g. `Plus n m ~ Plus n m`, which
-        // is exactly what a length-tracking recursion produces); anything else
-        // is left as an unprovable equality and rejected. A stuck app versus a
+        // matches yet. Such an application is equal to itself
+        // (`Plus n m ~ Plus n m`, which is exactly what a length-tracking
+        // recursion produces, and `Rep a ~ Rep a` inside a function
+        // generic in `a`), and whether it is equal to anything else is not
+        // known here: `F a ~ Bool` holds or fails once `a` is known. A
+        // family is NOT assumed injective, so two applications of one
+        // family are not unified argument by argument either — `F a ~ F b`
+        // does not say `a ~ b` (with `F Int = F Bool` both would be wrong
+        // to conclude), it waits like any other. The equality is handed
+        // to the caller to keep (`unify_deferring`); a unifier with
+        // nowhere to keep it refuses it. A stuck application versus a
         // type variable was already handled by the `Var` arm above (which
-        // binds it, with the ordinary occurs check).
+        // binds the variable to it, with the occurs check).
         (a, b) if is_stuck_family_app(a, fams) || is_stuck_family_app(b, fams) => {
             if a == b {
                 return Ok(Subst::empty());
             }
-            // Both sides the SAME family at the same arity: a unifier may bind
-            // a flexible metavariable in an argument position to make the two
-            // applications identical (`F α ~ F t ⟹ α := t`). That is the
-            // most-general unifier equating them, NOT an injectivity deduction
-            // — decomposing two DISTINCT rigid arguments still fails (`F a ~ F
-            // b` with skolems `a ≠ b` is rejected below), so we never conclude
-            // `a ~ b` from `F a ~ F b`. This is what lets `to (from x)` relate
-            // the freshly-instantiated `Rep α` of `to`'s argument to the `Rep
-            // a` that `from x` produced (the Generics `to . from` round-trip).
-            let (ha, aargs) = peel_app(a);
-            let (hb, bargs) = peel_app(b);
-            if let (Ty::Con(na), Ty::Con(nb)) = (ha, hb)
-                && na == nb && fams.contains(na) && aargs.len() == bargs.len()
-            {
-                // Try to equate argument-wise. This SUCCEEDS only by binding a
-                // flexible metavariable (`Rep α ~ Rep t ⟹ α := t`); if it would
-                // require equating two distinct rigids (`Plus n 'Z ~ Plus m 'Z`
-                // with skolems `n ≠ m`) an inner unification fails, and we
-                // report the family-level mismatch — never the inner one — so
-                // the diagnostic stays "cannot unify the two family
-                // applications" (non-injectivity), not "n vs m".
-                let mut s = Subst::empty();
-                for (ea, eb) in aargs.iter().zip(bargs.iter()) {
-                    match unify_tf(&ea.apply_subst(&s), &eb.apply_subst(&s), fams) {
-                        Ok(si) => s = s.compose(&si),
-                        Err(_) => return Err(DiagnosticKind::Mismatch(a.clone(), b.clone())),
-                    }
-                }
-                Ok(s)
-            } else {
-                Err(DiagnosticKind::Mismatch(a.clone(), b.clone()))
+            if defer.on {
+                defer.eqs.push((a.clone(), b.clone()));
+                return Ok(Subst::empty());
             }
+            Err(DiagnosticKind::Mismatch(a.clone(), b.clone()))
         }
 
         (Ty::Arrow(a1, b1, m1), Ty::Arrow(a2, b2, m2)) => {
@@ -2271,30 +2371,30 @@ fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticK
             // consumed exactly once.
             let s0 = unify_mult(*m1, *m2)
                 .ok_or_else(|| DiagnosticKind::MultiplicityMismatch(t1.clone(), t2.clone()))?;
-            let s1 = unify_tf(&a1.apply_subst(&s0), &a2.apply_subst(&s0), fams)?;
+            let s1 = unify_go(&a1.apply_subst(&s0), &a2.apply_subst(&s0), fams, defer)?;
             let s01 = s0.compose(&s1);
-            let s2 = unify_tf(&b1.apply_subst(&s01), &b2.apply_subst(&s01), fams)?;
+            let s2 = unify_go(&b1.apply_subst(&s01), &b2.apply_subst(&s01), fams, defer)?;
             Ok(s01.compose(&s2))
         }
 
         (Ty::App(a1, b1), Ty::App(a2, b2)) => {
-            let s1 = unify_tf(a1, a2, fams)?;
-            let s2 = unify_tf(&b1.apply_subst(&s1), &b2.apply_subst(&s1), fams)?;
+            let s1 = unify_go(a1, a2, fams, defer)?;
+            let s2 = unify_go(&b1.apply_subst(&s1), &b2.apply_subst(&s1), fams, defer)?;
             Ok(s1.compose(&s2))
         }
 
-        (Ty::List(a), Ty::List(b)) => unify_tf(a, b, fams),
-        (Ty::IO(a), Ty::IO(b)) => unify_tf(a, b, fams),
+        (Ty::List(a), Ty::List(b)) => unify_go(a, b, fams, defer),
+        (Ty::IO(a), Ty::IO(b)) => unify_go(a, b, fams, defer),
         (Ty::LuaIO(s1, a), Ty::LuaIO(s2, b)) => {
-            let s = unify_tf(&Ty::Var(s1.clone()), &Ty::Var(s2.clone()), fams)?;
-            let s2 = unify_tf(&a.apply_subst(&s), &b.apply_subst(&s), fams)?;
+            let s = unify_go(&Ty::Var(s1.clone()), &Ty::Var(s2.clone()), fams, defer)?;
+            let s2 = unify_go(&a.apply_subst(&s), &b.apply_subst(&s), fams, defer)?;
             Ok(s.compose(&s2))
         }
 
         (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
             let mut s = Subst::empty();
             for (ea, eb) in a.iter().zip(b.iter()) {
-                let si = unify_tf(&ea.apply_subst(&s), &eb.apply_subst(&s), fams)?;
+                let si = unify_go(&ea.apply_subst(&s), &eb.apply_subst(&s), fams, defer)?;
                 s = s.compose(&si);
             }
             Ok(s)
@@ -2302,23 +2402,23 @@ fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies) -> Result<Subst, DiagnosticK
 
         // Allow App(f, a) to unify with List(b) by treating [] as App(Con("[]"), ...)
         (Ty::App(f, a), Ty::List(b)) | (Ty::List(b), Ty::App(f, a)) => {
-            let s1 = unify_tf(f, &Ty::Con("[]".into()), fams)?;
-            let s2 = unify_tf(&a.apply_subst(&s1), &b.apply_subst(&s1), fams)?;
+            let s1 = unify_go(f, &Ty::Con("[]".into()), fams, defer)?;
+            let s2 = unify_go(&a.apply_subst(&s1), &b.apply_subst(&s1), fams, defer)?;
             Ok(s1.compose(&s2))
         }
 
         // Allow App(m, a) to unify with IO(b) by treating IO as App(Con("IO"), ...)
         (Ty::App(f, a), Ty::IO(b)) | (Ty::IO(b), Ty::App(f, a)) => {
-            let s1 = unify_tf(f, &Ty::Con("IO".into()), fams)?;
-            let s2 = unify_tf(&a.apply_subst(&s1), &b.apply_subst(&s1), fams)?;
+            let s1 = unify_go(f, &Ty::Con("IO".into()), fams, defer)?;
+            let s2 = unify_go(&a.apply_subst(&s1), &b.apply_subst(&s1), fams, defer)?;
             Ok(s1.compose(&s2))
         }
 
         // Allow App(m, a) to unify with LuaIO(s, b) by treating LuaIO as App(App(Con("LuaIO"), s), ...)
         (Ty::App(f, a), Ty::LuaIO(s, b)) | (Ty::LuaIO(s, b), Ty::App(f, a)) => {
             let lua_io_s = Ty::App(Box::new(Ty::Con("LuaIO".into())), Box::new(Ty::Var(s.clone())));
-            let s1 = unify_tf(f, &lua_io_s, fams)?;
-            let s2 = unify_tf(&a.apply_subst(&s1), &b.apply_subst(&s1), fams)?;
+            let s1 = unify_go(f, &lua_io_s, fams, defer)?;
+            let s2 = unify_go(&a.apply_subst(&s1), &b.apply_subst(&s1), fams, defer)?;
             Ok(s1.compose(&s2))
         }
 
@@ -2716,7 +2816,7 @@ impl Diagnostic {
 
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum DiagnosticKind {
     Mismatch(Ty, Ty),
     RigidMismatch(Ty, Ty),
@@ -3289,5 +3389,101 @@ mod apply_subst_tests {
             format!("{}", Ty::Var(a).apply_subst(&s)),
             format!("{}", Ty::list(Ty::Con("Int".into())))
         );
+    }
+}
+
+#[cfg(test)]
+mod deferred_equality_tests {
+    use super::*;
+
+    fn var(name: &str, id: u32) -> Ty {
+        Ty::Var(TyVar { name: name.into(), id })
+    }
+
+    fn con(name: &str) -> Ty {
+        Ty::Con(name.into())
+    }
+
+    fn app(f: &str, a: Ty) -> Ty {
+        Ty::App(Box::new(con(f)), Box::new(a))
+    }
+
+    /// `F Int = Bool; F Bool = Int`.
+    fn families() -> TyFamilies {
+        let mut fams = TyFamilies::new();
+        fams.insert("F".into(), 1, vec![
+            (vec![con("Int")], con("Bool")),
+            (vec![con("Bool")], con("Int")),
+        ]);
+        fams
+    }
+
+    /// An application that does not reduce against another type is handed
+    /// back, binding nothing; the unifier with nowhere to keep it refuses.
+    #[test]
+    fn an_undecided_equality_is_deferred_not_refused() {
+        let fams = families();
+        let fa = app("F", var("a", 1));
+        let mut deferred = Vec::new();
+        let s = unify_deferring(&fa, &con("Bool"), &fams, &mut deferred).expect("deferred");
+        assert!(s.is_type_empty());
+        assert_eq!(deferred, vec![(fa.clone(), con("Bool"))]);
+        assert!(matches!(unify_tf(&fa, &con("Bool"), &fams), Err(DiagnosticKind::Mismatch(..))));
+        // Inside a constructor, beside a binding the same call makes.
+        let pair = |x: Ty, y: Ty| Ty::Tuple(vec![x, y]);
+        let mut deferred = Vec::new();
+        let s = unify_deferring(
+            &pair(fa.clone(), var("a", 1)), &pair(con("Bool"), con("Int")), &fams, &mut deferred,
+        ).expect("deferred");
+        assert_eq!(s.lookup(&TyVar { name: "a".into(), id: 1 }), Some(&con("Int")));
+        assert_eq!(deferred, vec![(fa, con("Bool"))]);
+    }
+
+    /// Once the argument is known the application reduces, and the
+    /// equality holds or is a mismatch between the reduct and the type.
+    #[test]
+    fn a_decidable_equality_is_decided() {
+        let fams = families();
+        let mut deferred = Vec::new();
+        assert!(unify_deferring(&app("F", con("Int")), &con("Bool"), &fams, &mut deferred).is_ok());
+        assert!(deferred.is_empty());
+        let e = unify_deferring(&app("F", con("Int")), &con("Int"), &fams, &mut deferred);
+        assert!(matches!(e, Err(DiagnosticKind::Mismatch(a, b)) if a == con("Bool") && b == con("Int")));
+    }
+
+    /// A family is not injective: `F a ~ F b` binds neither variable, and
+    /// the same application is equal to itself.
+    #[test]
+    fn two_applications_of_a_family_bind_nothing() {
+        let fams = families();
+        let (fa, fb) = (app("F", var("a", 1)), app("F", var("b", 2)));
+        let mut deferred = Vec::new();
+        let s = unify_deferring(&fa, &fb, &fams, &mut deferred).expect("deferred");
+        assert!(s.is_type_empty());
+        assert_eq!(deferred, vec![(fa.clone(), fb)]);
+        let mut deferred = Vec::new();
+        assert!(unify_deferring(&fa, &fa, &fams, &mut deferred).is_ok());
+        assert!(deferred.is_empty());
+    }
+
+    /// `a ~ F a` waits (the application may reduce to a type without
+    /// `a`); `a ~ [F a]` too; `a ~ (a, F a)` is the occurs check.
+    #[test]
+    fn a_variable_under_its_own_application_is_no_occurs_failure() {
+        let fams = families();
+        let a = var("a", 1);
+        let fa = app("F", a.clone());
+        let mut deferred = Vec::new();
+        assert!(unify_deferring(&a, &fa, &fams, &mut deferred).expect("deferred").is_type_empty());
+        assert_eq!(deferred, vec![(a.clone(), fa.clone())]);
+        let mut deferred = Vec::new();
+        assert!(unify_deferring(&a, &Ty::list(fa.clone()), &fams, &mut deferred).is_ok());
+        assert_eq!(deferred.len(), 1);
+        let rigid = Ty::Tuple(vec![a.clone(), fa.clone()]);
+        assert!(matches!(
+            unify_deferring(&a, &rigid, &fams, &mut Vec::new()),
+            Err(DiagnosticKind::OccursCheck(..))
+        ));
+        assert!(matches!(unify_tf(&a, &fa, &fams), Err(DiagnosticKind::OccursCheck(..))));
     }
 }

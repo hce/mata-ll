@@ -3,10 +3,11 @@
 //!
 //! A diagnostic speaks the program's language. The passes work with names
 //! of their own — canonical `Module.name` spellings, the generated
-//! definitions of instances and specializations, numbered type variables,
-//! the binders the parser writes for a pattern binding or a guard's
-//! fall-through — and `types::DisplayNames::spell` gives each of those
-//! that stands for a source name its source spelling. What has no source
+//! definitions of instances and specializations, the generated types of a
+//! derived representation (`Checker::register_meta_type`), numbered type
+//! variables, the binders the parser writes for a pattern binding or a
+//! guard's fall-through — and `types::DisplayNames::spell` gives each of
+//! those that stands for a source name its source spelling. What has no source
 //! spelling must be described in words where the diagnostic is built.
 //! Nothing but a check over real diagnostics keeps that true as emitters
 //! are added, so `compile_impl` runs every diagnostic of every compile of
@@ -115,6 +116,16 @@ mod tests {
         assert_eq!(
             generated_names(&format!("No instance for 'Show {}'", crate::types::TyVar::numbered("a", 7246))),
             vec![crate::types::TyVar::numbered("a", 7246).name]);
+        // A generated TYPE name inside a printed type — the metadata
+        // markers of a derived representation — as minted and as the
+        // respelling leaves one it has no entry for (the stem).
+        assert_eq!(
+            generated_names("Cannot unify 'Rep a' with 'D1 __Meta_D (C1 __Meta_C U1)'"),
+            vec!["__Meta_D", "__Meta_C"]);
+        assert_eq!(
+            generated_names(&format!("No instance for 'Datatype {}'", crate::ast::minted("__Meta_D", "P"))),
+            vec![crate::ast::minted("__Meta_D", "P")]);
+        assert!(generated_names("Cannot unify 'Rep a' with 'D1 (MetaData \"P\") (C1 (MetaCons \"P\") U1)'").is_empty());
         assert_eq!(generated_names("Unbound variable: <wired-in error>"), vec!["<wired-in error>"]);
         assert_eq!(generated_names("Cannot unify 'Int' with '<scope error 3>'"), vec!["<scope error 3>"]);
     }

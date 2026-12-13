@@ -97,6 +97,7 @@ cases/ffi_try_catch_values	FFI declarations
 cases/gadt_syntax_generic_json	Generics substrate + JSON FFI library
 cases/gated_json_derive	JSON FFI library
 cases/generic_as_rename	Generics substrate + JSON FFI library (`as` renames under Generic)
+cases/generic_deferred_equalities	mata-ll Generics substrate (Data.Generics is not GHC's)
 cases/generic_json	Generics substrate + JSON FFI library
 cases/generic_json_decode	Generics substrate + JSON FFI library
 cases/generic_json_many	Generics substrate + JSON FFI library

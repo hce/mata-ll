@@ -374,6 +374,7 @@ macro_rules! for_each_ghc_oracle_case {
         (ghc_oracle_type_family_equation_patterns, "cases", "type_family_equation_patterns.mll"),
         (ghc_oracle_type_family_class_constraints, "cases", "type_family_class_constraints.mll"),
         (ghc_oracle_type_family_function_types, "cases", "type_family_function_types.mll"),
+        (ghc_oracle_type_family_deferred_equalities, "cases", "type_family_deferred_equalities.mll"),
         (ghc_oracle_monad_bind_result, "cases", "monad_bind_result.mll"),
         (ghc_oracle_action_evaluation, "cases", "action_evaluation.mll"),
         (ghc_oracle_do_binder_scope, "cases", "do_binder_scope.mll"),

@@ -857,6 +857,20 @@ monomorphizer.
         \texttt{discharge\_wanted\_constraints} reports every other
         one as ``No instance''.  A use owes the callee's compound
         constraints at its own type (\texttt{emit\_use\_constraints}).
+  \item \emph{Equalities}: unifying an application that does not
+        reduce with another type decides nothing, so the checker's
+        unifier (\texttt{types::unify\_deferring}) hands the pair back
+        and the checker keeps it as a wanted beside the class
+        constraints (\texttt{wanted\_eqs}).  After every unification
+        \texttt{settle\_equalities} applies the new substitution to the
+        equalities that mention a variable it binds and unifies them
+        again: one that now holds adds its bindings to the substitution,
+        one that is false is reported where it arose.  What still waits
+        at the end of the definition is an error
+        (\texttt{discharge\_wanted\_equalities}).  A variable such an
+        equality mentions is neither generalized by a local binding nor
+        defaulted.  Two applications of one family are never unified
+        argument by argument: a family is not injective.
   \item \emph{Normal form}: a typed tree leaves the checker with every
         reducible application reduced
         (\texttt{TClause::normalize\_types}), and the monomorphizer

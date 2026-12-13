@@ -65,6 +65,7 @@ excluded_reason() {
         cases/constructor_shadowing_json) echo "JSON FFI library";;
         cases/derive_fromjson)           echo "JSON FFI library";;
         cases/derive_generic)            echo "mata-ll Generics substrate (Data.Generics is not GHC's)";;
+        cases/generic_deferred_equalities) echo "mata-ll Generics substrate (Data.Generics is not GHC's)";;
         cases/constructor_operators_derives) echo "Generics substrate + JSON FFI library";;
         cases/record_shared_fields_derives) echo "Generics substrate + JSON FFI library";;
         cases/derive_tojson)             echo "JSON FFI library";;

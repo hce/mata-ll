@@ -1204,8 +1204,14 @@ a)` in the enclosing signature's context, which the caller then owes at
 the type it picks (where the application reduces). Without it the
 program is rejected: "No instance for 'Show (F a)'", with the reason the
 application does not reduce.
+An equality between a stuck application and another type (`F a ~ Bool`)
+waits until the application's arguments are known and is then decided;
+the order in which an expression mentions the types does not matter. One
+that nothing in the definition ever decides is an error at the expression
+that needs it.
 Families are NOT assumed injective — `F a ~ F b` does not imply
-`a ~ b` — so two distinct stuck applications do not unify. A
+`a ~ b` — so two distinct stuck applications are equal only once their
+arguments make them reduce to the same type or become the same. A
 non-terminating family (`Loop x = Loop x`) is reported as a
 "did not terminate" error rather than looping. The family above is
 kind-checked at `Plus :: Nat -> Nat -> Nat` (see the Kinds section on

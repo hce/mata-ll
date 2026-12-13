@@ -876,6 +876,33 @@ pub struct Checker {
     /// it is about — GHC's "arising from a use of '+'" position — rather
     /// than the clause head (reviews N14, F13).
     wanted: Vec<(String, Ty, Option<Span>)>,
+    /// Wanted type EQUALITIES collected while checking the current
+    /// function: the ones unification could not decide where it met them,
+    /// because a side is a type-family application that does not reduce
+    /// yet (`types::unify_deferring`). The second kind of wanted beside
+    /// `wanted`, and kept the same way — raised where it arises, rolled
+    /// back with a failed expression (`pending_mark`), judged at the
+    /// function boundary (`discharge_wanted_equalities`) — with one
+    /// difference: an equality can BIND variables once it is decided, so
+    /// it is looked at again after every unification that solves a
+    /// variable it mentions (`settle_equalities`), not only at the end.
+    /// Behind an `Rc` because every expression takes a snapshot to roll
+    /// back to, and the list is empty or unchanged at almost all of them.
+    pub(super) wanted_eqs: std::rc::Rc<Vec<WantedEq>>,
+    /// The GADT givens in force where inference stands: the refinements
+    /// of the enclosing clause's patterns and case alternatives, one map
+    /// (`extend_givens`). An equality deferred here holds under them.
+    pub(super) eq_givens: SkolemMap,
+    /// Where an equality deferred by the unification under way is
+    /// reported, when the caller knows better than `arising_at` (an
+    /// application names its argument). See `unify_at`.
+    pub(super) eq_site: Option<Span>,
+    /// Where the innermost expression being inferred or checked begins
+    /// (`Expr::start`; unlike `arising_at`, an unmarked compound counts —
+    /// it begins where its first part does). An equality deferred while
+    /// that expression is unified against its context is reported there
+    /// when no caller named a closer place.
+    pub(super) expr_at: Option<Span>,
     /// The position of the innermost marked expression or pattern being
     /// checked (`Expr::Spanned`, `Pattern::Spanned`) — what a wanted
     /// pushed now arises from: the variable or operator being
@@ -962,6 +989,30 @@ impl Default for Checker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A wanted type equality that waits (`Checker::wanted_eqs`): `lhs ~ rhs`,
+/// one side a type-family application that did not reduce where the two
+/// were unified.
+#[derive(Debug, Clone)]
+pub(super) struct WantedEq {
+    /// The two types as far as they are solved: every substitution a later
+    /// unification returned has been applied (`settle_equalities`).
+    pub(super) lhs: Ty,
+    pub(super) rhs: Ty,
+    /// The expression the equality arose at, and the binding it stands in.
+    pub(super) span: Option<Span>,
+    pub(super) ctx: Option<String>,
+    /// The GADT givens in force where it arose (`Checker::eq_givens`): a
+    /// variable of the equality that is solved to a rigid index LATER is
+    /// still read as the type the enclosing match proved it to be — the
+    /// wanted stands inside that match, whenever it is decided.
+    pub(super) givens: SkolemMap,
+    /// Set once the equality has turned out FALSE (the application reduced
+    /// to a different type): the mismatch it failed with. It is reported
+    /// at the function boundary, where the equality arose — the
+    /// unification that solved the last variable is not what is wrong.
+    pub(super) failed: Option<DiagnosticKind>,
 }
 
 /// What a definition with a generated name is, as its author wrote it.
@@ -1068,6 +1119,10 @@ impl Checker {
             fn_contexts: HashMap::new(),
             method_constraints: HashMap::new(),
             wanted: Vec::new(),
+            wanted_eqs: std::rc::Rc::new(Vec::new()),
+            eq_givens: SkolemMap::new(),
+            eq_site: None,
+            expr_at: None,
             arising_at: None,
             lit_pat_eq_wanted: Vec::new(),
             instance_var_spelling: HashMap::new(),
@@ -1532,15 +1587,67 @@ impl Checker {
     /// Unification that reduces closed type families (from `ty_families`)
     /// while matching — the checker's standard entry point, replacing the bare
     /// `unify` free function at call sites that may see family-typed values.
-    pub(super) fn unify(&self, t1: &Ty, t2: &Ty) -> Result<Subst, DiagnosticKind> {
-        unify_tf(t1, t2, &self.ty_families)
+    ///
+    /// An equality that cannot be decided yet — a family application that
+    /// does not reduce against another type — becomes a wanted
+    /// (`wanted_eqs`) and the unification succeeds without it; the
+    /// substitution returned also carries whatever the equalities already
+    /// waiting gave once this unification solved a variable of theirs
+    /// (`settle_equalities`).
+    pub(super) fn unify(&mut self, t1: &Ty, t2: &Ty) -> Result<Subst, DiagnosticKind> {
+        if self.ty_families.is_empty() {
+            return unify_tf(t1, t2, &self.ty_families);
+        }
+        let mut deferred = Vec::new();
+        let s = unify_deferring(t1, t2, &self.ty_families, &mut deferred)?;
+        self.settle_equalities(s, deferred, None)
+    }
+
+    /// `unify`, with `at` as the place the unification is about: a failure
+    /// is blamed on it, and an equality that has to wait is reported there
+    /// should it never be solved.
+    pub(super) fn unify_at(&mut self, t1: &Ty, t2: &Ty, at: Option<Span>) -> Result<Subst, DiagnosticKind> {
+        let r = self.unify_sited(t1, t2, at);
+        if r.is_err() {
+            self.blame(at);
+        }
+        r
+    }
+
+    /// `unify`, with `site` as the place an equality that has to wait is
+    /// reported at. A failure is the caller's to blame.
+    pub(super) fn unify_sited(&mut self, t1: &Ty, t2: &Ty, site: Option<Span>) -> Result<Subst, DiagnosticKind> {
+        let outer = std::mem::replace(&mut self.eq_site, site);
+        let r = self.unify(t1, t2);
+        self.eq_site = outer;
+        r
+    }
+
+    /// Could the two types be equal? A question, not a step of inference:
+    /// nothing is bound and nothing is kept. An equality that cannot be
+    /// decided counts as possible.
+    pub(super) fn unifiable(&self, t1: &Ty, t2: &Ty) -> bool {
+        unify_deferring(t1, t2, &self.ty_families, &mut Vec::new()).is_ok()
     }
 
     /// `types::unify_refining` with the checker's type families: the
     /// unifier a constructor PATTERN uses against its scrutinee type, which
     /// may refine a rigid GADT index for the branch (see `check_pattern`).
-    pub(super) fn unify_refining(&self, t1: &Ty, t2: &Ty) -> Result<(Subst, SkolemMap), DiagnosticKind> {
-        unify_refining(t1, t2, &self.ty_families)
+    /// An equality the match leaves undecided waits like any other, under
+    /// the givens of this very match as well as the enclosing ones.
+    pub(super) fn unify_refining(&mut self, t1: &Ty, t2: &Ty) -> Result<(Subst, SkolemMap), DiagnosticKind> {
+        let mut deferred = Vec::new();
+        let (s, mut givens) = unify_refining(t1, t2, &self.ty_families, &mut deferred)?;
+        if deferred.is_empty() && self.wanted_eqs.is_empty() {
+            return Ok((s, givens));
+        }
+        let s = self.settle_equalities(s, deferred, Some(&givens))?;
+        // A given's image is resolved through the flexible bindings
+        // (`types::unify_refining`); the equalities may have added some.
+        for img in givens.values_mut() {
+            *img = img.apply_subst(&s);
+        }
+        Ok((s, givens))
     }
 
     /// Expand a type alias application: `AliasName arg1 arg2` → substituted body.
@@ -2045,10 +2152,15 @@ impl Checker {
                 }
             }
         }
-        // A mismatch that involves a type-family application which does not
-        // reduce: the application is named as written in the message, and
-        // the note says why it is not the type the reader expected it to
-        // be (`types::family_stuck_note`).
+        // A mismatch that involves a type-family application which can
+        // never reduce here — every type in it is rigid: the application
+        // is named as written in the message, and the note says why it is
+        // not the type the reader expected it to be
+        // (`types::family_stuck_note`). An application over a type
+        // inference has not determined is no cause of a mismatch: an
+        // equality with one waits (`settle_equalities`) and, should
+        // nothing ever decide it, is reported with its own note
+        // (`discharge_wanted_equalities`).
         if let DiagnosticKind::Mismatch(a, b) | DiagnosticKind::RigidMismatch(a, b) = kind
             && !self.ty_families.is_empty()
         {
@@ -2057,35 +2169,13 @@ impl Checker {
                 let Some(app) = crate::types::stuck_family_application(&normal, &self.ty_families) else {
                     continue;
                 };
-                // A flexible variable in the application is a type
-                // inference has not determined YET (a signature's variable
-                // is rigid while its body is checked): the application may
-                // well reduce once it is, and the mismatch is reported
-                // only because an equality is decided where it is met.
-                let undetermined = app.free_vars();
-                let note = if undetermined.is_empty() {
-                    match crate::types::family_stuck_note(&normal, &self.ty_families) {
-                        Some(why) => format!(
-                            "{}; until it reduces it is equal to no type but itself",
-                            why
-                        ),
-                        None => continue,
-                    }
-                } else {
-                    let blanks: HashMap<TyVar, Ty> = undetermined.iter()
-                        .map(|v| (v.clone(), Ty::Var(TyVar { name: "_".to_string(), id: v.id })))
-                        .collect();
-                    format!(
-                        "the type family application '{}' cannot be reduced where it is compared: \
-                         its argument is a type that inference has not determined at this point. \
-                         mata-ll settles a type equality where it meets it, in the order the \
-                         expression is written, and does not come back to it once the argument \
-                         is known; GHC defers such an equality and accepts the program. Put the \
-                         argument that determines the type first, or annotate the expression \
-                         whose type is the family application",
-                        app.apply_subst(&Subst::from_map(blanks))
-                    )
+                if !app.free_vars().is_empty() {
+                    continue;
+                }
+                let Some(why) = crate::types::family_stuck_note(&normal, &self.ty_families) else {
+                    continue;
                 };
+                let note = format!("{}; until it reduces it is equal to no type but itself", why);
                 if !notes.contains(&note) { notes.push(note); }
             }
         }

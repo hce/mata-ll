@@ -2123,3 +2123,263 @@ impl Checker {
         &self.ty_families
     }
 }
+
+// --- Wanted type equalities ---
+
+/// One equality in `Checker::settle_equalities`'s work list.
+struct EqItem {
+    eq: WantedEq,
+    /// Raised by the unification being settled (or left of such a one):
+    /// should it turn out false right here, the unification fails.
+    fresh: bool,
+    /// Not looked at yet.
+    unexamined: bool,
+}
+
+/// Can the equality `l ~ r` still change — is there a variable in it that
+/// inference may yet solve? One without is decided for good where it
+/// stands: an application over rigid types only reduces, or it never will.
+fn equality_open(l: &Ty, r: &Ty) -> bool {
+    !l.free_vars().is_empty()
+        || !r.free_vars().is_empty()
+        || l.has_flexible_mult()
+        || r.has_flexible_mult()
+}
+
+impl Checker {
+    /// The wanted equalities after a unification: `deferred` are the ones
+    /// that unification could not decide (`types::unify_deferring`), `s`
+    /// is its substitution. Every equality that waits and mentions a
+    /// variable `s` solves is unified again at the solved types — GHC's
+    /// rule that a wanted `F a ~ t` is rewritten when `a` is. It then
+    ///
+    ///   * holds (the application reduced to the other side): it is gone,
+    ///     and what it bound on the way is added to the substitution — which
+    ///     may solve a variable of the next one, so this runs to a fixpoint;
+    ///   * still waits, possibly as smaller equalities (`F [b] ~ (Int, c)`
+    ///     with `F [b] = (G b, Bool)` leaves `G b ~ Int` and binds `c`);
+    ///   * is false: a mismatch. One of the unification under way fails
+    ///     that unification, where the caller blames it as it blames every
+    ///     mismatch. One that had been waiting is not this unification's
+    ///     fault — the expression that raised it is what does not fit —
+    ///     so it is kept as failed and reported there at the function
+    ///     boundary (`discharge_wanted_equalities`), while inference goes
+    ///     on.
+    ///
+    /// An equality with nothing left for inference to solve (`F a ~ Bool`
+    /// at a rigid `a`) is false at once: it can never become true, and
+    /// saying so where it is met is what the unifier did before there was
+    /// anything to wait for.
+    ///
+    /// `own_givens`: the givens of the constructor pattern whose match
+    /// this is, which hold for the equalities it raised.
+    ///
+    /// Returns `s` extended by the bindings the equalities gave. Nothing
+    /// is kept of a call that fails.
+    pub(super) fn settle_equalities(
+        &mut self,
+        s: Subst,
+        deferred: Vec<(Ty, Ty)>,
+        own_givens: Option<&SkolemMap>,
+    ) -> Result<Subst, DiagnosticKind> {
+        let touches = |eq: &WantedEq, s: &Subst| {
+            eq.failed.is_none() && (eq.lhs.mentions_subst(s) || eq.rhs.mentions_subst(s))
+        };
+        if deferred.is_empty() && !self.wanted_eqs.iter().any(|eq| touches(eq, &s)) {
+            return Ok(s);
+        }
+        let mut work: Vec<EqItem> = self.wanted_eqs.iter()
+            .map(|eq| EqItem { eq: eq.clone(), fresh: false, unexamined: false })
+            .collect();
+        if !deferred.is_empty() {
+            let mut givens = self.eq_givens.clone();
+            if let Some(own) = own_givens {
+                Self::extend_givens(&mut givens, own.clone());
+            }
+            let span = self.eq_site.or(self.expr_at).or(self.arising_at).or(self.clause_span);
+            let ctx = self.context_now();
+            for (lhs, rhs) in deferred {
+                work.push(EqItem {
+                    eq: WantedEq { lhs, rhs, span, ctx: ctx.clone(), givens: givens.clone(), failed: None },
+                    fresh: true,
+                    unexamined: true,
+                });
+            }
+        }
+        let mut s = s;
+        loop {
+            let mut bound_more = false;
+            let mut next: Vec<EqItem> = Vec::with_capacity(work.len());
+            for item in work {
+                if !(item.unexamined || touches(&item.eq, &s)) {
+                    next.push(item);
+                    continue;
+                }
+                let EqItem { eq, fresh, .. } = item;
+                // The equality at the types solved so far. A variable that
+                // was solved to a rigid index reads as what the enclosing
+                // match proved the index to be.
+                let read = |t: &Ty| t.apply_subst(&s).demote_skolems(&eq.givens);
+                let (l, r) = (read(&eq.lhs), read(&eq.rhs));
+                let mut left: Vec<(Ty, Ty)> = Vec::new();
+                let outcome = unify_deferring(&l, &r, &self.ty_families, &mut left).and_then(|s2| {
+                    let left: Vec<(Ty, Ty)> = left.into_iter()
+                        .map(|(cl, cr)| (cl.apply_subst(&s2), cr.apply_subst(&s2)))
+                        .collect();
+                    match left.iter().find(|(cl, cr)| !equality_open(cl, cr)) {
+                        Some((cl, cr)) => Err(DiagnosticKind::Mismatch(cl.clone(), cr.clone())),
+                        None => Ok((s2, left)),
+                    }
+                });
+                match outcome {
+                    Ok((s2, left)) => {
+                        for (lhs, rhs) in left {
+                            next.push(EqItem {
+                                eq: WantedEq { lhs, rhs, ..eq.clone() },
+                                fresh,
+                                unexamined: false,
+                            });
+                        }
+                        if s2.ty_domain().next().is_some() || s2.mult_domain().next().is_some() {
+                            s = s.compose(&s2);
+                            bound_more = true;
+                        }
+                    }
+                    Err(e) if fresh => return Err(e),
+                    Err(e) => next.push(EqItem {
+                        eq: WantedEq { lhs: l, rhs: r, failed: Some(e), ..eq },
+                        fresh,
+                        unexamined: false,
+                    }),
+                }
+            }
+            work = next;
+            if !bound_more {
+                break;
+            }
+        }
+        self.wanted_eqs = std::rc::Rc::new(work.into_iter().map(|item| item.eq).collect());
+        Ok(s)
+    }
+
+    /// The type variables the equalities that wait still mention. Such a
+    /// variable is not the binding's to generalize (the equality ties it
+    /// to the others it mentions — GHC quantifies over the equality
+    /// itself, which a mata-ll scheme cannot carry; see HASKDIFF, "Type
+    /// families") and not one a default may pick (GHC defaults a variable
+    /// only when every constraint on it is a class constraint on the
+    /// variable itself: `h 1 False` at `h :: a -> F a -> F a` is "the
+    /// type variable 'a0' is ambiguous", whatever `F Integer` is).
+    pub(super) fn equality_bound_vars(&self, subst: &Subst) -> HashSet<TyVar> {
+        let mut out = HashSet::new();
+        for eq in self.wanted_eqs.iter() {
+            out.extend(eq.lhs.apply_subst(subst).free_vars());
+            out.extend(eq.rhs.apply_subst(subst).free_vars());
+        }
+        out
+    }
+
+    /// The wanted equalities at the function boundary: every one that
+    /// still waits or has failed is reported, at the expression it arose
+    /// at. `subst` is the function's final substitution (the caller has
+    /// settled the equalities against it, `settle_equalities`). Returns
+    /// whether one was reported — the class constraints of the definition
+    /// are then not judged: what an unsolved equality would have
+    /// determined is not known (GHC reports no unsolved class constraint
+    /// beside an unsolved equality either).
+    ///
+    /// An equality that still waits is one nothing in the definition
+    /// decides: its application's argument is a type no use fixes (GHC:
+    /// "Couldn't match type 'F a0' with 'Bool'. The type variable 'a0' is
+    /// ambiguous"). There is nobody to hand it to — the language has no
+    /// equality constraints for a signature to declare.
+    pub(super) fn discharge_wanted_equalities(&mut self, name: &str, span: Span, subst: &Subst) -> bool {
+        let eqs = std::mem::take(&mut self.wanted_eqs);
+        // One equality is reported once per definition, at its first place
+        // in the source, however many expressions raise it (`hf True 2 ::
+        // Bool` wants `F a ~ Bool` of the argument and of the annotation;
+        // GHC solves the second wanted from the first and reports one).
+        let mut order: Vec<&WantedEq> = eqs.iter().collect();
+        order.sort_by_key(|eq| eq.span.map(|s| (s.line, s.col)));
+        let mut said: Vec<String> = Vec::new();
+        for eq in order {
+            let at = eq.span.unwrap_or(span);
+            let ctx = eq.ctx.clone().unwrap_or_else(|| self.def_context(name));
+            let l = eq.lhs.apply_subst(subst);
+            let r = eq.rhs.apply_subst(subst);
+            let (kind, notes) = match &eq.failed {
+                Some(e) => {
+                    let mut notes = Vec::new();
+                    // The mismatch names the types the application came
+                    // to; the equality the expression asked for is what
+                    // connects it to the source.
+                    let mismatch = matches!(
+                        e,
+                        DiagnosticKind::Mismatch(..) | DiagnosticKind::RigidMismatch(..)
+                            | DiagnosticKind::MultiplicityMismatch(..)
+                            | DiagnosticKind::PolytypeMismatch { .. }
+                    );
+                    if !mismatch {
+                        notes.push(format!(
+                            "found while deciding whether '{}' and '{}' are the same type, \
+                             which the expression needs",
+                            l, r
+                        ));
+                    } else if !matches!(e, DiagnosticKind::Mismatch(a, b) if (a, b) == (&l, &r)) {
+                        notes.push(format!(
+                            "the expression needs '{}' and '{}' to be the same type, and with \
+                             the types the rest of the definition determines they are not",
+                            l, r
+                        ));
+                    }
+                    (e.clone(), notes)
+                }
+                None => {
+                    let mut notes = Vec::new();
+                    for t in [&l, &r] {
+                        // An application over rigid types only is explained
+                        // where the diagnostic is pushed
+                        // (`existential_provenance_notes`); this is the one
+                        // that waits for a type inference never found.
+                        let open = crate::types::stuck_family_application(t, &self.ty_families)
+                            .is_some_and(|app| !app.free_vars().is_empty());
+                        if !open {
+                            continue;
+                        }
+                        let Some(why) = crate::types::family_stuck_note(t, &self.ty_families) else {
+                            continue;
+                        };
+                        let note = format!(
+                            "{} — and nothing in the definition determines it, so the two types \
+                             can be shown neither equal nor different. GHC rejects this too \
+                             (\"The type variable … is ambiguous\"); annotate the expression \
+                             whose type decides the application",
+                            why
+                        );
+                        if !notes.contains(&note) {
+                            notes.push(note);
+                        }
+                    }
+                    (DiagnosticKind::Mismatch(l.clone(), r.clone()), notes)
+                }
+            };
+            // (An equality is the same one written either way round.)
+            let mut sides = [format!("{:?}", l), format!("{:?}", r)];
+            sides.sort();
+            let key = format!("{:?} {:?}", std::mem::discriminant(&kind), sides);
+            if said.contains(&key) {
+                continue;
+            }
+            said.push(key);
+            self.push_error_span(kind, ctx, at);
+            if let Some(diag) = self.errors.last_mut() {
+                for note in notes {
+                    if !diag.notes.contains(&note) {
+                        diag.notes.push(note);
+                    }
+                }
+            }
+        }
+        !said.is_empty()
+    }
+}

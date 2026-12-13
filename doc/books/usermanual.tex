@@ -2686,6 +2686,15 @@ Without \texttt{Show (Key a)} in the signature the compiler reports
 \texttt{No instance for 'Show (Key a)'} and explains why the
 application does not reduce there.
 
+Whether an application equals another type is decided once its
+arguments are known, wherever in the expression that happens:
+\texttt{describe} could take its two arguments in the other order, and
+a value of type \texttt{Key a} may be written before the value that
+fixes \texttt{a}.  If nothing in a definition fixes the argument, the
+compiler reports the two types it could not show equal
+(\texttt{Cannot unify 'Key a' with 'String'}) and says which type
+variable is undetermined; an annotation settles it.
+
 \subsection{Rank-2 Types and Scoped Mutation}
 
 The \texttt{ST} monad provides mutable arrays inside pure computations:

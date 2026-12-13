@@ -291,6 +291,9 @@ mll_test!(showsprec_precedence, "showsprec_precedence.mll");
 mll_test!(type_family_equation_patterns, "type_family_equation_patterns.mll");
 mll_test!(type_family_class_constraints, "type_family_class_constraints.mll");
 mll_test!(type_family_function_types, "type_family_function_types.mll");
+// W92: an equality with a family application waits until it can be
+// decided (Q90, Q130).
+mll_test!(type_family_deferred_equalities, "type_family_deferred_equalities.mll");
 mll_test!(kind_dependency_groups, "kind_dependency_groups.mll");
 mll_test!(kind_fixed_by_later_use, "kind_fixed_by_later_use.mll");
 mll_test!(derived_strictness_audit, "derived_strictness_audit.mll");
@@ -1211,6 +1214,7 @@ mll_lib_test!(caf_forward_reference, "caf_forward_reference.mll");
 mll_lib_test!(derive_fromjson, "derive_fromjson.mll");
 mll_lib_test!(derive_tojson, "derive_tojson.mll");
 mll_lib_test!(derive_generic, "derive_generic.mll");
+mll_lib_test!(generic_deferred_equalities, "generic_deferred_equalities.mll");
 mll_lib_test!(gadt_syntax_generic_json, "gadt_syntax_generic_json.mll");
 mll_lib_test!(generic_json, "generic_json.mll");
 mll_lib_test!(generic_json_many, "generic_json_many.mll");
