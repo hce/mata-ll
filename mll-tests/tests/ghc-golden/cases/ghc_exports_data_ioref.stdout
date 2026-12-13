@@ -1,0 +1,13 @@
+(10,11,12)
+("12",24)
+18
+1
+2
+"strict variant forced the new value"
+"and the reference holds it"
+"strict variant forced the result"
+3
+"strict variant forced the pair"
+3
+7
+(True,False)

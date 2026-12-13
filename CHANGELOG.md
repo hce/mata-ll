@@ -44,6 +44,80 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A library module that carries a GHC module's name exports what that
+  GHC module exports** (Q54, Q55, Q77, Q101, Q140, Q163). `import
+  Data.List (sort)` was "module 'Data.List' does not export 'sort'"
+  (`sort` lived only in the Prelude); `nub`, `delete`, `union`,
+  `intersect`, `(\\)`, `maximumBy`, `minimumBy` and most of the rest of
+  Data.List did not exist; `Data.Map.intersectionWith`, `unionWith`,
+  `alter` and a hundred more were unbound; `unwords`, `words`, `lines`
+  and `unlines` were missing from the Prelude; `import Data.Maybe
+  (Maybe(..))` failed because Data.Maybe did not export the type; and
+  each of these modules' export lists was a hand-picked subset. GHC
+  accepts all of it. Now `Prelude`, `Data.List`, `Data.Maybe`,
+  `Data.Foldable`, `Data.Traversable`, `Control.Monad`, `Data.IORef`,
+  `Data.Map` and `Data.Set` export GHC's export set (base 4.22,
+  containers 0.8) restricted to what the type system and the data
+  representation can express: 621 of GHC's 702 entities, up from 337, at
+  GHC's types and with base's and containers' definitions — which
+  element wins on a tie (`maximumBy` the last of equal maxima,
+  `minimumBy` the first), the argument order a `…By` function calls its
+  relation with, which map's value a combining function gets first,
+  laziness on infinite and partial lists, error texts — each pinned
+  against GHC by a goldened case per module
+  (`ghc_exports_*.mll`), and bounded Lua stack on 10^5 elements
+  (`ghc_exports_deep.mll`). The 81 omissions each have a reason that is
+  a property of the language (no `Char`; no `Floating`, `RealFrac`,
+  `RealFloat`, `Alternative`, `MonadPlus` class; no `Rational`, `Word`,
+  `NonEmpty` type; Handle-based lazy I/O; containers' tree internals; a
+  key type that is not `Hashable`), and 80 entities have a documented
+  type deviation, 71 of them the `Hashable` key class of `Data.Map` and
+  `Data.Set` on a function that builds a map. The mechanism is a table,
+  `mllc/src/ghc_exports.tsv`, generated from the installed GHC (`ghci
+  :browse`) and checked against it — one row per entity, marked
+  `present`, `present:<deviation>` with the mata-ll type, or
+  `omitted:<reason>`. The audit test
+  (`mll-tests/tests/run_mll/ghc_exports.rs`) compiles an import of every
+  present entity and a use at its type, asserts every omitted one is
+  absent, and asserts no module exports a name GHC's does not; the
+  compiler reads the same table, so `import Data.List (inits1)` says
+  "GHC's 'Data.List' exports 'inits1', and mata-ll's 'Data.List' leaves
+  it out: it needs the type 'NonEmpty', and mata-ll has no such type".
+  What changed for existing programs: `Data.List` no longer exports the
+  non-GHC `append` and `break'` (write `(++)` and `break`) and `Data.Map`
+  no longer exports `values` (it is `elems`); `Data.Foldable.find` and
+  `Data.List.find` are one function over any Foldable, as in GHC, where
+  `find` was list-only; `Control.Monad.void` is `Functor f => f a ->
+  f ()`, where it needed `Monad`; `Data.IORef` gains
+  `atomicModifyIORef`, `atomicModifyIORef'` and `atomicWriteIORef` (on a
+  host with one thread each IO action is atomic as it stands; their
+  laziness is base's). New in the Prelude besides the four line and word
+  functions: `(^^)`, `errorWithoutStackTrace`, `readIO`, `readLn`,
+  `FilePath`; a program that does not use them compiles to the same Lua
+  as before. Two verdicts change with the new Prelude names, under the
+  existing rule for Prelude names: a program that defines its own
+  `unwords`, `unlines`, `(^^)`, `errorWithoutStackTrace`, `readIO` or
+  `readLn` at the Prelude's type is now told the Prelude provides it
+  (delete the copy, or `import Prelude hiding (...)`), and a top-level
+  `read` of the program's own needs `import Prelude hiding (read)`,
+  because `readIO` uses `read`. (GHC reports both as ambiguous
+  occurrences.) See HASKDIFF, "The GHC-named library modules".
+- **A name a module re-exports is in scope by an import of that module,
+  whatever another import declaration leaves out** (found by W93).
+  `import Data.List` next to `import Data.Foldable (toList)` made a bare
+  `find` an error ("'find' is not exported by its module") as soon as
+  `find` was declared in Data.Foldable and re-exported by Data.List:
+  import resolution kept a name out of scope when the import of its
+  DECLARING module did not list it, even though another imported module
+  exported it. GHC's scope is the union of what the imports bring
+  (Haskell 2010 section 5.3). The rule was meant for a module WITHOUT an
+  export list, which in mata-ll passes its imports on and in GHC exports
+  only its own declarations — there a name hidden on the direct import
+  must not come back; it now applies to exactly that case, and a module
+  that names the entity in its export list brings it into scope
+  (`modules.rs`, the import scope; case
+  `import_reexport_beside_list.mll`).
+
 - **An equality with a type-family application is settled when it can
   be, not where it is met** (Q90, Q130). `to (from x)` over a derived
   `Generic` was rejected — in every spelling: `let r = from x in to r`,

@@ -21,7 +21,7 @@ main = do
     assert (product [1, 2, 3, 4] == 24) "product"
 
     -- append / concat
-    assert (append [1, 2] [3, 4] == [1, 2, 3, 4]) "append"
+    assert ([1, 2] ++ [3, 4] == [1, 2, 3, 4]) "append"
     assert (concat [[1, 2], [3], [4, 5]] == [1, 2, 3, 4, 5]) "concat"
 
     -- replicate / iterate

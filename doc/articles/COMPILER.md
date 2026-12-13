@@ -2676,6 +2676,35 @@ apart is done entirely in `modules.rs`, before the merge
   module whose list it is; a module that fails this way is not handed
   to its importers. Without an export list the surface is the module's
   own declarations plus what its unqualified imports make visible.
+  The bare scope is the UNION of what the unqualified imports bring, as
+  in Haskell, with one exception that exists because of that last
+  sentence: a name the module leaves out on a direct import of the
+  module that declares it (`import A hiding (f)`, `import A (g)`) does
+  not come back through an import of a module WITHOUT an export list
+  that merely passes `f` on (`visible_through`, `direct_hidden`) — under
+  GHC such a module would not export `f` at all. A module that names the
+  entity in its export list re-exports it, and its import brings the
+  name into scope whatever the other import says (`Edge::listed`):
+  `import Data.Foldable (toList)` beside `import Data.List` leaves
+  Data.List's `find` usable although Data.Foldable declares it.
+- **What a GHC-named library module exports (`ghc_exports.rs`,
+  `ghc_exports.tsv`).** The modules of `lib/` that carry a GHC module's
+  name export what that GHC module exports, for everything mata-ll can
+  express. The table is generated from the installed GHC (`ghci :browse`;
+  its header names the versions and columns): one row per entity, marked
+  `present`, `present:<deviation>` with the mata-ll type, or
+  `omitted:<reason>`. It has two readers. `check_import_items` asks
+  `ghc_exports::omission_note` when an import item names nothing, so an
+  import of a name GHC's module exports and mata-ll's omits carries the
+  reason as a `note:`. The audit test
+  (`mll-tests/tests/run_mll/ghc_exports.rs`) reads the rows through
+  `ghc_exports::rows`: it compiles an import of every present entity and
+  a use at its type, checks every omitted one is absent and explained,
+  and checks through `library_export_names` (the parsed export list of
+  the embedded module) that no module exports a name GHC's does not. To
+  add a function GHC's module has: write it in the module, add it to the
+  export list, and change its row from `omitted:…` to `present` — the
+  audit fails until all three agree.
 - **Binding happens once, in the resolver.** `Rename` rewrites the module's
   own declarations: declared names become canonical, and every reference not
   shadowed by a local binder is replaced by the canonical name of the entity

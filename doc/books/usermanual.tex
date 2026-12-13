@@ -1607,46 +1607,77 @@ Section~\ref{sec:json}.
 
 \subsection{Data and Control modules}
 
-\texttt{Data.List} adds list functions the Prelude omits: \texttt{find},
-\texttt{nubBy}, \texttt{groupBy}, \texttt{partition}, \texttt{unfoldr},
-\texttt{intersperse}, \texttt{intercalate}, \texttt{append} and
-\texttt{break'}.  It also re-exports the Prelude's list functions
-(\texttt{sortBy}, \texttt{foldl'}, \texttt{scanl}, \texttt{scanr},
-\ldots), so a selective import of those from \texttt{Data.List}
-resolves.
+The modules that carry the name of a GHC module export what that GHC
+module exports, for everything MATA-LL can express, at GHC's types and
+with GHC's results; an import of a name GHC's module has and MATA-LL's
+lacks is an error that says why (no \texttt{Char} type, a class that
+does not exist, \ldots).
 
-\texttt{Data.Maybe} --- \texttt{maybe}, \texttt{fromMaybe},
+\texttt{Data.List} is GHC's \texttt{Data.List}: \texttt{sort},
+\texttt{sortOn}, \texttt{nub}, \texttt{delete}, \texttt{union},
+\texttt{intersect}, \texttt{group}, \texttt{find}, \texttt{partition},
+\texttt{transpose}, \texttt{permutations}, \texttt{isPrefixOf},
+\texttt{maximumBy}, \texttt{unfoldr}, \texttt{intercalate},
+\texttt{zip4}, \texttt{genericLength} and the rest, next to the
+Prelude's list functions (\texttt{sortBy}, \texttt{foldl'},
+\texttt{scanl}, \texttt{lines}, \texttt{words}, \ldots), which it
+re-exports.  Only \texttt{inits1} and \texttt{tails1} are missing
+(there is no \texttt{NonEmpty}).
+
+\texttt{Data.Maybe} --- the type \texttt{Maybe(..)}, \texttt{maybe}, \texttt{fromMaybe},
 \texttt{isJust}, \texttt{isNothing}, \texttt{fromJust},
 \texttt{listToMaybe}, \texttt{maybeToList}, \texttt{catMaybes}, and
 \texttt{mapMaybe}.
 
 \texttt{Data.Map} --- key/value maps aliased to the HashMap type
 (\texttt{type Map k v = HashMap k v}). Import it \texttt{qualified},
-since names such as \texttt{lookup}, \texttt{insert}, and \texttt{map}
-shadow the Prelude. It provides \texttt{empty}, \texttt{singleton},
-\texttt{insert}, \texttt{delete}, \texttt{lookup}, \texttt{member},
-\texttt{size}, \texttt{keys}, \texttt{values}, \texttt{toList},
-\texttt{fromList}, \texttt{map}, \texttt{filter}, the
-\texttt{foldlWithKey} and \texttt{foldrWithKey} folds, and
-\texttt{union}, \texttt{intersection}, and \texttt{difference}, and
-\texttt{null}, \texttt{elems}, \texttt{findWithDefault},
-\texttt{insertWith} and \texttt{adjust}. Keys
-are the \texttt{Hashable} types (see \emph{HashMap}).
+since names such as \texttt{lookup}, \texttt{filter}, and \texttt{map}
+are the Prelude's at another type. It exports what containers'
+\texttt{Data.Map} exports, with containers' results:
+\texttt{empty}, \texttt{singleton}, \texttt{fromList},
+\texttt{fromListWith}, \texttt{insert}, \texttt{insertWith},
+\texttt{delete}, \texttt{adjust}, \texttt{update}, \texttt{alter},
+\texttt{lookup}, \texttt{(!)}, \texttt{(!?)}, \texttt{findWithDefault},
+\texttt{member}, \texttt{size}, \texttt{null}, \texttt{union},
+\texttt{unionWith}, \texttt{unions}, \texttt{intersection},
+\texttt{intersectionWith}, \texttt{difference}, \texttt{map},
+\texttt{mapWithKey}, \texttt{filter}, \texttt{filterWithKey},
+\texttt{partition}, \texttt{mapMaybe}, the folds (\texttt{foldr},
+\texttt{foldlWithKey}, \texttt{foldrWithKey}, \ldots), \texttt{keys},
+\texttt{elems}, \texttt{toList}, the ordered queries
+(\texttt{lookupMin}, \texttt{lookupLT}, \texttt{split},
+\texttt{elemAt}, \ldots) and the rest. Keys
+are the \texttt{Hashable} types (see \emph{HashMap}): where containers
+writes \texttt{Ord k}, write \texttt{Hashable k}. The costs are the
+HashMap's, not a balanced tree's: a per-key operation is a hash lookup,
+and a function that builds a new map is a pass over the sorted entries.
 \texttt{Data.Set} (\texttt{import qualified Data.Set as S}) is the same
-for sets: \texttt{empty}, \texttt{singleton}, \texttt{insert},
+for sets, with containers' \texttt{Data.Set} exports:
+\texttt{empty}, \texttt{singleton}, \texttt{insert},
 \texttt{delete}, \texttt{member}, \texttt{size}, \texttt{null},
 \texttt{fromList}, \texttt{toList}, \texttt{union},
-\texttt{intersection}, \texttt{difference} and \texttt{filter}.
+\texttt{intersection}, \texttt{difference}, \texttt{filter},
+\texttt{map}, \texttt{partition}, \texttt{isSubsetOf},
+\texttt{lookupMin}, \texttt{split}, and so on.
 
-\texttt{Data.Foldable} and \texttt{Data.Traversable} re-export the
-Foldable and Traversable operations --- \texttt{foldr},
-\texttt{foldMap}, \texttt{toList}, \texttt{sum}, \texttt{traverse},
-\texttt{sequenceA}, \texttt{mapM}, and \texttt{sequence} --- so
-GHC-style selective imports resolve.
+\texttt{Data.Foldable} and \texttt{Data.Traversable} are GHC's modules:
+the Prelude's Foldable and Traversable operations (\texttt{foldr},
+\texttt{foldMap}, \texttt{sum}, \texttt{traverse}, \texttt{sequenceA},
+\texttt{mapM}, \texttt{sequence}), and \texttt{toList}, \texttt{fold},
+\texttt{foldlM}, \texttt{foldrM}, \texttt{traverse\_}, \texttt{for\_},
+\texttt{sequenceA\_}, \texttt{forM\_}, \texttt{find},
+\texttt{maximumBy}, \texttt{minimumBy}; \texttt{for}, \texttt{forM},
+\texttt{mapAccumL}, \texttt{mapAccumR}, \texttt{mapAccumM},
+\texttt{fmapDefault} and \texttt{foldMapDefault}.
 
 \texttt{Control.Monad} --- \texttt{forM}, \texttt{forM\_},
-\texttt{sequence\_}, \texttt{void}, \texttt{join}, \texttt{guard}, and
-\texttt{unless}.
+\texttt{sequence\_}, \texttt{void}, \texttt{join}, \texttt{unless},
+\texttt{forever}, \texttt{foldM}, \texttt{filterM},
+\texttt{replicateM}, \texttt{zipWithM}, the Kleisli arrows
+\texttt{>=>} and \texttt{<=<}, \texttt{liftM} to \texttt{liftM5},
+\texttt{ap}, and \texttt{guard} (for lists only: there is no
+\texttt{Alternative} class, so \texttt{mzero}, \texttt{mplus} and
+\texttt{msum} are absent).
 
 %======================================================================
 \section{Foreign Function Interface}
@@ -2742,8 +2773,11 @@ main = do
     print n            -- 2
 \end{lstlisting}
 
-The five operations are \texttt{newIORef}, \texttt{readIORef},
-\texttt{writeIORef}, \texttt{modifyIORef}, and \texttt{modifyIORef'},
+The core operations are \texttt{newIORef}, \texttt{readIORef},
+\texttt{writeIORef}, \texttt{modifyIORef}, and \texttt{modifyIORef'}
+(\texttt{atomicModifyIORef}, \texttt{atomicModifyIORef'} and
+\texttt{atomicWriteIORef} are there as well: on a host with one thread
+every action is atomic),
 with GHC's laziness: \texttt{writeIORef} doesn't force the value, and
 \texttt{modifyIORef} stores the unevaluated \texttt{f old} --- for
 counters and accumulators prefer \texttt{modifyIORef'}, which forces

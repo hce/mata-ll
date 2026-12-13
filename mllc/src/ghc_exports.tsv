@@ -1,0 +1,728 @@
+# What GHC's modules export, entity by entity, and what mata-ll's module of the same name does with each.
+#
+# Source: GHC 9.14.1 with base-4.22.0.0 and containers-0.8, read from the installed compiler with ghci's
+# `:browse <module>` (types as ghci prints them, module qualifiers and HasCallStack contexts removed; a class
+# method carries its class's constraint). `(~)`, which is syntax in mata-ll, and the constructors of the list
+# type are left out. Every row was checked against GHC itself: a module importing each entity from its module
+# compiles (`ghc -fno-code`).
+#
+# Columns, tab-separated:
+#   module  kind  name  parent  status  ghc-type  mata-ll-type
+# kind:    value | method | type | class | con (parent: the class of a method, the type of a constructor)
+# status:  present            mata-ll's module exports it, at GHC's type
+#          present:<why>      it exports it at the type in the last column, which is not GHC's;
+#                             <why> names the deviation HASKDIFF.md documents
+#          omitted:<reason>   it does not export it, for this reason (a property of the language):
+#                               no-char          there is no Char type and a String is not a list of characters
+#                               no-class:<C>     there is no class <C>
+#                               no-type:<T>      there is no type <T>
+#                               io               Handle-based file and stream I/O with lazy input and IOError
+#                               host             the Lua host has no such facility
+#                               tree             it exposes the balanced tree of containers
+#                               key              its result needs a key type that is not Hashable
+# The compiler reads this table for the note of an import that names an omitted entity (mllc/src/ghc_exports.rs);
+# the audit test (mll-tests/tests/run_mll/ghc_exports.rs) compiles every present entity at its type and checks
+# that every omitted one is absent. In Data.Map and Data.Set a GHC type is read with containers' `Ord` as
+# mata-ll's `Hashable`, and everywhere with `[Char]` as `String`.
+Prelude	value	!!		present	[a] -> Int -> a	
+Prelude	value	$		present	(a -> b) -> a -> b	
+Prelude	value	$!		present	(a -> b) -> a -> b	
+Prelude	value	&&		present	Bool -> Bool -> Bool	
+Prelude	value	++		present	[a] -> [a] -> [a]	
+Prelude	value	.		present	(b -> c) -> (a -> b) -> a -> c	
+Prelude	value	<$>		present	Functor f => (a -> b) -> f a -> f b	
+Prelude	value	=<<		present	Monad m => (a -> m b) -> m a -> m b	
+Prelude	class	Applicative		present		
+Prelude	method	pure	Applicative	present	Applicative f => a -> f a	
+Prelude	method	<*>	Applicative	present	Applicative f => f (a -> b) -> f a -> f b	
+Prelude	method	liftA2	Applicative	present	Applicative f => (a -> b -> c) -> f a -> f b -> f c	
+Prelude	method	*>	Applicative	present	Applicative f => f a -> f b -> f b	
+Prelude	method	<*	Applicative	present	Applicative f => f a -> f b -> f a	
+Prelude	type	Bool		present		
+Prelude	con	False	Bool	present		
+Prelude	con	True	Bool	present		
+Prelude	class	Bounded		present		
+Prelude	method	minBound	Bounded	present	Bounded a => a	
+Prelude	method	maxBound	Bounded	present	Bounded a => a	
+Prelude	type	Char		omitted:no-char		
+Prelude	type	Double		omitted:no-type:Double		
+Prelude	type	Either		present		
+Prelude	con	Left	Either	present		
+Prelude	con	Right	Either	present		
+Prelude	class	Enum		present		
+Prelude	method	succ	Enum	present	Enum a => a -> a	
+Prelude	method	pred	Enum	present	Enum a => a -> a	
+Prelude	method	toEnum	Enum	present	Enum a => Int -> a	
+Prelude	method	fromEnum	Enum	present	Enum a => a -> Int	
+Prelude	method	enumFrom	Enum	present	Enum a => a -> [a]	
+Prelude	method	enumFromThen	Enum	present	Enum a => a -> a -> [a]	
+Prelude	method	enumFromTo	Enum	present	Enum a => a -> a -> [a]	
+Prelude	method	enumFromThenTo	Enum	present	Enum a => a -> a -> a -> [a]	
+Prelude	class	Eq		present		
+Prelude	method	==	Eq	present	Eq a => a -> a -> Bool	
+Prelude	method	/=	Eq	present	Eq a => a -> a -> Bool	
+Prelude	type	FilePath		present		
+Prelude	type	Float		omitted:no-type:Float		
+Prelude	class	Floating		omitted:no-class:Floating		
+Prelude	method	pi	Floating	omitted:no-class:Floating	Floating a => a	
+Prelude	method	exp	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	log	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	sqrt	Floating	present:number	Floating a => a -> a	Number -> Number
+Prelude	method	**	Floating	omitted:no-class:Floating	Floating a => a -> a -> a	
+Prelude	method	logBase	Floating	omitted:no-class:Floating	Floating a => a -> a -> a	
+Prelude	method	sin	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	cos	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	tan	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	asin	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	acos	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	atan	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	sinh	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	cosh	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	tanh	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	asinh	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	acosh	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	method	atanh	Floating	omitted:no-class:Floating	Floating a => a -> a	
+Prelude	class	Foldable		present		
+Prelude	method	foldMap	Foldable	present	(Foldable t, Monoid m) => (a -> m) -> t a -> m	
+Prelude	method	foldr	Foldable	present	Foldable t => (a -> b -> b) -> b -> t a -> b	
+Prelude	method	foldl	Foldable	present	Foldable t => (b -> a -> b) -> b -> t a -> b	
+Prelude	method	foldl'	Foldable	present	Foldable t => (b -> a -> b) -> b -> t a -> b	
+Prelude	method	foldr1	Foldable	present	Foldable t => (a -> a -> a) -> t a -> a	
+Prelude	method	foldl1	Foldable	present	Foldable t => (a -> a -> a) -> t a -> a	
+Prelude	method	null	Foldable	present	Foldable t => t a -> Bool	
+Prelude	method	length	Foldable	present	Foldable t => t a -> Int	
+Prelude	method	elem	Foldable	present	(Foldable t, Eq a) => a -> t a -> Bool	
+Prelude	method	maximum	Foldable	present	(Foldable t, Ord a) => t a -> a	
+Prelude	method	minimum	Foldable	present	(Foldable t, Ord a) => t a -> a	
+Prelude	method	sum	Foldable	present	(Foldable t, Num a) => t a -> a	
+Prelude	method	product	Foldable	present	(Foldable t, Num a) => t a -> a	
+Prelude	class	Fractional		present		
+Prelude	method	/	Fractional	present	Fractional a => a -> a -> a	
+Prelude	method	recip	Fractional	present	Fractional a => a -> a	
+Prelude	method	fromRational	Fractional	present:number	Fractional a => Rational -> a	Fractional a => Number -> a
+Prelude	class	Functor		present		
+Prelude	method	fmap	Functor	present	Functor f => (a -> b) -> f a -> f b	
+Prelude	method	<$	Functor	present	Functor f => a -> f b -> f a	
+Prelude	type	IO		present		
+Prelude	type	IOError		omitted:no-type:IOError		
+Prelude	type	Int		present		
+Prelude	type	Integer		present		
+Prelude	class	Integral		present		
+Prelude	method	quot	Integral	present	Integral a => a -> a -> a	
+Prelude	method	rem	Integral	present	Integral a => a -> a -> a	
+Prelude	method	div	Integral	present	Integral a => a -> a -> a	
+Prelude	method	mod	Integral	present	Integral a => a -> a -> a	
+Prelude	method	quotRem	Integral	present	Integral a => a -> a -> (a, a)	
+Prelude	method	divMod	Integral	present	Integral a => a -> a -> (a, a)	
+Prelude	method	toInteger	Integral	present	Integral a => a -> Integer	
+Prelude	type	Maybe		present		
+Prelude	con	Nothing	Maybe	present		
+Prelude	con	Just	Maybe	present		
+Prelude	class	Monad		present		
+Prelude	method	>>=	Monad	present	Monad m => m a -> (a -> m b) -> m b	
+Prelude	method	>>	Monad	present	Monad m => m a -> m b -> m b	
+Prelude	method	return	Monad	present	Monad m => a -> m a	
+Prelude	class	MonadFail		present		
+Prelude	method	fail	MonadFail	present	MonadFail m => String -> m a	
+Prelude	class	Monoid		present		
+Prelude	method	mempty	Monoid	present	Monoid a => a	
+Prelude	method	mappend	Monoid	present	Monoid a => a -> a -> a	
+Prelude	method	mconcat	Monoid	present	Monoid a => [a] -> a	
+Prelude	class	Num		present		
+Prelude	method	+	Num	present	Num a => a -> a -> a	
+Prelude	method	-	Num	present	Num a => a -> a -> a	
+Prelude	method	*	Num	present	Num a => a -> a -> a	
+Prelude	method	negate	Num	present	Num a => a -> a	
+Prelude	method	abs	Num	present	Num a => a -> a	
+Prelude	method	signum	Num	present	Num a => a -> a	
+Prelude	method	fromInteger	Num	present	Num a => Integer -> a	
+Prelude	class	Ord		present		
+Prelude	method	compare	Ord	present	Ord a => a -> a -> Ordering	
+Prelude	method	<	Ord	present	Ord a => a -> a -> Bool	
+Prelude	method	<=	Ord	present	Ord a => a -> a -> Bool	
+Prelude	method	>	Ord	present	Ord a => a -> a -> Bool	
+Prelude	method	>=	Ord	present	Ord a => a -> a -> Bool	
+Prelude	method	max	Ord	present	Ord a => a -> a -> a	
+Prelude	method	min	Ord	present	Ord a => a -> a -> a	
+Prelude	type	Ordering		present		
+Prelude	con	LT	Ordering	present		
+Prelude	con	EQ	Ordering	present		
+Prelude	con	GT	Ordering	present		
+Prelude	type	Rational		omitted:no-type:Rational		
+Prelude	class	Read		present		
+Prelude	method	readsPrec	Read	omitted:no-char	Read a => Int -> ReadS a	
+Prelude	method	readList	Read	omitted:no-char	Read a => ReadS [a]	
+Prelude	type	ReadS		omitted:no-char		
+Prelude	class	Real		present		
+Prelude	method	toRational	Real	omitted:no-type:Rational	Real a => a -> Rational	
+Prelude	class	RealFloat		omitted:no-class:RealFloat		
+Prelude	method	floatRadix	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Integer	
+Prelude	method	floatDigits	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Int	
+Prelude	method	floatRange	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> (Int, Int)	
+Prelude	method	decodeFloat	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> (Integer, Int)	
+Prelude	method	encodeFloat	RealFloat	omitted:no-class:RealFloat	RealFloat a => Integer -> Int -> a	
+Prelude	method	exponent	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Int	
+Prelude	method	significand	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> a	
+Prelude	method	scaleFloat	RealFloat	omitted:no-class:RealFloat	RealFloat a => Int -> a -> a	
+Prelude	method	isNaN	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Bool	
+Prelude	method	isInfinite	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Bool	
+Prelude	method	isDenormalized	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Bool	
+Prelude	method	isNegativeZero	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Bool	
+Prelude	method	isIEEE	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> Bool	
+Prelude	method	atan2	RealFloat	omitted:no-class:RealFloat	RealFloat a => a -> a -> a encodeFloat, isNaN, isInfinite, isDenormalized, isNegativeZero,	
+Prelude	class	RealFrac		omitted:no-class:RealFrac		
+Prelude	method	properFraction	RealFrac	omitted:no-class:RealFrac	(RealFrac a, Integral b) => a -> (b, a)	
+Prelude	method	truncate	RealFrac	present:number	(RealFrac a, Integral b) => a -> b	Number -> Int
+Prelude	method	round	RealFrac	present:number	(RealFrac a, Integral b) => a -> b	Number -> Int
+Prelude	method	ceiling	RealFrac	present:number	(RealFrac a, Integral b) => a -> b	Number -> Int
+Prelude	method	floor	RealFrac	present:number	(RealFrac a, Integral b) => a -> b	Number -> Int
+Prelude	class	Semigroup		present		
+Prelude	method	<>	Semigroup	present	Semigroup a => a -> a -> a	
+Prelude	class	Show		present		
+Prelude	method	showsPrec	Show	present	Show a => Int -> a -> ShowS	
+Prelude	method	show	Show	present	Show a => a -> String	
+Prelude	method	showList	Show	omitted:no-char	Show a => [a] -> ShowS	
+Prelude	type	ShowS		present		
+Prelude	type	String		present		
+Prelude	class	Traversable		present		
+Prelude	method	traverse	Traversable	present	(Traversable t, Applicative f) => (a -> f b) -> t a -> f (t b)	
+Prelude	method	sequenceA	Traversable	present	(Traversable t, Applicative f) => t (f a) -> f (t a)	
+Prelude	method	mapM	Traversable	present	(Traversable t, Monad m) => (a -> m b) -> t a -> m (t b)	
+Prelude	method	sequence	Traversable	present	(Traversable t, Monad m) => t (m a) -> m (t a)	
+Prelude	type	Word		omitted:no-type:Word		
+Prelude	value	^		present:int-exponent	(Num a, Integral b) => a -> b -> a	Num a => a -> Int -> a
+Prelude	value	^^		present:int-exponent	(Fractional a, Integral b) => a -> b -> a	Fractional a => a -> Int -> a
+Prelude	value	all		present	Foldable t => (a -> Bool) -> t a -> Bool	
+Prelude	value	and		present	Foldable t => t Bool -> Bool	
+Prelude	value	any		present	Foldable t => (a -> Bool) -> t a -> Bool	
+Prelude	value	appendFile		omitted:io	FilePath -> String -> IO ()	
+Prelude	value	asTypeOf		present	a -> a -> a	
+Prelude	value	break		present	(a -> Bool) -> [a] -> ([a], [a])	
+Prelude	value	concat		present	Foldable t => t [a] -> [a]	
+Prelude	value	concatMap		present	Foldable t => (a -> [b]) -> t a -> [b]	
+Prelude	value	const		present	a -> b -> a	
+Prelude	value	curry		present	((a, b) -> c) -> a -> b -> c	
+Prelude	value	cycle		present	[a] -> [a]	
+Prelude	value	drop		present	Int -> [a] -> [a]	
+Prelude	value	dropWhile		present	(a -> Bool) -> [a] -> [a]	
+Prelude	value	either		present	(a -> c) -> (b -> c) -> Either a b -> c	
+Prelude	value	error		present	[Char] -> a	
+Prelude	value	errorWithoutStackTrace		present	[Char] -> a	
+Prelude	value	even		present	Integral a => a -> Bool	
+Prelude	value	filter		present	(a -> Bool) -> [a] -> [a]	
+Prelude	value	flip		present	(a -> b -> c) -> b -> a -> c	
+Prelude	value	fromIntegral		present	(Integral a, Num b) => a -> b	
+Prelude	value	fst		present	(a, b) -> a	
+Prelude	value	gcd		present	Integral a => a -> a -> a	
+Prelude	value	getChar		omitted:no-char	IO Char	
+Prelude	value	getContents		omitted:io	IO String	
+Prelude	value	getLine		present	IO String	
+Prelude	value	head		present	[a] -> a	
+Prelude	value	id		present	a -> a	
+Prelude	value	init		present	[a] -> [a]	
+Prelude	value	interact		omitted:io	(String -> String) -> IO ()	
+Prelude	value	ioError		omitted:no-type:IOError	IOError -> IO a	
+Prelude	value	iterate		present	(a -> a) -> a -> [a]	
+Prelude	value	last		present	[a] -> a	
+Prelude	value	lcm		present	Integral a => a -> a -> a	
+Prelude	value	lex		omitted:no-char	ReadS String	
+Prelude	value	lines		present	String -> [String]	
+Prelude	value	lookup		present	Eq a => a -> [(a, b)] -> Maybe b	
+Prelude	value	map		present	(a -> b) -> [a] -> [b]	
+Prelude	value	mapM_		present	(Foldable t, Monad m) => (a -> m b) -> t a -> m ()	
+Prelude	value	maybe		present	b -> (a -> b) -> Maybe a -> b	
+Prelude	value	not		present	Bool -> Bool	
+Prelude	value	notElem		present	(Foldable t, Eq a) => a -> t a -> Bool	
+Prelude	value	odd		present	Integral a => a -> Bool	
+Prelude	value	or		present	Foldable t => t Bool -> Bool	
+Prelude	value	otherwise		present	Bool	
+Prelude	value	print		present	Show a => a -> IO ()	
+Prelude	value	putChar		omitted:no-char	Char -> IO ()	
+Prelude	value	putStr		present	String -> IO ()	
+Prelude	value	putStrLn		present	String -> IO ()	
+Prelude	value	read		present	Read a => String -> a	
+Prelude	value	readFile		omitted:io	FilePath -> IO String	
+Prelude	value	readIO		present	Read a => String -> IO a	
+Prelude	value	readLn		present	Read a => IO a	
+Prelude	value	readParen		omitted:no-char	Bool -> ReadS a -> ReadS a	
+Prelude	value	reads		omitted:no-char	Read a => ReadS a	
+Prelude	value	realToFrac		omitted:no-type:Rational	(Real a, Fractional b) => a -> b	
+Prelude	value	repeat		present	a -> [a]	
+Prelude	value	replicate		present	Int -> a -> [a]	
+Prelude	value	reverse		present	[a] -> [a]	
+Prelude	value	scanl		present	(b -> a -> b) -> b -> [a] -> [b]	
+Prelude	value	scanl1		present	(a -> a -> a) -> [a] -> [a]	
+Prelude	value	scanr		present	(a -> b -> b) -> b -> [a] -> [b]	
+Prelude	value	scanr1		present	(a -> a -> a) -> [a] -> [a]	
+Prelude	value	seq		present	a -> b -> b	
+Prelude	value	sequence_		present	(Foldable t, Monad m) => t (m a) -> m ()	
+Prelude	value	showChar		omitted:no-char	Char -> ShowS	
+Prelude	value	showParen		present	Bool -> ShowS -> ShowS	
+Prelude	value	showString		present	String -> ShowS	
+Prelude	value	shows		present	Show a => a -> ShowS	
+Prelude	value	snd		present	(a, b) -> b	
+Prelude	value	span		present	(a -> Bool) -> [a] -> ([a], [a])	
+Prelude	value	splitAt		present	Int -> [a] -> ([a], [a])	
+Prelude	value	subtract		present	Num a => a -> a -> a	
+Prelude	value	tail		present	[a] -> [a]	
+Prelude	value	take		present	Int -> [a] -> [a]	
+Prelude	value	takeWhile		present	(a -> Bool) -> [a] -> [a]	
+Prelude	value	uncurry		present	(a -> b -> c) -> (a, b) -> c	
+Prelude	value	undefined		present	a	
+Prelude	value	unlines		present	[String] -> String	
+Prelude	value	until		present	(a -> Bool) -> (a -> a) -> a -> a	
+Prelude	value	unwords		present	[String] -> String	
+Prelude	value	unzip		present	[(a, b)] -> ([a], [b])	
+Prelude	value	unzip3		present	[(a, b, c)] -> ([a], [b], [c])	
+Prelude	value	userError		omitted:no-type:IOError	String -> IOError	
+Prelude	value	words		present	String -> [String]	
+Prelude	value	writeFile		omitted:io	FilePath -> String -> IO ()	
+Prelude	value	zip		present	[a] -> [b] -> [(a, b)]	
+Prelude	value	zip3		present	[a] -> [b] -> [c] -> [(a, b, c)]	
+Prelude	value	zipWith		present	(a -> b -> c) -> [a] -> [b] -> [c]	
+Prelude	value	zipWith3		present	(a -> b -> c -> d) -> [a] -> [b] -> [c] -> [d]	
+Prelude	value	||		present	Bool -> Bool -> Bool	
+Data.List	value	compareLength		present	[a] -> Int -> Ordering	
+Data.List	value	inits1		omitted:no-type:NonEmpty	[a] -> [NonEmpty a]	
+Data.List	value	tails1		omitted:no-type:NonEmpty	[a] -> [NonEmpty a]	
+Data.List	value	!!		present	[a] -> Int -> a	
+Data.List	value	!?		present	[a] -> Int -> Maybe a	
+Data.List	value	++		present	[a] -> [a] -> [a]	
+Data.List	type	List		present		
+Data.List	value	\\		present	Eq a => [a] -> [a] -> [a]	
+Data.List	value	all		present	Foldable t => (a -> Bool) -> t a -> Bool	
+Data.List	value	and		present	Foldable t => t Bool -> Bool	
+Data.List	value	any		present	Foldable t => (a -> Bool) -> t a -> Bool	
+Data.List	value	break		present	(a -> Bool) -> [a] -> ([a], [a])	
+Data.List	value	concat		present	Foldable t => t [a] -> [a]	
+Data.List	value	concatMap		present	Foldable t => (a -> [b]) -> t a -> [b]	
+Data.List	value	cycle		present	[a] -> [a]	
+Data.List	value	delete		present	Eq a => a -> [a] -> [a]	
+Data.List	value	deleteBy		present	(a -> a -> Bool) -> a -> [a] -> [a]	
+Data.List	value	deleteFirstsBy		present	(a -> a -> Bool) -> [a] -> [a] -> [a]	
+Data.List	value	drop		present	Int -> [a] -> [a]	
+Data.List	value	dropWhile		present	(a -> Bool) -> [a] -> [a]	
+Data.List	value	dropWhileEnd		present	(a -> Bool) -> [a] -> [a]	
+Data.List	method	elem	Foldable	present	(Foldable t, Eq a) => a -> t a -> Bool	
+Data.List	value	elemIndex		present	Eq a => a -> [a] -> Maybe Int	
+Data.List	value	elemIndices		present	Eq a => a -> [a] -> [Int]	
+Data.List	value	filter		present	(a -> Bool) -> [a] -> [a]	
+Data.List	value	find		present	Foldable t => (a -> Bool) -> t a -> Maybe a	
+Data.List	value	findIndex		present	(a -> Bool) -> [a] -> Maybe Int	
+Data.List	value	findIndices		present	(a -> Bool) -> [a] -> [Int]	
+Data.List	method	foldl	Foldable	present	Foldable t => (b -> a -> b) -> b -> t a -> b	
+Data.List	method	foldl'	Foldable	present	Foldable t => (b -> a -> b) -> b -> t a -> b	
+Data.List	method	foldl1	Foldable	present	Foldable t => (a -> a -> a) -> t a -> a	
+Data.List	value	foldl1'		present	(a -> a -> a) -> [a] -> a	
+Data.List	method	foldr	Foldable	present	Foldable t => (a -> b -> b) -> b -> t a -> b	
+Data.List	method	foldr1	Foldable	present	Foldable t => (a -> a -> a) -> t a -> a	
+Data.List	value	genericDrop		present	Integral i => i -> [a] -> [a]	
+Data.List	value	genericIndex		present	Integral i => [a] -> i -> a	
+Data.List	value	genericLength		present	Num i => [a] -> i	
+Data.List	value	genericReplicate		present	Integral i => i -> a -> [a]	
+Data.List	value	genericSplitAt		present	Integral i => i -> [a] -> ([a], [a])	
+Data.List	value	genericTake		present	Integral i => i -> [a] -> [a]	
+Data.List	value	group		present	Eq a => [a] -> [[a]]	
+Data.List	value	groupBy		present	(a -> a -> Bool) -> [a] -> [[a]]	
+Data.List	value	head		present	[a] -> a	
+Data.List	value	init		present	[a] -> [a]	
+Data.List	value	inits		present	[a] -> [[a]]	
+Data.List	value	insert		present	Ord a => a -> [a] -> [a]	
+Data.List	value	insertBy		present	(a -> a -> Ordering) -> a -> [a] -> [a]	
+Data.List	value	intercalate		present	[a] -> [[a]] -> [a]	
+Data.List	value	intersect		present	Eq a => [a] -> [a] -> [a]	
+Data.List	value	intersectBy		present	(a -> a -> Bool) -> [a] -> [a] -> [a]	
+Data.List	value	intersperse		present	a -> [a] -> [a]	
+Data.List	value	isInfixOf		present	Eq a => [a] -> [a] -> Bool	
+Data.List	value	isPrefixOf		present	Eq a => [a] -> [a] -> Bool	
+Data.List	value	isSubsequenceOf		present	Eq a => [a] -> [a] -> Bool	
+Data.List	value	isSuffixOf		present	Eq a => [a] -> [a] -> Bool	
+Data.List	value	iterate		present	(a -> a) -> a -> [a]	
+Data.List	value	iterate'		present	(a -> a) -> a -> [a]	
+Data.List	value	last		present	[a] -> a	
+Data.List	method	length	Foldable	present	Foldable t => t a -> Int	
+Data.List	value	lines		present	String -> [String]	
+Data.List	value	lookup		present	Eq a => a -> [(a, b)] -> Maybe b	
+Data.List	value	map		present	(a -> b) -> [a] -> [b]	
+Data.List	value	mapAccumL		present	Traversable t => (s -> a -> (s, b)) -> s -> t a -> (s, t b)	
+Data.List	value	mapAccumR		present	Traversable t => (s -> a -> (s, b)) -> s -> t a -> (s, t b)	
+Data.List	method	maximum	Foldable	present	(Foldable t, Ord a) => t a -> a	
+Data.List	value	maximumBy		present	Foldable t => (a -> a -> Ordering) -> t a -> a	
+Data.List	method	minimum	Foldable	present	(Foldable t, Ord a) => t a -> a	
+Data.List	value	minimumBy		present	Foldable t => (a -> a -> Ordering) -> t a -> a	
+Data.List	value	notElem		present	(Foldable t, Eq a) => a -> t a -> Bool	
+Data.List	value	nub		present	Eq a => [a] -> [a]	
+Data.List	value	nubBy		present	(a -> a -> Bool) -> [a] -> [a]	
+Data.List	method	null	Foldable	present	Foldable t => t a -> Bool	
+Data.List	value	or		present	Foldable t => t Bool -> Bool	
+Data.List	value	partition		present	(a -> Bool) -> [a] -> ([a], [a])	
+Data.List	value	permutations		present	[a] -> [[a]]	
+Data.List	method	product	Foldable	present	(Foldable t, Num a) => t a -> a	
+Data.List	value	repeat		present	a -> [a]	
+Data.List	value	replicate		present	Int -> a -> [a]	
+Data.List	value	reverse		present	[a] -> [a]	
+Data.List	value	scanl		present	(b -> a -> b) -> b -> [a] -> [b]	
+Data.List	value	scanl'		present	(b -> a -> b) -> b -> [a] -> [b]	
+Data.List	value	scanl1		present	(a -> a -> a) -> [a] -> [a]	
+Data.List	value	scanr		present	(a -> b -> b) -> b -> [a] -> [b]	
+Data.List	value	scanr1		present	(a -> a -> a) -> [a] -> [a]	
+Data.List	value	singleton		present	a -> [a]	
+Data.List	value	sort		present	Ord a => [a] -> [a]	
+Data.List	value	sortBy		present	(a -> a -> Ordering) -> [a] -> [a]	
+Data.List	value	sortOn		present	Ord b => (a -> b) -> [a] -> [a]	
+Data.List	value	span		present	(a -> Bool) -> [a] -> ([a], [a])	
+Data.List	value	splitAt		present	Int -> [a] -> ([a], [a])	
+Data.List	value	stripPrefix		present	Eq a => [a] -> [a] -> Maybe [a]	
+Data.List	value	subsequences		present	[a] -> [[a]]	
+Data.List	method	sum	Foldable	present	(Foldable t, Num a) => t a -> a	
+Data.List	value	tail		present	[a] -> [a]	
+Data.List	value	tails		present	[a] -> [[a]]	
+Data.List	value	take		present	Int -> [a] -> [a]	
+Data.List	value	takeWhile		present	(a -> Bool) -> [a] -> [a]	
+Data.List	value	transpose		present	[[a]] -> [[a]]	
+Data.List	value	uncons		present	[a] -> Maybe (a, [a])	
+Data.List	value	unfoldr		present	(b -> Maybe (a, b)) -> b -> [a]	
+Data.List	value	union		present	Eq a => [a] -> [a] -> [a]	
+Data.List	value	unionBy		present	(a -> a -> Bool) -> [a] -> [a] -> [a]	
+Data.List	value	unlines		present	[String] -> String	
+Data.List	value	unsnoc		present	[a] -> Maybe ([a], a)	
+Data.List	value	unwords		present	[String] -> String	
+Data.List	value	unzip		present	[(a, b)] -> ([a], [b])	
+Data.List	value	unzip3		present	[(a, b, c)] -> ([a], [b], [c])	
+Data.List	value	unzip4		present	[(a, b, c, d)] -> ([a], [b], [c], [d])	
+Data.List	value	unzip5		present	[(a, b, c, d, e)] -> ([a], [b], [c], [d], [e])	
+Data.List	value	unzip6		present	[(a, b, c, d, e, f)] -> ([a], [b], [c], [d], [e], [f])	
+Data.List	value	unzip7		present	[(a, b, c, d, e, f, g)] -> ([a], [b], [c], [d], [e], [f], [g])	
+Data.List	value	words		present	String -> [String]	
+Data.List	value	zip		present	[a] -> [b] -> [(a, b)]	
+Data.List	value	zip3		present	[a] -> [b] -> [c] -> [(a, b, c)]	
+Data.List	value	zip4		present	[a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]	
+Data.List	value	zip5		present	[a] -> [b] -> [c] -> [d] -> [e] -> [(a, b, c, d, e)]	
+Data.List	value	zip6		present	[a] -> [b] -> [c] -> [d] -> [e] -> [f] -> [(a, b, c, d, e, f)]	
+Data.List	value	zip7		present	[a] -> [b] -> [c] -> [d] -> [e] -> [f] -> [g] -> [(a, b, c, d, e, f, g)]	
+Data.List	value	zipWith		present	(a -> b -> c) -> [a] -> [b] -> [c]	
+Data.List	value	zipWith3		present	(a -> b -> c -> d) -> [a] -> [b] -> [c] -> [d]	
+Data.List	value	zipWith4		present	(a -> b -> c -> d -> e) -> [a] -> [b] -> [c] -> [d] -> [e]	
+Data.List	value	zipWith5		present	(a -> b -> c -> d -> e -> f) -> [a] -> [b] -> [c] -> [d] -> [e] -> [f]	
+Data.List	value	zipWith6		present	(a -> b -> c -> d -> e -> f -> g) -> [a] -> [b] -> [c] -> [d] -> [e] -> [f] -> [g]	
+Data.List	value	zipWith7		present	(a -> b -> c -> d -> e -> f -> g -> h) -> [a] -> [b] -> [c] -> [d] -> [e] -> [f] -> [g] -> [h]	
+Data.Maybe	type	Maybe		present		
+Data.Maybe	con	Nothing	Maybe	present		
+Data.Maybe	con	Just	Maybe	present		
+Data.Maybe	value	catMaybes		present	[Maybe a] -> [a]	
+Data.Maybe	value	fromJust		present	Maybe a -> a	
+Data.Maybe	value	fromMaybe		present	a -> Maybe a -> a	
+Data.Maybe	value	isJust		present	Maybe a -> Bool	
+Data.Maybe	value	isNothing		present	Maybe a -> Bool	
+Data.Maybe	value	listToMaybe		present	[a] -> Maybe a	
+Data.Maybe	value	mapMaybe		present	(a -> Maybe b) -> [a] -> [b]	
+Data.Maybe	value	maybe		present	b -> (a -> b) -> Maybe a -> b	
+Data.Maybe	value	maybeToList		present	Maybe a -> [a]	
+Data.Foldable	class	Foldable		present		
+Data.Foldable	method	fold	Foldable	present	(Foldable t, Monoid m) => t m -> m	
+Data.Foldable	method	foldMap	Foldable	present	(Foldable t, Monoid m) => (a -> m) -> t a -> m	
+Data.Foldable	method	foldMap'	Foldable	present	(Foldable t, Monoid m) => (a -> m) -> t a -> m	
+Data.Foldable	method	foldr	Foldable	present	Foldable t => (a -> b -> b) -> b -> t a -> b	
+Data.Foldable	method	foldr'	Foldable	present	Foldable t => (a -> b -> b) -> b -> t a -> b	
+Data.Foldable	method	foldl	Foldable	present	Foldable t => (b -> a -> b) -> b -> t a -> b	
+Data.Foldable	method	foldl'	Foldable	present	Foldable t => (b -> a -> b) -> b -> t a -> b	
+Data.Foldable	method	foldr1	Foldable	present	Foldable t => (a -> a -> a) -> t a -> a	
+Data.Foldable	method	foldl1	Foldable	present	Foldable t => (a -> a -> a) -> t a -> a	
+Data.Foldable	method	toList	Foldable	present	Foldable t => t a -> [a]	
+Data.Foldable	method	null	Foldable	present	Foldable t => t a -> Bool	
+Data.Foldable	method	length	Foldable	present	Foldable t => t a -> Int	
+Data.Foldable	method	elem	Foldable	present	(Foldable t, Eq a) => a -> t a -> Bool	
+Data.Foldable	method	maximum	Foldable	present	(Foldable t, Ord a) => t a -> a	
+Data.Foldable	method	minimum	Foldable	present	(Foldable t, Ord a) => t a -> a	
+Data.Foldable	method	sum	Foldable	present	(Foldable t, Num a) => t a -> a	
+Data.Foldable	method	product	Foldable	present	(Foldable t, Num a) => t a -> a	
+Data.Foldable	value	all		present	Foldable t => (a -> Bool) -> t a -> Bool	
+Data.Foldable	value	and		present	Foldable t => t Bool -> Bool	
+Data.Foldable	value	any		present	Foldable t => (a -> Bool) -> t a -> Bool	
+Data.Foldable	value	asum		omitted:no-class:Alternative	(Foldable t, Alternative f) => t (f a) -> f a	
+Data.Foldable	value	concat		present	Foldable t => t [a] -> [a]	
+Data.Foldable	value	concatMap		present	Foldable t => (a -> [b]) -> t a -> [b]	
+Data.Foldable	value	find		present	Foldable t => (a -> Bool) -> t a -> Maybe a	
+Data.Foldable	value	foldlM		present	(Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m b	
+Data.Foldable	value	foldrM		present	(Foldable t, Monad m) => (a -> b -> m b) -> b -> t a -> m b	
+Data.Foldable	value	forM_		present	(Foldable t, Monad m) => t a -> (a -> m b) -> m ()	
+Data.Foldable	value	for_		present	(Foldable t, Applicative f) => t a -> (a -> f b) -> f ()	
+Data.Foldable	value	mapM_		present	(Foldable t, Monad m) => (a -> m b) -> t a -> m ()	
+Data.Foldable	value	maximumBy		present	Foldable t => (a -> a -> Ordering) -> t a -> a	
+Data.Foldable	value	minimumBy		present	Foldable t => (a -> a -> Ordering) -> t a -> a	
+Data.Foldable	value	msum		omitted:no-class:MonadPlus	(Foldable t, MonadPlus m) => t (m a) -> m a	
+Data.Foldable	value	notElem		present	(Foldable t, Eq a) => a -> t a -> Bool	
+Data.Foldable	value	or		present	Foldable t => t Bool -> Bool	
+Data.Foldable	value	sequenceA_		present	(Foldable t, Applicative f) => t (f a) -> f ()	
+Data.Foldable	value	sequence_		present	(Foldable t, Monad m) => t (m a) -> m ()	
+Data.Foldable	value	traverse_		present	(Foldable t, Applicative f) => (a -> f b) -> t a -> f ()	
+Data.Traversable	class	Traversable		present		
+Data.Traversable	method	traverse	Traversable	present	(Traversable t, Applicative f) => (a -> f b) -> t a -> f (t b)	
+Data.Traversable	method	sequenceA	Traversable	present	(Traversable t, Applicative f) => t (f a) -> f (t a)	
+Data.Traversable	method	mapM	Traversable	present	(Traversable t, Monad m) => (a -> m b) -> t a -> m (t b)	
+Data.Traversable	method	sequence	Traversable	present	(Traversable t, Monad m) => t (m a) -> m (t a)	
+Data.Traversable	value	fmapDefault		present	Traversable t => (a -> b) -> t a -> t b	
+Data.Traversable	value	foldMapDefault		present	(Traversable t, Monoid m) => (a -> m) -> t a -> m	
+Data.Traversable	value	for		present	(Traversable t, Applicative f) => t a -> (a -> f b) -> f (t b)	
+Data.Traversable	value	forAccumM		present	(Monad m, Traversable t) => s -> t a -> (s -> a -> m (s, b)) -> m (s, t b)	
+Data.Traversable	value	forM		present	(Traversable t, Monad m) => t a -> (a -> m b) -> m (t b)	
+Data.Traversable	value	mapAccumL		present	Traversable t => (s -> a -> (s, b)) -> s -> t a -> (s, t b)	
+Data.Traversable	value	mapAccumM		present	(Monad m, Traversable t) => (s -> a -> m (s, b)) -> s -> t a -> m (s, t b)	
+Data.Traversable	value	mapAccumR		present	Traversable t => (s -> a -> (s, b)) -> s -> t a -> (s, t b)	
+Control.Monad	value	<$!>		present	Monad m => (a -> b) -> m a -> m b	
+Control.Monad	value	<=<		present	Monad m => (b -> m c) -> (a -> m b) -> a -> m c	
+Control.Monad	value	=<<		present	Monad m => (a -> m b) -> m a -> m b	
+Control.Monad	value	>=>		present	Monad m => (a -> m b) -> (b -> m c) -> a -> m c	
+Control.Monad	class	Functor		present		
+Control.Monad	method	fmap	Functor	present	Functor f => (a -> b) -> f a -> f b	
+Control.Monad	method	<$	Functor	present	Functor f => a -> f b -> f a	
+Control.Monad	class	Monad		present		
+Control.Monad	method	>>=	Monad	present	Monad m => m a -> (a -> m b) -> m b	
+Control.Monad	method	>>	Monad	present	Monad m => m a -> m b -> m b	
+Control.Monad	method	return	Monad	present	Monad m => a -> m a	
+Control.Monad	class	MonadFail		present		
+Control.Monad	method	fail	MonadFail	present	MonadFail m => String -> m a	
+Control.Monad	class	MonadPlus		omitted:no-class:MonadPlus		
+Control.Monad	method	mzero	MonadPlus	omitted:no-class:MonadPlus	MonadPlus m => m a	
+Control.Monad	method	mplus	MonadPlus	omitted:no-class:MonadPlus	MonadPlus m => m a -> m a -> m a	
+Control.Monad	value	ap		present	Monad m => m (a -> b) -> m a -> m b	
+Control.Monad	value	filterM		present	Applicative m => (a -> m Bool) -> [a] -> m [a]	
+Control.Monad	value	foldM		present	(Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m b	
+Control.Monad	value	foldM_		present	(Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m ()	
+Control.Monad	value	forM		present	(Traversable t, Monad m) => t a -> (a -> m b) -> m (t b)	
+Control.Monad	value	forM_		present	(Foldable t, Monad m) => t a -> (a -> m b) -> m ()	
+Control.Monad	value	forever		present	Applicative f => f a -> f b	
+Control.Monad	value	guard		present:list	Alternative f => Bool -> f ()	Bool -> [()]
+Control.Monad	value	join		present	Monad m => m (m a) -> m a	
+Control.Monad	value	liftM		present	Monad m => (a1 -> r) -> m a1 -> m r	
+Control.Monad	value	liftM2		present	Monad m => (a1 -> a2 -> r) -> m a1 -> m a2 -> m r	
+Control.Monad	value	liftM3		present	Monad m => (a1 -> a2 -> a3 -> r) -> m a1 -> m a2 -> m a3 -> m r	
+Control.Monad	value	liftM4		present	Monad m => (a1 -> a2 -> a3 -> a4 -> r) -> m a1 -> m a2 -> m a3 -> m a4 -> m r	
+Control.Monad	value	liftM5		present	Monad m => (a1 -> a2 -> a3 -> a4 -> a5 -> r) -> m a1 -> m a2 -> m a3 -> m a4 -> m a5 -> m r	
+Control.Monad	value	mapAndUnzipM		present	Applicative m => (a -> m (b, c)) -> [a] -> m ([b], [c])	
+Control.Monad	method	mapM	Traversable	present	(Traversable t, Monad m) => (a -> m b) -> t a -> m (t b)	
+Control.Monad	value	mapM_		present	(Foldable t, Monad m) => (a -> m b) -> t a -> m ()	
+Control.Monad	value	mfilter		omitted:no-class:MonadPlus	MonadPlus m => (a -> Bool) -> m a -> m a	
+Control.Monad	value	msum		omitted:no-class:MonadPlus	(Foldable t, MonadPlus m) => t (m a) -> m a	
+Control.Monad	value	replicateM		present	Applicative m => Int -> m a -> m [a]	
+Control.Monad	value	replicateM_		present	Applicative m => Int -> m a -> m ()	
+Control.Monad	method	sequence	Traversable	present	(Traversable t, Monad m) => t (m a) -> m (t a)	
+Control.Monad	value	sequence_		present	(Foldable t, Monad m) => t (m a) -> m ()	
+Control.Monad	value	unless		present	Applicative f => Bool -> f () -> f ()	
+Control.Monad	value	void		present	Functor f => f a -> f ()	
+Control.Monad	value	when		present	Applicative f => Bool -> f () -> f ()	
+Control.Monad	value	zipWithM		present	Applicative m => (a -> b -> m c) -> [a] -> [b] -> m [c]	
+Control.Monad	value	zipWithM_		present	Applicative m => (a -> b -> m c) -> [a] -> [b] -> m ()	
+Data.IORef	type	IORef		present		
+Data.IORef	value	atomicModifyIORef		present	IORef a -> (a -> (a, b)) -> IO b	
+Data.IORef	value	atomicModifyIORef'		present	IORef a -> (a -> (a, b)) -> IO b	
+Data.IORef	value	atomicWriteIORef		present	IORef a -> a -> IO ()	
+Data.IORef	value	mkWeakIORef		omitted:host	IORef a -> IO () -> IO (Weak (IORef a))	
+Data.IORef	value	modifyIORef		present	IORef a -> (a -> a) -> IO ()	
+Data.IORef	value	modifyIORef'		present	IORef a -> (a -> a) -> IO ()	
+Data.IORef	value	newIORef		present	a -> IO (IORef a)	
+Data.IORef	value	readIORef		present	IORef a -> IO a	
+Data.IORef	value	writeIORef		present	IORef a -> a -> IO ()	
+Data.Map	value	!		present	Ord k => Map k a -> k -> a	
+Data.Map	value	!?		present	Ord k => Map k a -> k -> Maybe a	
+Data.Map	type	Map		present		
+Data.Map	value	\\		present	Ord k => Map k a -> Map k b -> Map k a	
+Data.Map	value	adjust		present	Ord k => (a -> a) -> k -> Map k a -> Map k a	
+Data.Map	value	adjustWithKey		present	Ord k => (k -> a -> a) -> k -> Map k a -> Map k a	
+Data.Map	value	alter		present	Ord k => (Maybe a -> Maybe a) -> k -> Map k a -> Map k a	
+Data.Map	value	alterF		present	(Functor f, Ord k) => (Maybe a -> f (Maybe a)) -> k -> Map k a -> f (Map k a)	
+Data.Map	value	argSet		omitted:no-type:Arg	Map k a -> Set (Arg k a)	
+Data.Map	value	assocs		present	Map k a -> [(k, a)]	
+Data.Map	value	compose		present:hashable	Ord b => Map b c -> Map a b -> Map a c	(Hashable a, Hashable b) => Map b c -> Map a b -> Map a c
+Data.Map	value	delete		present	Ord k => k -> Map k a -> Map k a	
+Data.Map	value	deleteAt		present:hashable	Int -> Map k a -> Map k a	Hashable k => Int -> Map k a -> Map k a
+Data.Map	value	deleteFindMax		present:hashable	Map k a -> ((k, a), Map k a)	Hashable k => Map k a -> ((k, a), Map k a)
+Data.Map	value	deleteFindMin		present:hashable	Map k a -> ((k, a), Map k a)	Hashable k => Map k a -> ((k, a), Map k a)
+Data.Map	value	deleteMax		present:hashable	Map k a -> Map k a	Hashable k => Map k a -> Map k a
+Data.Map	value	deleteMin		present:hashable	Map k a -> Map k a	Hashable k => Map k a -> Map k a
+Data.Map	value	difference		present	Ord k => Map k a -> Map k b -> Map k a	
+Data.Map	value	differenceWith		present	Ord k => (a -> b -> Maybe a) -> Map k a -> Map k b -> Map k a	
+Data.Map	value	differenceWithKey		present	Ord k => (k -> a -> b -> Maybe a) -> Map k a -> Map k b -> Map k a	
+Data.Map	value	disjoint		present	Ord k => Map k a -> Map k b -> Bool	
+Data.Map	value	drop		present:hashable	Int -> Map k a -> Map k a	Hashable k => Int -> Map k a -> Map k a
+Data.Map	value	dropWhileAntitone		present:hashable	(k -> Bool) -> Map k a -> Map k a	Hashable k => (k -> Bool) -> Map k a -> Map k a
+Data.Map	value	elemAt		present	Int -> Map k a -> (k, a)	
+Data.Map	value	elems		present	Map k a -> [a]	
+Data.Map	value	empty		present	Map k a	
+Data.Map	value	filter		present:hashable	(a -> Bool) -> Map k a -> Map k a	Hashable k => (v -> Bool) -> Map k v -> Map k v
+Data.Map	value	filterKeys		present:hashable	(k -> Bool) -> Map k a -> Map k a	Hashable k => (k -> Bool) -> Map k a -> Map k a
+Data.Map	value	filterWithKey		present:hashable	(k -> a -> Bool) -> Map k a -> Map k a	Hashable k => (k -> a -> Bool) -> Map k a -> Map k a
+Data.Map	value	findIndex		present	Ord k => k -> Map k a -> Int	
+Data.Map	value	findMax		present	Map k a -> (k, a)	
+Data.Map	value	findMin		present	Map k a -> (k, a)	
+Data.Map	value	findWithDefault		present	Ord k => a -> k -> Map k a -> a	
+Data.Map	value	foldMapWithKey		present	Monoid m => (k -> a -> m) -> Map k a -> m	
+Data.Map	value	foldl		present	(a -> b -> a) -> a -> Map k b -> a	
+Data.Map	value	foldl'		present	(a -> b -> a) -> a -> Map k b -> a	
+Data.Map	value	foldlWithKey		present	(a -> k -> b -> a) -> a -> Map k b -> a	
+Data.Map	value	foldlWithKey'		present	(a -> k -> b -> a) -> a -> Map k b -> a	
+Data.Map	value	foldr		present	(a -> b -> b) -> b -> Map k a -> b	
+Data.Map	value	foldr'		present	(a -> b -> b) -> b -> Map k a -> b	
+Data.Map	value	foldrWithKey		present	(k -> a -> b -> b) -> b -> Map k a -> b	
+Data.Map	value	foldrWithKey'		present	(k -> a -> b -> b) -> b -> Map k a -> b	
+Data.Map	value	fromArgSet		omitted:no-type:Arg	Set (Arg k a) -> Map k a	
+Data.Map	value	fromAscList		present:hashable	Eq k => [(k, a)] -> Map k a	Hashable k => [(k, a)] -> Map k a
+Data.Map	value	fromAscListWith		present:hashable	Eq k => (a -> a -> a) -> [(k, a)] -> Map k a	Hashable k => (a -> a -> a) -> [(k, a)] -> Map k a
+Data.Map	value	fromAscListWithKey		present:hashable	Eq k => (k -> a -> a -> a) -> [(k, a)] -> Map k a	Hashable k => (k -> a -> a -> a) -> [(k, a)] -> Map k a
+Data.Map	value	fromDescList		present:hashable	Eq k => [(k, a)] -> Map k a	Hashable k => [(k, a)] -> Map k a
+Data.Map	value	fromDescListWith		present:hashable	Eq k => (a -> a -> a) -> [(k, a)] -> Map k a	Hashable k => (a -> a -> a) -> [(k, a)] -> Map k a
+Data.Map	value	fromDescListWithKey		present:hashable	Eq k => (k -> a -> a -> a) -> [(k, a)] -> Map k a	Hashable k => (k -> a -> a -> a) -> [(k, a)] -> Map k a
+Data.Map	value	fromDistinctAscList		present:hashable	[(k, a)] -> Map k a	Hashable k => [(k, a)] -> Map k a
+Data.Map	value	fromDistinctDescList		present:hashable	[(k, a)] -> Map k a	Hashable k => [(k, a)] -> Map k a
+Data.Map	value	fromList		present	Ord k => [(k, a)] -> Map k a	
+Data.Map	value	fromListWith		present	Ord k => (a -> a -> a) -> [(k, a)] -> Map k a	
+Data.Map	value	fromListWithKey		present	Ord k => (k -> a -> a -> a) -> [(k, a)] -> Map k a	
+Data.Map	value	fromSet		present:hashable	(k -> a) -> Set k -> Map k a	Hashable k => (k -> a) -> Set k -> Map k a
+Data.Map	value	insert		present	Ord k => k -> a -> Map k a -> Map k a	
+Data.Map	value	insertLookupWithKey		present	Ord k => (k -> a -> a -> a) -> k -> a -> Map k a -> (Maybe a, Map k a)	
+Data.Map	value	insertWith		present	Ord k => (a -> a -> a) -> k -> a -> Map k a -> Map k a	
+Data.Map	value	insertWithKey		present	Ord k => (k -> a -> a -> a) -> k -> a -> Map k a -> Map k a	
+Data.Map	value	intersection		present	Ord k => Map k a -> Map k b -> Map k a	
+Data.Map	value	intersectionWith		present	Ord k => (a -> b -> c) -> Map k a -> Map k b -> Map k c	
+Data.Map	value	intersectionWithKey		present	Ord k => (k -> a -> b -> c) -> Map k a -> Map k b -> Map k c	
+Data.Map	value	isProperSubmapOf		present	(Ord k, Eq a) => Map k a -> Map k a -> Bool	
+Data.Map	value	isProperSubmapOfBy		present	Ord k => (a -> b -> Bool) -> Map k a -> Map k b -> Bool	
+Data.Map	value	isSubmapOf		present	(Ord k, Eq a) => Map k a -> Map k a -> Bool	
+Data.Map	value	isSubmapOfBy		present	Ord k => (a -> b -> Bool) -> Map k a -> Map k b -> Bool	
+Data.Map	value	keys		present	Map k a -> [k]	
+Data.Map	value	keysSet		present:hashable	Map k a -> Set k	Hashable k => Map k a -> Set k
+Data.Map	value	lookup		present	Ord k => k -> Map k a -> Maybe a	
+Data.Map	value	lookupGE		present	Ord k => k -> Map k v -> Maybe (k, v)	
+Data.Map	value	lookupGT		present	Ord k => k -> Map k v -> Maybe (k, v)	
+Data.Map	value	lookupIndex		present	Ord k => k -> Map k a -> Maybe Int	
+Data.Map	value	lookupLE		present	Ord k => k -> Map k v -> Maybe (k, v)	
+Data.Map	value	lookupLT		present	Ord k => k -> Map k v -> Maybe (k, v)	
+Data.Map	value	lookupMax		present	Map k a -> Maybe (k, a)	
+Data.Map	value	lookupMin		present	Map k a -> Maybe (k, a)	
+Data.Map	value	map		present:hashable	(a -> b) -> Map k a -> Map k b	Hashable k => (v -> w) -> Map k v -> Map k w
+Data.Map	value	mapAccum		present:hashable	(a -> b -> (a, c)) -> a -> Map k b -> (a, Map k c)	Hashable k => (a -> b -> (a, c)) -> a -> Map k b -> (a, Map k c)
+Data.Map	value	mapAccumRWithKey		present:hashable	(a -> k -> b -> (a, c)) -> a -> Map k b -> (a, Map k c)	Hashable k => (a -> k -> b -> (a, c)) -> a -> Map k b -> (a, Map k c)
+Data.Map	value	mapAccumWithKey		present:hashable	(a -> k -> b -> (a, c)) -> a -> Map k b -> (a, Map k c)	Hashable k => (a -> k -> b -> (a, c)) -> a -> Map k b -> (a, Map k c)
+Data.Map	value	mapEither		present:hashable	(a -> Either b c) -> Map k a -> (Map k b, Map k c)	Hashable k => (a -> Either b c) -> Map k a -> (Map k b, Map k c)
+Data.Map	value	mapEitherWithKey		present:hashable	(k -> a -> Either b c) -> Map k a -> (Map k b, Map k c)	Hashable k => (k -> a -> Either b c) -> Map k a -> (Map k b, Map k c)
+Data.Map	value	mapKeys		present	Ord k2 => (k1 -> k2) -> Map k1 a -> Map k2 a	
+Data.Map	value	mapKeysMonotonic		present:hashable	(k1 -> k2) -> Map k1 a -> Map k2 a	Hashable k2 => (k1 -> k2) -> Map k1 a -> Map k2 a
+Data.Map	value	mapKeysWith		present	Ord k2 => (a -> a -> a) -> (k1 -> k2) -> Map k1 a -> Map k2 a	
+Data.Map	value	mapMaybe		present:hashable	(a -> Maybe b) -> Map k a -> Map k b	Hashable k => (a -> Maybe b) -> Map k a -> Map k b
+Data.Map	value	mapMaybeWithKey		present:hashable	(k -> a -> Maybe b) -> Map k a -> Map k b	Hashable k => (k -> a -> Maybe b) -> Map k a -> Map k b
+Data.Map	value	mapWithKey		present:hashable	(k -> a -> b) -> Map k a -> Map k b	Hashable k => (k -> a -> b) -> Map k a -> Map k b
+Data.Map	value	maxView		present:hashable	Map k a -> Maybe (a, Map k a)	Hashable k => Map k a -> Maybe (a, Map k a)
+Data.Map	value	maxViewWithKey		present:hashable	Map k a -> Maybe ((k, a), Map k a)	Hashable k => Map k a -> Maybe ((k, a), Map k a)
+Data.Map	value	member		present	Ord k => k -> Map k a -> Bool	
+Data.Map	value	mergeWithKey		present	Ord k => (k -> a -> b -> Maybe c) -> (Map k a -> Map k c) -> (Map k b -> Map k c) -> Map k a -> Map k b -> Map k c	
+Data.Map	value	minView		present:hashable	Map k a -> Maybe (a, Map k a)	Hashable k => Map k a -> Maybe (a, Map k a)
+Data.Map	value	minViewWithKey		present:hashable	Map k a -> Maybe ((k, a), Map k a)	Hashable k => Map k a -> Maybe ((k, a), Map k a)
+Data.Map	value	notMember		present	Ord k => k -> Map k a -> Bool	
+Data.Map	value	null		present	Map k a -> Bool	
+Data.Map	value	partition		present:hashable	(a -> Bool) -> Map k a -> (Map k a, Map k a)	Hashable k => (a -> Bool) -> Map k a -> (Map k a, Map k a)
+Data.Map	value	partitionWithKey		present:hashable	(k -> a -> Bool) -> Map k a -> (Map k a, Map k a)	Hashable k => (k -> a -> Bool) -> Map k a -> (Map k a, Map k a)
+Data.Map	value	restrictKeys		present	Ord k => Map k a -> Set k -> Map k a	
+Data.Map	value	singleton		present:hashable	k -> a -> Map k a	Hashable k => k -> v -> Map k v
+Data.Map	value	size		present	Map k a -> Int	
+Data.Map	value	spanAntitone		present:hashable	(k -> Bool) -> Map k a -> (Map k a, Map k a)	Hashable k => (k -> Bool) -> Map k a -> (Map k a, Map k a)
+Data.Map	value	split		present	Ord k => k -> Map k a -> (Map k a, Map k a)	
+Data.Map	value	splitAt		present:hashable	Int -> Map k a -> (Map k a, Map k a)	Hashable k => Int -> Map k a -> (Map k a, Map k a)
+Data.Map	value	splitLookup		present	Ord k => k -> Map k a -> (Map k a, Maybe a, Map k a)	
+Data.Map	value	splitRoot		omitted:tree	Map k b -> [Map k b]	
+Data.Map	value	symmetricDifference		present	Ord k => Map k a -> Map k a -> Map k a	
+Data.Map	value	take		present:hashable	Int -> Map k a -> Map k a	Hashable k => Int -> Map k a -> Map k a
+Data.Map	value	takeWhileAntitone		present:hashable	(k -> Bool) -> Map k a -> Map k a	Hashable k => (k -> Bool) -> Map k a -> Map k a
+Data.Map	value	toAscList		present	Map k a -> [(k, a)]	
+Data.Map	value	toDescList		present	Map k a -> [(k, a)]	
+Data.Map	value	toList		present	Map k a -> [(k, a)]	
+Data.Map	value	traverseMaybeWithKey		present:hashable	Applicative f => (k -> a -> f (Maybe b)) -> Map k a -> f (Map k b)	(Hashable k, Applicative f) => (k -> a -> f (Maybe b)) -> Map k a -> f (Map k b)
+Data.Map	value	traverseWithKey		present:hashable	Applicative t => (k -> a -> t b) -> Map k a -> t (Map k b)	(Hashable k, Applicative t) => (k -> a -> t b) -> Map k a -> t (Map k b)
+Data.Map	value	union		present	Ord k => Map k a -> Map k a -> Map k a	
+Data.Map	value	unionWith		present	Ord k => (a -> a -> a) -> Map k a -> Map k a -> Map k a	
+Data.Map	value	unionWithKey		present	Ord k => (k -> a -> a -> a) -> Map k a -> Map k a -> Map k a	
+Data.Map	value	unions		present	(Foldable f, Ord k) => f (Map k a) -> Map k a	
+Data.Map	value	unionsWith		present	(Foldable f, Ord k) => (a -> a -> a) -> f (Map k a) -> Map k a	
+Data.Map	value	update		present	Ord k => (a -> Maybe a) -> k -> Map k a -> Map k a	
+Data.Map	value	updateAt		present:hashable	(k -> a -> Maybe a) -> Int -> Map k a -> Map k a	Hashable k => (k -> a -> Maybe a) -> Int -> Map k a -> Map k a
+Data.Map	value	updateLookupWithKey		present	Ord k => (k -> a -> Maybe a) -> k -> Map k a -> (Maybe a, Map k a)	
+Data.Map	value	updateMax		present:hashable	(a -> Maybe a) -> Map k a -> Map k a	Hashable k => (a -> Maybe a) -> Map k a -> Map k a
+Data.Map	value	updateMaxWithKey		present:hashable	(k -> a -> Maybe a) -> Map k a -> Map k a	Hashable k => (k -> a -> Maybe a) -> Map k a -> Map k a
+Data.Map	value	updateMin		present:hashable	(a -> Maybe a) -> Map k a -> Map k a	Hashable k => (a -> Maybe a) -> Map k a -> Map k a
+Data.Map	value	updateMinWithKey		present:hashable	(k -> a -> Maybe a) -> Map k a -> Map k a	Hashable k => (k -> a -> Maybe a) -> Map k a -> Map k a
+Data.Map	value	updateWithKey		present	Ord k => (k -> a -> Maybe a) -> k -> Map k a -> Map k a	
+Data.Map	value	valid		omitted:tree	Ord k => Map k a -> Bool	
+Data.Map	value	withoutKeys		present	Ord k => Map k a -> Set k -> Map k a	
+Data.Set	type	Intersection		present		
+Data.Set	type	Set		present		
+Data.Set	value	\\		present	Ord a => Set a -> Set a -> Set a	
+Data.Set	value	alterF		present	(Ord a, Functor f) => (Bool -> f Bool) -> a -> Set a -> f (Set a)	
+Data.Set	value	cartesianProduct		present:hashable	Set a -> Set b -> Set (a, b)	(Hashable a, Hashable b) => Set a -> Set b -> Set (a, b)
+Data.Set	value	delete		present	Ord a => a -> Set a -> Set a	
+Data.Set	value	deleteAt		present:hashable	Int -> Set a -> Set a	Hashable a => Int -> Set a -> Set a
+Data.Set	value	deleteFindMax		present:hashable	Set a -> (a, Set a)	Hashable a => Set a -> (a, Set a)
+Data.Set	value	deleteFindMin		present:hashable	Set a -> (a, Set a)	Hashable a => Set a -> (a, Set a)
+Data.Set	value	deleteMax		present:hashable	Set a -> Set a	Hashable a => Set a -> Set a
+Data.Set	value	deleteMin		present:hashable	Set a -> Set a	Hashable a => Set a -> Set a
+Data.Set	value	difference		present	Ord a => Set a -> Set a -> Set a	
+Data.Set	value	disjoint		present	Ord a => Set a -> Set a -> Bool	
+Data.Set	value	disjointUnion		omitted:key	Set a -> Set b -> Set (Either a b)	
+Data.Set	value	drop		present:hashable	Int -> Set a -> Set a	Hashable a => Int -> Set a -> Set a
+Data.Set	value	dropWhileAntitone		present:hashable	(a -> Bool) -> Set a -> Set a	Hashable a => (a -> Bool) -> Set a -> Set a
+Data.Set	value	elemAt		present	Int -> Set a -> a	
+Data.Set	value	elems		present	Set a -> [a]	
+Data.Set	value	empty		present	Set a	
+Data.Set	value	filter		present:hashable	(a -> Bool) -> Set a -> Set a	Hashable a => (a -> Bool) -> Set a -> Set a
+Data.Set	value	findIndex		present	Ord a => a -> Set a -> Int	
+Data.Set	value	findMax		present	Set a -> a	
+Data.Set	value	findMin		present	Set a -> a	
+Data.Set	value	fold		present	(a -> b -> b) -> b -> Set a -> b	
+Data.Set	value	foldl		present	(a -> b -> a) -> a -> Set b -> a	
+Data.Set	value	foldl'		present	(a -> b -> a) -> a -> Set b -> a	
+Data.Set	value	foldr		present	(a -> b -> b) -> b -> Set a -> b	
+Data.Set	value	foldr'		present	(a -> b -> b) -> b -> Set a -> b	
+Data.Set	value	fromAscList		present:hashable	Eq a => [a] -> Set a	Hashable a => [a] -> Set a
+Data.Set	value	fromDescList		present:hashable	Eq a => [a] -> Set a	Hashable a => [a] -> Set a
+Data.Set	value	fromDistinctAscList		present:hashable	[a] -> Set a	Hashable a => [a] -> Set a
+Data.Set	value	fromDistinctDescList		present:hashable	[a] -> Set a	Hashable a => [a] -> Set a
+Data.Set	value	fromList		present	Ord a => [a] -> Set a	
+Data.Set	value	insert		present	Ord a => a -> Set a -> Set a	
+Data.Set	value	intersection		present	Ord a => Set a -> Set a -> Set a	
+Data.Set	value	intersections		omitted:no-type:NonEmpty	Ord a => NonEmpty (Set a) -> Set a	
+Data.Set	value	isProperSubsetOf		present	Ord a => Set a -> Set a -> Bool	
+Data.Set	value	isSubsetOf		present	Ord a => Set a -> Set a -> Bool	
+Data.Set	value	lookupGE		present	Ord a => a -> Set a -> Maybe a	
+Data.Set	value	lookupGT		present	Ord a => a -> Set a -> Maybe a	
+Data.Set	value	lookupIndex		present	Ord a => a -> Set a -> Maybe Int	
+Data.Set	value	lookupLE		present	Ord a => a -> Set a -> Maybe a	
+Data.Set	value	lookupLT		present	Ord a => a -> Set a -> Maybe a	
+Data.Set	value	lookupMax		present	Set a -> Maybe a	
+Data.Set	value	lookupMin		present	Set a -> Maybe a	
+Data.Set	value	map		present	Ord b => (a -> b) -> Set a -> Set b	
+Data.Set	value	mapMonotonic		present:hashable	(a -> b) -> Set a -> Set b	Hashable b => (a -> b) -> Set a -> Set b
+Data.Set	value	maxView		present:hashable	Set a -> Maybe (a, Set a)	Hashable a => Set a -> Maybe (a, Set a)
+Data.Set	value	member		present	Ord a => a -> Set a -> Bool	
+Data.Set	value	minView		present:hashable	Set a -> Maybe (a, Set a)	Hashable a => Set a -> Maybe (a, Set a)
+Data.Set	value	notMember		present	Ord a => a -> Set a -> Bool	
+Data.Set	value	null		present	Set a -> Bool	
+Data.Set	value	partition		present:hashable	(a -> Bool) -> Set a -> (Set a, Set a)	Hashable a => (a -> Bool) -> Set a -> (Set a, Set a)
+Data.Set	value	powerSet		omitted:key	Set a -> Set (Set a)	
+Data.Set	value	showTree		omitted:tree	Show a => Set a -> String	
+Data.Set	value	showTreeWith		omitted:tree	Show a => Bool -> Bool -> Set a -> String	
+Data.Set	value	singleton		present:hashable	a -> Set a	Hashable a => a -> Set a
+Data.Set	value	size		present	Set a -> Int	
+Data.Set	value	spanAntitone		present:hashable	(a -> Bool) -> Set a -> (Set a, Set a)	Hashable a => (a -> Bool) -> Set a -> (Set a, Set a)
+Data.Set	value	split		present	Ord a => a -> Set a -> (Set a, Set a)	
+Data.Set	value	splitAt		present:hashable	Int -> Set a -> (Set a, Set a)	Hashable a => Int -> Set a -> (Set a, Set a)
+Data.Set	value	splitMember		present	Ord a => a -> Set a -> (Set a, Bool, Set a)	
+Data.Set	value	splitRoot		omitted:tree	Set a -> [Set a]	
+Data.Set	value	symmetricDifference		present	Ord a => Set a -> Set a -> Set a	
+Data.Set	value	take		present:hashable	Int -> Set a -> Set a	Hashable a => Int -> Set a -> Set a
+Data.Set	value	takeWhileAntitone		present:hashable	(a -> Bool) -> Set a -> Set a	Hashable a => (a -> Bool) -> Set a -> Set a
+Data.Set	value	toAscList		present	Set a -> [a]	
+Data.Set	value	toDescList		present	Set a -> [a]	
+Data.Set	value	toList		present	Set a -> [a]	
+Data.Set	value	union		present	Ord a => Set a -> Set a -> Set a	
+Data.Set	value	unions		present	(Foldable f, Ord a) => f (Set a) -> Set a	
+Data.Set	value	valid		omitted:tree	Ord a => Set a -> Bool	
+Data.Set	con	Intersection	Intersection	present		
+Data.Set	value	getIntersection		present	Intersection a -> Set a	

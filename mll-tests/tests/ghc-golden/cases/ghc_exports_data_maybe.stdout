@@ -1,0 +1,6 @@
+(Just 2,Nothing,5,0)
+(True,False,3,7,1)
+(Just 1,Nothing,[2],[])
+([1,2,3],[1,2,3],[1,2,3])
+5
+"fromJust raised"

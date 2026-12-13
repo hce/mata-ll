@@ -240,7 +240,8 @@ runtime helpers.
 The `(^)` operator (exponentiation by squaring over `Num`'s `*`, so it is
 exact at `Integer`) fixes its exponent to `Int`: GHC's is
 `(Num a, Integral b) => a -> b -> a`, mata-ll's is `Num a => a -> Int -> a`.
-A negative exponent is an error, as in GHC.
+A negative exponent is an error, as in GHC. `(^^)` (a negative exponent is
+the reciprocal) follows it: `Fractional a => a -> Int -> a`.
 
 Deliberate deviations. Because mata-ll has no `Rational` type,
 `fromRational` takes a `Number` argument rather than `Rational`, and
@@ -547,15 +548,19 @@ default language rejects it (RecordWildCards). What differs:
 enumerating operations sort (scalars natively, structural keys by the
 structural `compare`), `Data.Map` over it is ORDERED: `M.toList`,
 `M.keys`, `M.elems` come back in ascending key order, and `Data.Set`
-(`import qualified Data.Set as S`) does the same for elements. Both are
-mata-ll's own libraries with containers-compatible names — not GHC's
-containers, and with wrapper complexity (enumeration sorts, O(n log n);
-per-key operations are hash lookups). `HashMap` itself: The API uses standalone builtin functions (`hmLookup`,
+(`import qualified Data.Set as S`) does the same for elements. Both
+export what containers' modules export, with containers' results (see
+"The GHC-named library modules" for the few omissions and for the key
+class), over this primitive rather than containers' balanced trees — so
+with wrapper complexity: enumeration sorts, O(n log n); per-key operations
+are hash lookups; a function that builds a new map (`M.map`, `M.filter`,
+`M.split`, `M.deleteMin`, ...) is a pass over the ascending entry list,
+O(n log n) where containers is often O(log n). `HashMap` itself: The API uses standalone builtin functions (`hmLookup`,
 `hmInsert`, `hmFromList`, `hmMember`, etc.) rather than a
 typeclass-based interface. (The `hashmap_*` names visible in emitted
 Lua are runtime internals, not source names.) For the familiar
 `Data.Map` spelling, `import qualified Data.Map as M` provides
-`M.lookup`, `M.insert`, and friends as a thin wrapper over `HashMap`
+`M.lookup`, `M.insert`, and friends as a wrapper over `HashMap`
 — the operations must come in qualified (a plain `import Data.Map` is
 rejected because its names clash with the Prelude); the type may be
 imported unqualified next to the alias, `import Data.Map (Map)`.
@@ -628,25 +633,28 @@ defaults the key to Integer, which has no `Hashable` instance here
 (Integer keys are rejected by design). A key type nothing determines
 (`hmFromList []` alone) is an ambiguity error, as in GHC.
 
-## Data.IORef is the five-function core; no atomics, no weak refs
+## Data.IORef is GHC's, without weak references
 
-`Data.IORef` provides `newIORef`, `readIORef`, `writeIORef`,
-`modifyIORef`, and `modifyIORef'` with GHC's exact semantics: lazy
-writes (`writeIORef r undefined` succeeds until the value is
-demanded), `modifyIORef` storing the unevaluated `f old`,
+`Data.IORef` exports the type `IORef` and `newIORef`, `readIORef`,
+`writeIORef`, `modifyIORef`, and `modifyIORef'` with GHC's exact
+semantics: lazy writes (`writeIORef r undefined` succeeds until the
+value is demanded), `modifyIORef` storing the unevaluated `f old`,
 `modifyIORef'` forcing to WHNF, and `instance Eq (IORef a)` as
-pointer identity with no context. What GHC has and mata-ll does not:
+pointer identity with no context.
 
-- `atomicModifyIORef`/`atomicModifyIORef'`/`atomicWriteIORef` — these
-  exist to order memory operations between threads, and the Lua host
-  runs one thread. There is no interleaving for them to defend
-  against, and providing them would suggest otherwise. Where GHC code
-  uses one purely for its strictness (`atomicModifyIORef'`), the
-  rewrite is `modifyIORef'` — note the result-value variant
-  (`(a -> (a, b)) -> IO b`) has no direct equivalent; use a
-  `readIORef`/`writeIORef` pair.
-- `mkWeakIORef` — Lua exposes no weak-reference hook the runtime
-  could attach a finalizer through.
+`atomicModifyIORef`, `atomicModifyIORef'` and `atomicWriteIORef` are
+there too, so GHC code that uses them (often only for the strictness of
+`atomicModifyIORef'`, or for its result value) compiles unchanged. The
+Lua host runs one thread: nothing can come between the read and the write
+of one IO action, so each is atomic as it stands. Their laziness is
+base's: `atomicModifyIORef` stores the unevaluated new value and hands
+back the unevaluated result; `atomicModifyIORef'` stores it the same way
+and then forces the pair, the new value and the result, so when one of
+them raises the reference already holds the suspended new value, as under
+GHC.
+
+What GHC has and mata-ll does not: `mkWeakIORef` — Lua exposes no
+weak-reference hook the runtime could attach a finalizer through.
 
 ## STArray stores are lazy like GHC's boxed arrays; a read forces the slot
 
@@ -1590,36 +1598,166 @@ render as a string literal, and mata-ll's `String` is a primitive type
 shown with `show` rather than `showsPrec 0`; the two coincide for every
 lawful instance.
 
-## The Prelude is a curated subset
+## The GHC-named library modules
 
-The auto-imported `Prelude` is a hand-maintained subset
-(`lib/Prelude.mll` plus a few compiler builtins), not the full GHC `Prelude`,
-but it now carries every GHC Prelude function mata-ll can express, at GHC's
-definitions. The list functions it provides without any import are:
+A library module that carries the name of a GHC module — `Prelude`,
+`Data.List`, `Data.Maybe`, `Data.Foldable`, `Data.Traversable`,
+`Control.Monad`, `Data.IORef`, and containers' `Data.Map` and `Data.Set` —
+exports what that GHC module exports (base 4.22 and containers 0.8, the
+versions GHC 9.14 ships), for everything mata-ll's type system and data
+representation can express, with GHC's types and GHC's semantics. So
+`import Data.List (sort, nub, (\\))`, `import Data.Maybe (Maybe(..))` and
+`M.intersectionWith` mean what they mean under GHC. The table behind this
+is `mllc/src/ghc_exports.tsv` — one row per entity GHC's module exports,
+generated from the installed GHC, each marked present or omitted with its
+reason — and the test suite holds the library to it in both directions
+(`mll-tests/tests/run_mll/ghc_exports.rs`). An import of an omitted name
+is an error whose note gives the reason.
+
+**What is omitted, and why.** Of the 702 entities the nine GHC modules
+export, 621 are exported here and 81 are not:
+
+| Reason | Module: entities |
+|---|---|
+| No `Char` type, and a `String` is not a list of characters | `Prelude`: `Char`, `getChar`, `putChar`, `showChar`, `showList`, and the `ReadS` parsers, which consume a `String` character by character (`ReadS`, `reads`, `readsPrec`, `readList`, `readParen`, `lex`) |
+| No class `Floating` | `Prelude`: `Floating`, `pi`, `exp`, `log`, `(**)`, `logBase`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` (the `Number`-typed functions of `LMath` cover most; `sqrt` is in the Prelude at `Number`) |
+| No class `RealFrac` | `Prelude`: `RealFrac`, `properFraction` (`floor`, `ceiling`, `truncate`, `round` exist at `Number -> Int`) |
+| No class `RealFloat` | `Prelude`: `RealFloat`, `floatRadix`, `floatDigits`, `floatRange`, `decodeFloat`, `encodeFloat`, `exponent`, `significand`, `scaleFloat`, `isNaN`, `isInfinite`, `isDenormalized`, `isNegativeZero`, `isIEEE`, `atan2` |
+| No such type | `Prelude`: `Double` (the one floating type is named `Number`), `Float`, `Word`, `Rational` (and `toRational`, `realToFrac`, which go through it), `IOError` (and `ioError`, `userError`: errors are strings). `Data.List`: `inits1`, `tails1` (`NonEmpty`). `Data.Set`: `intersections` (`NonEmpty`). `Data.Map`: `argSet`, `fromArgSet` (`Arg`) |
+| Handle-based file and stream I/O with lazy input and `IOError` | `Prelude`: `getContents`, `interact`, `readFile`, `writeFile`, `appendFile` (see "No lazy I/O"; `LIO` is the host's file interface) |
+| No class `Alternative` / `MonadPlus` | `Data.Foldable`: `asum`, `msum`. `Control.Monad`: `MonadPlus`, `mzero`, `mplus`, `mfilter`, `msum` |
+| The host has nothing to build it on | `Data.IORef`: `mkWeakIORef` |
+| It exposes containers' balanced tree | `Data.Map`: `splitRoot`, `valid`. `Data.Set`: `splitRoot`, `valid`, `showTree`, `showTreeWith` |
+| Its result needs a key type that is not `Hashable` | `Data.Set`: `powerSet` (a set of sets), `disjointUnion` (a set of `Either`) |
+
+**Where a type is not GHC's.** 80 of the exported entities have a type
+that differs from GHC's, in one of these ways:
+
+- **The key class of `Data.Map` and `Data.Set` is `Hashable`, where
+  containers has `Ord`** (read every `Ord k` of containers as
+  `Hashable k`; see "HashMap, Data.Map, and Data.Set" for the class). And
+  71 functions carry `Hashable k` where containers has no constraint, or
+  only `Eq k`: every function that builds a map or set from entries
+  (`M.map`, `M.filter`, `M.mapWithKey`, `M.partition`, `M.take`,
+  `M.deleteMin`, `M.fromDistinctAscList`, `M.keysSet`, `M.fromSet`,
+  `S.singleton`, `S.filter`, `S.mapMonotonic`, `S.cartesianProduct`, ...).
+  Building needs the key type's encoder, which is the class's evidence; a
+  map carries its key order but not its encoder. (A primitive that builds
+  a map with the encoder of an existing one would remove the constraint;
+  there is none yet.) The functions that only read — `M.foldr`, `M.keys`,
+  `M.elemAt`, `M.lookupMin`, `S.toList`, ... — need no constraint, as in
+  containers. The ordered queries (`lookupLT`, `lookupGE`, `split`,
+  `lookupIndex`, ...) need no `Ord` either: the order is the map's own
+  ascending enumeration, which is the key type's `compare`.
+- **`sqrt`, `floor`, `ceiling`, `truncate`, `round` are fixed at
+  `Number`** (`Number -> Number`, `Number -> Int`), and `fromRational`
+  takes a `Number`, for want of the `Floating` and `RealFrac` classes and
+  the `Rational` type.
+- **`(^)` and `(^^)` take an `Int` exponent.**
+- **`Control.Monad.guard` is `Bool -> [()]`**, the list instance of GHC's
+  `Alternative f => Bool -> f ()`.
+
+Everything else is at GHC's type: `find`, `maximumBy`, `minimumBy`,
+`mapAccumL`, `mapAccumR` and the rest of `Data.Foldable` and
+`Data.Traversable` work on any `Foldable` or `Traversable`; `void` is
+`Functor f => f a -> f ()`; `filterM`, `replicateM`, `zipWithM` and
+`mapAndUnzipM` need only `Applicative`.
+
+**Where the definition is not GHC's, with the same results.**
+`Foldable` has three methods (`foldr`, `foldl`, `foldl'`) and
+`Traversable` one (`traverse`); the names GHC makes methods beyond those
+(`foldMap`, `fold`, `toList`, `null`, `length`, `elem`, `sum`, `maximum`,
+`foldr1`, ..., `sequenceA`, `mapM`, `sequence`, and `(<$)` of `Functor`)
+are functions over them with the class defaults' definitions: they can be
+imported and used as in GHC, but an instance cannot override them, and
+`import Data.Foldable (Foldable(foldMap))` finds no such member.
+`genericLength` accumulates from the left with every partial sum forced
+(GHC's right-nested sum, as its rewrite rules turn it at `Int` and
+`Integer`), which is the same number for every `Num` with a strict `+`.
+`lines` and `words` are scans of the byte string: `words` splits at the
+six ASCII white-space characters, so the Unicode spaces GHC's `isSpace`
+also accepts (U+00A0, U+2003, ...) are ordinary bytes of a word.
+`readIO` fails when its action runs, with `read`'s error string
+(`Prelude.read: no parse`) where GHC raises the IOError `user error
+(Prelude.readIO: no parse)`. `(^^)` computes its reciprocal as `1 / p`,
+the class default of `recip`.
+
+**Laziness and the Lua stack.** The functions are base's definitions and
+as lazy as base's — `take 3 (nub (cycle [1, 2, 3]))`, `take 4 (snd
+(mapAccumL f 0 [1 ..]))` and `map (take 3) (take 4 (permutations [1 ..]))`
+are what they are under GHC — and they run on a list of 10^5 elements in
+bounded Lua stack (`mll-tests/tests/cases/ghc_exports_deep.mll`), with
+the exceptions the laziness itself brings (see "Deep thunk chains crash
+sooner"): the final state of `mapAccumL`/`mapAccumR` under a function
+that is strict in the state is a chain of one suspended step per element,
+as is a lazily accumulated state of `mapAccumM`; `transpose` of very long
+rows nests one suspension per row element when the rows are skipped
+rather than consumed in order; and `traverse_`, `for_`, `sequenceA_`,
+`replicateM_` and `zipWithM_`, which need only `Applicative` and so
+cannot loop through a bind, run flat at IO but nest one force per element
+at Maybe and Either, whose `*>` hands back its second argument: 10^5
+elements complete on Lua 5.4 and 5.5 and exhaust LuaJIT's stack (`mapM_`,
+`forM_` and `sequence_`, which have a bind to loop through, are flat at
+all three).
+
+**Names that are not GHC's.** The eight modules with an export list
+export nothing GHC's module does not (`Data.List` no longer exports
+`append` and `break'`: write `(++)` and `break`; `Data.Map` no longer
+exports `values`: it is `elems`). The Prelude has no export list and
+provides, beyond GHC's Prelude: `when`, `sort`, `sortBy` and `foldl'`
+without an import, `assert`, `try`/`catch`, the `read_Int` family, the
+`HashMap`, `STArray` and `IORef` primitives, `Number`, `Any`,
+`ExitValue`, and the instance functions the compiler dispatches to
+(`fmap_Maybe`, `enumFromTo_Int`, ...). A program's own definition of any
+of these names wins over the Prelude's, under the rule for every Prelude
+name (see "Every module has its own scope"): a definition at another type
+is the program's own function; a copy of a Prelude function at the same
+type (`unwords`, `unlines`, `readIO`, ... for a program that wrote its
+own while the Prelude lacked them) is rejected with the fix — delete the
+copy, or `import Prelude hiding (unwords)`; and a name the Prelude's own
+code uses can be redefined only with `import Prelude hiding`. `read` is
+such a name now (`readIO` uses it).
+
+## The Prelude: GHC's, for what mata-ll can express
+
+The auto-imported `Prelude` (`lib/Prelude.mll` plus a few compiler
+builtins) carries every GHC Prelude entity mata-ll can express, at GHC's
+definitions; what is absent is listed, with its reason, under "The
+GHC-named library modules" above. The list functions it provides without
+any import are:
 
     map  filter  foldl  foldr  foldr1  foldl1  length  reverse  head  tail
     elem  notElem  take  drop  splitAt  takeWhile  dropWhile  span  break
     zip  zip3  zipWith  zipWith3  unzip  unzip3  concat  concatMap
-    null  last  init  replicate  iterate  scanl  scanl1  scanr  scanr1
-    and  or  any  all  sum  product  lookup
+    null  last  init  replicate  iterate  repeat  cycle
+    scanl  scanl1  scanr  scanr1  and  or  any  all  sum  product  lookup
+    lines  words  unlines  unwords
 
 together with `either`, `maybe`, `curry`, `uncurry`, `asTypeOf`, `until`,
-`subtract`, `gcd`, `lcm`, `($!)`, `(=<<)`, `(<$)`, `sequence_` and the
-monadic/Foldable family (`mapM`, `mapM_`, `sequence`, `when`, …). What is
-absent is absent for a reason recorded elsewhere in this document: the
-`Char`-based functions (`words`, `lines`, `unwords`, `unlines` — no `Char`),
-`realToFrac`/`(^^)`/`toRational` (no `Rational`), the `IOError` family
-(string-based errors), and lazy I/O (`interact`, `getContents`,
-`readFile`).
+`subtract`, `gcd`, `lcm`, `(^)`, `(^^)`, `($!)`, `(=<<)`, `(<$)`,
+`sequence_`, `errorWithoutStackTrace`, `readIO`, `readLn`, the type
+`FilePath` and the monadic/Foldable family (`mapM`, `mapM_`, `sequence`,
+`when`, …).
 
-`Data.List` (explicit `import Data.List`) adds the less common helpers and
-re-exports the Prelude ones, so existing imports keep working:
+`Data.List` (explicit `import Data.List`) exports GHC's `Data.List`: the
+Prelude's list functions again, and `sort`, `sortOn`, `sortBy`, `insert`,
+`insertBy`, `nub`, `nubBy`, `delete`, `deleteBy`, `deleteFirstsBy`,
+`(\\)`, `union`, `unionBy`, `intersect`, `intersectBy`, `group`,
+`groupBy`, `find`, `partition`, `maximumBy`, `minimumBy`, `intersperse`,
+`intercalate`, `transpose`, `subsequences`, `permutations`, `inits`,
+`tails`, `isPrefixOf`, `isSuffixOf`, `isInfixOf`, `isSubsequenceOf`,
+`stripPrefix`, `dropWhileEnd`, `uncons`, `unsnoc`, `singleton`,
+`compareLength`, `(!?)`, `elemIndex`, `elemIndices`, `findIndex`,
+`findIndices`, `unfoldr`, `mapAccumL`, `mapAccumR`, `scanl'`, `iterate'`,
+`foldl1'`, the zips and unzips up to seven lists, and the `generic…`
+family. Which element wins is base's: `maximumBy` keeps the last of
+equal maxima and `minimumBy` the first of equal minima; `nubBy`,
+`deleteBy`, `unionBy`, `intersectBy` and `insertBy` call their relation
+with base's argument order.
 
-    append  break'  find  unfoldr  intersperse  intercalate
-    partition  nubBy  groupBy
-
-Other bundled modules, also explicitly imported: `Data.Map`, `Data.Maybe`,
-`Data.Foldable`, `Data.Traversable`, `Control.Monad`, `ByteString`, plus
+Other bundled modules, also explicitly imported: `Data.Map`, `Data.Set`,
+`Data.Maybe`, `Data.Foldable`, `Data.Traversable`, `Control.Monad`,
+`Data.IORef`, `ByteString`, plus
 `LString`, `LMath`, `LIO`, `LIOLinear` (linear `%1` file handles, in
 the style of linear-base's `System.IO.Resource`), `LOS`, `LBit`,
 `JSON`, `Regex`. There is no `Data.Char` (there is no `Char` type —
@@ -1642,15 +1780,17 @@ raise, `foldl' (\a _ -> a) 0 [undefined]` is `0`). `span` runs its
 predicate once per element and hands back the list's own suffix as the
 remainder, as GHC's does.
 
-## Control.Monad is narrower than GHC's
+## Control.Monad: GHC's, without MonadPlus
 
-`void` and `join` are Monad-polymorphic, but slightly narrower than
-GHC's signatures (`void` is `Functor f => f a -> f ()` there; here it is
-`Monad m => m a -> m ()` — every mata-ll Functor-like type of interest
-is a Monad, and the Monad machinery is what the compiler dispatches).
-`guard` is fixed at the list instance (`Bool -> [()]`): mata-ll has no
-`Alternative` class to abstract it over. For the Maybe spelling write
-`if c then Just () else Nothing`.
+`Control.Monad` exports GHC's `Control.Monad` — the classes `Functor`,
+`Monad` and `MonadFail`, the Kleisli arrows `(>=>)` and `(<=<)`,
+`forever`, `void` (over any `Functor`, as in GHC), `join`, `when`,
+`unless`, `filterM`, `foldM`, `foldM_`, `replicateM`, `replicateM_`,
+`zipWithM`, `zipWithM_`, `mapAndUnzipM`, `liftM` to `liftM5`, `ap` and
+`(<$!>)` — at GHC's types and definitions. mata-ll has no `Alternative`
+or `MonadPlus` class, so `mzero`, `mplus`, `msum` and `mfilter` are
+absent and `guard` is fixed at the list instance (`Bool -> [()]`). For
+the Maybe spelling write `if c then Just () else Nothing`.
 
 ## Foldable and Traversable are narrower than GHC's
 
@@ -1715,7 +1855,12 @@ generic over them, as in GHC. The differences:
   `Data.Foldable` re-export it.
 - **`toList` is only in `Data.Foldable`**, matching GHC's Prelude
   (which does not export it either), so a program's own `toList` meets
-  no Prelude name.
+  no Prelude name. `Data.Foldable` and `Data.Traversable` export GHC's
+  modules in full but for `asum` and `msum` (see "The GHC-named library
+  modules"): `fold`, `foldMap'`, `foldr'`, `foldlM`, `foldrM`,
+  `traverse_`, `for_`, `sequenceA_`, `maximumBy`, `minimumBy`, `find`;
+  `for`, `forM`, `mapAccumL`, `mapAccumR`, `mapAccumM`, `forAccumM`,
+  `fmapDefault`, `foldMapDefault`.
 - **`Semigroup` and `Monoid` have `String` and `[a]` instances.**
   `(<>)`, `mappend`, `mempty` and `mconcat` work at both (`[1, 2] <>
   [3]` is `[1,2,3]`); the classes and the two instances are ordinary

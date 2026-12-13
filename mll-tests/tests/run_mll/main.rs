@@ -155,5 +155,6 @@ mod ffi;
 mod runtime;
 mod linear;
 mod ghc_oracle;
+mod ghc_exports;
 mod strictness_contract;
 mod whnf_refutation;

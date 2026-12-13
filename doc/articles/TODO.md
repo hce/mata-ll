@@ -1585,8 +1585,9 @@ generated Lua. Ranked: miscompiles, then crashes, then rejections/diagnostics.
       zip, unzip, replicate, iterate, and, or, any, all, sum, product. Defined
       once in Prelude; Data.List re-exports them (so `import Data.List (...)`
       still works) and keeps the less common helpers (sortBy, nubBy, groupBy,
-      intersperse, intercalate, partition, unfoldr, scanl, scanr, find, foldl',
-      append, break').
+      intersperse, intercalate, partition, unfoldr, scanl, scanr, find, foldl').
+      (Since W93 Data.List exports GHC's Data.List; the non-GHC `append` and
+      `break'` are gone.)
 
 ## Codegen optimizations
 

@@ -117,9 +117,6 @@ excluded_reason() {
         cases/readline)                  echo "LIO.readLine (Lua io FFI)";;
         cases/string_escapes)            echo "imports LString (Lua string FFI)";;
         cases/export_module)             echo "'export' keyword (Lua module export)";;
-        cases/lib_data_map)              echo "mata-ll Data.Map API (values/mapPairs/...) is its own library, not containers";;
-        cases/lib_data_map_idiom)        echo "mata-ll Data.Map API is its own library, not containers";;
-        cases/lib_data_set)              echo "mata-ll Data.Set/Data.Map API is its own library, not containers";;
         ghc/ghc_regr005)                 echo "HashMap builtins (Lua tables)";;
 
         # -- linear types: same surface syntax, different core discipline -----
@@ -239,7 +236,7 @@ qualprelude='import qualified Prelude as GhcPrelude'
 #    imported functions have the same semantics.
 rewrite_body() {
     awk '
-    /^import Data\.List *$/     { print "import Data.List hiding (length, take, drop, replicate, (!!), elem)"; print "import MllShimDataList"; next }
+    /^import Data\.List *$/     { print "import Data.List hiding (length, take, drop, replicate, (!!), elem)"; next }
     /^import Data\.Foldable *$/ { print "import Data.Foldable hiding (length, elem)"; next }
     /^import (Data\.List|Data\.Foldable) *\(/ {
         # strip shim-owned names from an explicit import list

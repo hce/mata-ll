@@ -1,0 +1,42 @@
+([1,2,3,4],[1],[],[2])
+([1,2,3],"abcd","x","lr")
+([1,1,2,2,3,3,4,4],"123",[1,2,3,4])
+([1,2,3,4],9,-10,-2,-8)
+l1
+l2
+l3
+l4
+1234
+r4
+r3
+r2
+r1
+4321
+(Just 6,Nothing)
+Left 9
+t1
+t2
+t3
+t4
+f9
+s1
+s2
+(Just (),Nothing)
+(Just (),Nothing,[(),(),(),()])
+m1
+m2
+m3
+m4
+M1
+M2
+q
+(8,3)
+(2,3,3)
+(1,4,4,1)
+(Just 2,Nothing,Nothing,Just 2)
+(False,True,True,4,False,True,10,24,4,1)
+(True,True,True,False,[1,2],[1,1,2,2,3,3,4,4])
+"maximumBy raised"
+"minimumBy raised"
+"foldr' forced the last application"
+1

@@ -1,9 +1,13 @@
 module Data.Maybe
-    ( maybe, isJust, isNothing, fromJust, fromMaybe
+    ( Maybe(..)
+    , maybe, isJust, isNothing, fromJust, fromMaybe
     , listToMaybe, maybeToList, catMaybes, mapMaybe
     ) where
 
--- `maybe` lives in the Prelude (as in GHC) and is re-exported above.
+-- The export list is GHC's Data.Maybe (base 4.22), all of it: the type
+-- `Maybe` with its constructors and `maybe` live in the Prelude (as in
+-- GHC) and are re-exported, so `import Data.Maybe (Maybe(..), maybe)`
+-- compiles as under GHC.
 
 isJust :: Maybe a -> Bool
 isJust (Just _) = True

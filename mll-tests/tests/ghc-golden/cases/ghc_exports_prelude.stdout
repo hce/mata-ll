@@ -1,0 +1,16 @@
+(["the","quick","brown","fox","jumps"],[],[],["x"])
+(["lead"],["trail"],["a","b","c","d"])
+("the quick fox","","one"," a ")
+(["a","b","c"],["a","b"],[],[""],["",""],["a","","b"],["no end"])
+(["a\r","b"],[" "," "])
+("a\nb\n","","\n\n","x\n")
+("many spaces here",["p","","q"])
+["c b a","e d","","f"]
+(8.0,0.125,1.0,-0.5,0.16)
+(16.0,4.0)
+"a/b"
+(43,5.0,False)
+"readIO raised"
+"errorWithoutStackTrace raised"
+"built"
+"ran and raised"

@@ -1224,6 +1224,20 @@ mll_lib_test!(constructor_as_rename, "constructor_as_rename.mll");
 mll_lib_test!(lib_regex, "lib_regex.mll");
 mll_lib_test!(lib_los, "lib_los.mll");
 mll_lib_test!(lib_data_list, "lib_data_list.mll");
+// W93: a GHC-named library module exports what GHC's module exports; one
+// case per module pins the functions' results against GHC, and the last
+// one their stack use on 10^5 elements.
+mll_lib_test!(ghc_exports_prelude, "ghc_exports_prelude.mll");
+mll_lib_test!(ghc_exports_data_list, "ghc_exports_data_list.mll");
+mll_lib_test!(ghc_exports_data_maybe, "ghc_exports_data_maybe.mll");
+mll_lib_test!(ghc_exports_data_foldable, "ghc_exports_data_foldable.mll");
+mll_lib_test!(ghc_exports_data_traversable, "ghc_exports_data_traversable.mll");
+mll_lib_test!(ghc_exports_control_monad, "ghc_exports_control_monad.mll");
+mll_lib_test!(ghc_exports_data_ioref, "ghc_exports_data_ioref.mll");
+mll_lib_test!(ghc_exports_data_map, "ghc_exports_data_map.mll");
+mll_lib_test!(ghc_exports_data_set, "ghc_exports_data_set.mll");
+mll_lib_test!(ghc_exports_deep, "ghc_exports_deep.mll");
+mll_lib_test!(import_reexport_beside_list, "import_reexport_beside_list.mll");
 mll_lib_test!(lib_data_maybe, "lib_data_maybe.mll");
 mll_lib_test!(lib_data_map, "lib_data_map.mll");
 // F19: void/join are Monad-polymorphic; guard documented list-only.

@@ -32,7 +32,7 @@ main = do
     assert (M.size u == 4) "union size"
     assert (M.lookup "a" u == Just 1) "union is left-biased"
     assert (M.keys m == ["a", "b", "c"]) "keys sorted"
-    assert (M.values m == [1, 2, 3]) "values by sorted key"
+    assert (M.elems m == [1, 2, 3]) "values by sorted key"
     -- intersection / difference (F15: hash-membership probes, O(n); the
     -- old keys-list `elem` spelling was O(n*m))
     let ma = M.fromList [("a", 1), ("b", 2), ("c", 3)]

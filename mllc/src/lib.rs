@@ -40,6 +40,7 @@ pub mod desugar;
 pub mod embed;
 pub mod fixity;
 pub mod fold;
+pub mod ghc_exports;
 pub mod intrinsics;
 pub mod lexer;
 pub mod modules;

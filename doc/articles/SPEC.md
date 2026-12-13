@@ -2739,8 +2739,10 @@ are `==` exactly when they are the same cell, whatever they hold,
 and the instance demands nothing of the element type. There is no
 `Show`, `Ord`, or `Hashable` instance, and a ref cannot cross the
 FFI boundary in either direction (read the value out and pass
-that). The `atomicModifyIORef`/`atomicWriteIORef`/`mkWeakIORef`
-family is absent — see HASKDIFF.
+that). `atomicModifyIORef`, `atomicModifyIORef'` and
+`atomicWriteIORef` are base's on a host with one thread (each IO action
+is atomic as it stands), with base's laziness; `mkWeakIORef` is absent —
+see HASKDIFF.
 
 # ByteString
 
@@ -2777,12 +2779,21 @@ are imported explicitly:
     import LBit          -- bitwise operations
     import Regex         -- CPS-based regex matcher
     import JSON          -- hand-written JSON parser
-    import Data.List     -- sortBy, nubBy, groupBy, intercalate, etc.
-    import Data.Maybe    -- fromMaybe, catMaybes, mapMaybe, etc.
-    import Data.Map      -- HashMap-backed Map (import qualified as M)
-    import Data.Foldable    -- toList, foldl', find, etc. (re-exports)
-    import Data.Traversable -- traverse, sequenceA, etc. (re-exports)
-    import Control.Monad -- mapM, forM, sequence, etc.
+    import Data.List     -- GHC's Data.List: sort, nub, group, transpose, ...
+    import Data.Maybe    -- GHC's Data.Maybe: Maybe(..), fromMaybe, mapMaybe, ...
+    import Data.Map      -- containers' Data.Map over HashMap (import qualified as M)
+    import Data.Set      -- containers' Data.Set over HashMap (import qualified as S)
+    import Data.Foldable    -- GHC's Data.Foldable: toList, for_, foldlM, find, ...
+    import Data.Traversable -- GHC's Data.Traversable: for, mapAccumL, ...
+    import Control.Monad -- GHC's Control.Monad: forM_, foldM, replicateM, (>=>), ...
+    import Data.IORef    -- GHC's Data.IORef
+
+The nine modules that carry a GHC module's name (these eight and the
+Prelude) export what the GHC module exports, for everything mata-ll can
+express, at GHC's types and with GHC's semantics; HASKDIFF.md ("The
+GHC-named library modules") lists what each omits and why, and the types
+that differ. An import of an omitted name is an error whose note gives
+the reason.
 
 Several of these deliberately reuse Prelude names at another type
 (`Data.Map`'s `map`/`filter`/`lookup`/`null`). An unqualified import of

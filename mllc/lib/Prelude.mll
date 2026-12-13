@@ -1307,5 +1307,64 @@ unzip3 xs = foldr (\(a, b, c) r -> (a : first r, b : second r, c : third r)) ([]
     second (_, bs, _) = bs
     third (_, _, cs) = cs
 
+-- GHC's name for a path; a String like any other.
+type FilePath = String
+
+-- `error` under the name base gives the variant that carries no call
+-- stack: a mata-ll error never carries one, so the two are one function.
+errorWithoutStackTrace :: String -> a
+errorWithoutStackTrace msg = error msg
+
+-- Fractional power with a negative exponent allowed: base's `x ^^ n = if
+-- n >= 0 then x ^ n else recip (x ^ negate n)`, the exponent an Int like
+-- `(^)`'s. Written with `(^)`'s own loop, `1 / p` for `recip p` (the
+-- class default of `recip`) and `0 - n`, so that `(^)`, `recip` and
+-- `negate` stay names no Prelude code depends on: a program may define
+-- its own.
+infixr 8 ^^
+(^^) :: Fractional a => a -> Int -> a
+x ^^ n = if n >= 0 then powAcc x n 1 else 1 / powAcc x (0 - n) 1
+
+-- Lines and words of a String, GHC's four functions. A String is the
+-- opaque Lua string, so the two splitting ones are runtime scans rather
+-- than list functions: `lines` cuts at every "\n" (a final newline ends
+-- the last line and starts no empty one), `words` cuts at runs of white
+-- space and never yields an empty word. White space is the six ASCII
+-- characters GHC's `isSpace` accepts below U+0080 (space, \t, \n, \r,
+-- \f, \v); a String is bytes, so the Unicode spaces `isSpace` also
+-- accepts (U+00A0, U+2003, ...) are ordinary bytes here (HASKDIFF).
+-- `unlines` ends every line with "\n"; `unwords` joins with single
+-- spaces.
+lines :: String -> LuaPure "__mll_lines" [String]
+words :: String -> LuaPure "__mll_words" [String]
+
+unlines :: [String] -> String
+unlines ls = mconcat (go ls)
+  where
+    go [] = []
+    go (l : rest) = l : "\n" : go rest
+
+unwords :: [String] -> String
+unwords [] = ""
+unwords (w : ws) = mconcat (w : go ws)
+  where
+    go [] = []
+    go (v : rest) = " " : v : go rest
+
+-- `readIO` is `read` as an IO action: a String that does not parse fails
+-- when the action RUNS, where `read` raises wherever its result is
+-- demanded. The error is `read`'s own string ("Prelude.read: no parse");
+-- GHC's is the IOError `user error (Prelude.readIO: no parse)`. `readLn`
+-- reads a line (getLine's definition, on the raw binding) and parses it.
+-- Neither is written with `try`, `fail` or `getLine`, which stay names a
+-- program may define for itself; `read` is the one name they depend on.
+readIO :: Read a => String -> IO a
+readIO s = pure () >>= \_ -> let x = read s in x `seq` pure x
+
+readLn :: Read a => IO a
+readLn = ffi_getLine >>= \r -> case r of
+    Left _  -> error "Prelude.getLine: end of input"
+    Right s -> readIO s
+
 -- head, tail, map, filter, take, drop, zipWith are implemented in the
 -- Lua runtime to support lazy cons cells (infinite lists).

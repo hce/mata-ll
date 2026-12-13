@@ -1474,6 +1474,27 @@ end
 -- takes (x, base) — binding it directly reversed the meaning under the
 -- GHC-evoking name.
 local function __mll_logbase(b, x) return math.log(x, b) end
+-- The Prelude's `lines` and `words` (GHC's, over a byte string): the pieces
+-- as a Lua array, which the FFI boundary turns into the list. `lines` cuts
+-- at every "\n" and a final newline starts no empty line; `words` yields
+-- the maximal runs of non-space bytes, space being the six ASCII
+-- characters of GHC's isSpace (written out: `%s` follows the C locale).
+local function __mll_lines(s)
+  local r, n, i, len = {}, 0, 1, #s
+  while i <= len do
+    local j = string.find(s, "\n", i, true)
+    n = n + 1
+    if j == nil then r[n] = string.sub(s, i) break end
+    r[n] = string.sub(s, i, j - 1)
+    i = j + 1
+  end
+  return r
+end
+local function __mll_words(s)
+  local r, n = {}, 0
+  for w in string.gmatch(s, "[^ \t\n\v\f\r]+") do n = n + 1 r[n] = w end
+  return r
+end
 local function show_Int(x) return __mll_show_integer(__force(x)) end
 -- Type-directed Double show: a Number is a double on every host (the
 -- producers keep it off Lua's integer subtype), and on LuaJIT every number

@@ -565,7 +565,15 @@ impl ModuleLoader {
         // Phase 3: the import scope. Each unqualified edge contributes the
         // child's surface, minus what the edge's forms leave out. A name
         // this module hides on a DIRECT import of its defining module does
-        // not come back through another import that merely passes it on.
+        // not come back through another import that merely passes it on —
+        // a module WITHOUT an export list, whose imports GHC would not
+        // export at all. A module that names the entity in its export
+        // list re-exports it, and an import of that module brings it into
+        // scope whatever another import declaration says: the scope is
+        // the union of what the imports bring (Haskell 2010 section 5.3),
+        // so `import Data.Foldable (toList)` next to `import Data.List`
+        // leaves Data.List's `find` usable although `find` is declared in
+        // Data.Foldable.
         // Everything an edge could have named but does not make visible
         // is remembered as `hidden`, for the diagnostic on a bare use.
         let direct_hidden = |origin: &str, ns: Ns, n: &str, parent: Option<&str>| -> bool {
@@ -577,7 +585,7 @@ impl ModuleLoader {
             let parent = ent.parent.as_deref();
             !e.unqual.is_empty()
                 && !hidden_by_forms(&e.unqual, ns, n, parent)
-                && !direct_hidden(&ent.origin, ns, n, parent)
+                && (e.listed || !direct_hidden(&ent.origin, ns, n, parent))
         };
         let mut imp: PerNs<BTreeMap<String, Vec<Candidate>>> = PerNs::default();
         // (namespace, name) -> the module whose import form leaves it out
@@ -1463,6 +1471,9 @@ impl ModuleLoader {
                      it there, or import it from the module that does (GHC rejects this \
                      import the same way).")];
                 notes.extend(subset.clone());
+                // A name GHC's module of this name exports, and this one
+                // leaves out for a reason: say which.
+                notes.extend(crate::ghc_exports::omission_note(key, &item.name));
                 notes
             };
             let members = match &item.kind {
