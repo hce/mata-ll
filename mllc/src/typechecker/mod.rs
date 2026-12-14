@@ -350,13 +350,17 @@ pub struct ConInfo {
     pub result_type: Ty,
     /// Existential type variables (quantified per-constructor, not in the data type params)
     pub existential_vars: Vec<TyVar>,
-    /// Class constraints declared on the existential variables
-    /// (`forall a. Show a => MkBox a`): the classes the constructor
-    /// GUARANTEES for each hidden type. Enforced in both directions —
-    /// construction emits a wanted constraint (the packed type must have the
-    /// instance), and unpacking makes exactly these classes available on the
-    /// skolem that replaces the hidden variable.
-    pub existential_constraints: Vec<TyConstraint>,
+    /// The constructor's context (`forall a. Show a => MkBox a`, `Ev ::
+    /// Applicative f => Ev f`, `MkS :: Show (f a) => f a -> S f a`), each
+    /// constraint as (class, argument) over the constructor's own type
+    /// variables — existential or not, at whatever type it is written.
+    /// GHC's meaning in both directions: applying the constructor OWES
+    /// each constraint at the types of the use (a wanted, `Expr::Con`),
+    /// and a match on it GIVES each at the types of the match
+    /// (`check_pattern`), for the alternative the pattern guards. The
+    /// value carries the evidence between the two (the monomorphizer's
+    /// captured dictionaries).
+    pub context: Vec<(String, Ty)>,
 }
 
 /// Provenance of a skolem constant minted for an EXISTENTIAL type variable
@@ -388,6 +392,11 @@ pub(super) enum SkolemOrigin {
     /// rigid while its body is checked. `fn_name` is the function being
     /// checked.
     Signature { fn_name: String },
+    /// A variable of a constructor's own type that a match left in the
+    /// image of a refinement: `b` of `P :: E b -> E b -> E (b, b)` matched
+    /// at `E a` for a rigid `a` — the match proves `a ~ (b, b)` for SOME
+    /// `b`, which is as unknown as an existential's hidden type.
+    Refinement,
     /// A variable of a type ascription (`e :: a -> a`), rigid while `e` is
     /// checked against it; the ascribed value is then instantiated afresh
     /// for its use, as GHC quantifies it.
@@ -516,16 +525,6 @@ pub(super) fn constraint_var_spelling(arg: &Ty) -> String {
         Ty::Var(v) => v.name.clone(),
         _ => format!("<compound: {:?}>", arg),
     }
-}
-
-/// Which surface form declared a constructor's existential context — the
-/// classic `forall a. Show a => …` or a GADT signature. Same validation
-/// rules; the diagnostics phrase the wrong-variable case differently
-/// (see `validate_existential_constraints`).
-#[derive(Clone, Copy)]
-enum ExConstraintForm {
-    Forall,
-    Gadt,
 }
 
 /// The type checker — validates types and produces typed IR
@@ -907,7 +906,34 @@ pub struct Checker {
     /// known, so a "No instance" names the operator, literal or function
     /// it is about — GHC's "arising from a use of '+'" position — rather
     /// than the clause head (reviews N14, F13).
-    wanted: Vec<(String, Ty, Option<Span>)>,
+    wanted: Vec<Wanted>,
+    /// The class constraints the enclosing pattern matches GIVE where
+    /// inference stands — the contexts of the constructors matched by the
+    /// enclosing clause's patterns and case alternatives, at the types of
+    /// each match (`ConInfo::context`) — beside the equalities they prove
+    /// (`eq_givens`). A constraint raised here is solved under both,
+    /// whenever its type is finally known (`Wanted::givens`).
+    pub(super) class_givens: Vec<ClassGiven>,
+    /// `eq_givens` and `class_givens` as the wanteds raised here carry
+    /// them: one shared snapshot per region, `None` where no match gives
+    /// anything (`enter_region`).
+    pub(super) region: Option<std::rc::Rc<Givens>>,
+    /// The class givens of the constructor patterns checked so far that no
+    /// region has taken yet: `check_pattern` appends, and the owner of the
+    /// alternative the pattern guards takes its own (`enter_region`).
+    pub(super) pat_givens: Vec<ClassGiven>,
+    /// The givens of the one wanted that is being judged
+    /// (`discharge_wanted_constraints`), at their final types: what
+    /// `entail_step` solves a constraint by before it looks at an
+    /// instance, at a bare variable as at any other type.
+    local_givens: Vec<(String, Ty)>,
+    /// Has a pattern of the function being checked refined a rigid
+    /// variable (`unify_refining` returned an equality)? Only then is
+    /// there anything for `TClause::read_through_match_eqs` to read.
+    refined_in_fn: bool,
+    /// `local_givens` for a diagnostic: (class, the given as text, where
+    /// it is from).
+    local_givens_shown: Vec<(String, String, String)>,
     /// Wanted type EQUALITIES collected while checking the current
     /// function: the ones unification could not decide where it met them,
     /// because a side is a type-family application that does not reduce
@@ -1021,6 +1047,45 @@ impl Default for Checker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A wanted class constraint (`Checker::wanted`): `class ty`, raised where
+/// a class method, a literal or a constrained function or constructor is
+/// used, and judged at the function boundary, once unification has
+/// resolved the type.
+#[derive(Debug, Clone)]
+pub(super) struct Wanted {
+    pub(super) class: String,
+    /// The type the constraint is at, as instantiated where it arose.
+    pub(super) ty: Ty,
+    /// The expression it arose at, when one is known (`arising_at`).
+    pub(super) span: Option<Span>,
+    /// What the pattern matches around it give (`Checker::region`): the
+    /// wanted stands inside those matches, so it is solved under their
+    /// equalities and against their class givens, however late its type
+    /// is determined — a variable solved to a rigid index after the
+    /// alternative is left still reads as the type the match proved it to
+    /// be. Exactly what a `WantedEq` carries, for the same reason.
+    pub(super) givens: Option<std::rc::Rc<Givens>>,
+}
+
+/// One class constraint a pattern match gives: `class ty`, from the
+/// context of constructor `con`.
+#[derive(Debug, Clone)]
+pub(super) struct ClassGiven {
+    pub(super) class: String,
+    pub(super) ty: Ty,
+    pub(super) con: String,
+}
+
+/// What the pattern matches enclosing a point of the program give there:
+/// GHC's givens of an implication. `eqs` is the type equalities (each
+/// refined rigid variable with its image, `Checker::eq_givens`), `classes`
+/// the class constraints of the matched constructors' contexts.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Givens {
+    pub(super) eqs: SkolemMap,
+    pub(super) classes: Vec<ClassGiven>,
 }
 
 /// A wanted type equality that waits (`Checker::wanted_eqs`): `lhs ~ rhs`,
@@ -1154,6 +1219,12 @@ impl Checker {
             method_constraints: HashMap::new(),
             method_constraint_args: HashMap::new(),
             wanted: Vec::new(),
+            class_givens: Vec::new(),
+            region: None,
+            pat_givens: Vec::new(),
+            local_givens: Vec::new(),
+            refined_in_fn: false,
+            local_givens_shown: Vec::new(),
             wanted_eqs: std::rc::Rc::new(Vec::new()),
             eq_givens: SkolemMap::new(),
             eq_site: None,
@@ -2166,6 +2237,19 @@ impl Checker {
                     if !notes.contains(&note) { notes.push(note); }
                     continue;
                 }
+                if info.origin == SkolemOrigin::Refinement {
+                    let guaranteed = if info.givens.is_empty() {
+                        "the constructor declares no constraints for it, so nothing at all is known about it".to_string()
+                    } else {
+                        format!("the only thing known about it is the constructor's declared context ({})",
+                            info.givens.join(", "))
+                    };
+                    let note = format!(
+                        "'{}' is a rigid type variable bound by the pattern match on constructor '{}': the match proves what the matched value's type is in terms of '{}', which stands for some unknown type inside the match — {}. GHC reports this as \"'{}' is a rigid type variable bound by a pattern with constructor: {}\"",
+                        info.var, info.con, info.var, guaranteed, info.var, info.con);
+                    if !notes.contains(&note) { notes.push(note); }
+                    continue;
+                }
                 let guaranteed = if info.givens.is_empty() {
                     "the constructor declares no constraints for it, so nothing at all is known about it".to_string()
                 } else {
@@ -2466,56 +2550,40 @@ impl Checker {
         None
     }
 
-    /// Validate the constraints of one constructor's existential context
-    /// (pass 2b): each must name a known class and apply it, in the
-    /// Haskell-2010 form `C a`, to a variable the constructor actually
-    /// hides. Both surface forms — `forall a. Show a => …` and a GADT
-    /// signature's context — share every rule; only the explanation of the
-    /// wrong-variable case differs (a GADT's non-existential variable
-    /// reaches the result type, which is worth saying), so the form picks
-    /// the phrasing. `is_existential` answers whether a variable name is
-    /// bound by this constructor's forall (resp. computed existential set).
-    fn validate_existential_constraints(
+    /// Validate one constructor's context (pass 2b) — `forall a. Show a =>
+    /// …` and a GADT signature's context alike. Each constraint must name
+    /// a known class, and every type variable it mentions must occur in
+    /// the constructor's fields or its result type (`con_vars`): a use of
+    /// the constructor owes the constraint at the types of the use, and a
+    /// variable no field and no result mentions is one no use could ever
+    /// fix — GHC's ambiguity check for the constructor's type. The
+    /// constraint may otherwise be at any type, on an existential variable
+    /// or on one that reaches the result type (`Ev :: Applicative f => Ev
+    /// f`), bare or compound (`Show (f a)`), as in GHC.
+    fn validate_constructor_context(
         &mut self,
         con_name: &str,
         constraints: &[Constraint],
-        is_existential: impl Fn(&str) -> bool,
-        form: ExConstraintForm,
+        con_vars: &HashSet<String>,
         ctx: &str,
     ) {
         for c in constraints {
-            match c.type_arg.unspanned() {
-                Type::Var(v) if is_existential(v) => {
-                    if !self.classes.contains_key(&c.class_name) {
-                        let kind = self.scope_error(&c.class_name).unwrap_or_else(|| DiagnosticKind::Other(format!(
-                            "Unknown typeclass '{}' in the context of constructor '{}': the constraint names the class the packed value must have an instance of, so it must be a class that is in scope",
-                            c.class_name, con_name)));
-                        self.push_error_ctx(kind, ctx.to_string());
-                    }
-                }
-                Type::Var(v) => {
-                    let msg = match form {
-                        ExConstraintForm::Forall => format!(
-                            "Constraint '{} {}' on constructor '{}' does not mention any of its existentially quantified variables: only the variables bound by this constructor's 'forall' can carry a constraint here",
-                            c.class_name, v, con_name),
-                        ExConstraintForm::Gadt => format!(
-                            "Constraint '{} {}' on constructor '{}' does not mention any of its existential variables ('{}' reaches the constructor's result type, so it is chosen by the caller, not hidden by the constructor)",
-                            c.class_name, v, con_name, v),
-                    };
-                    self.push_error_ctx(DiagnosticKind::Other(msg), ctx.to_string());
-                }
-                other => {
-                    let shown = self.ast_type_to_ty(other);
-                    let msg = match form {
-                        ExConstraintForm::Forall => format!(
-                            "Constraint '{} {}' on constructor '{}' must apply the class to a plain type variable bound by the 'forall' (the Haskell 2010 form 'C a')",
-                            c.class_name, shown, con_name),
-                        ExConstraintForm::Gadt => format!(
-                            "Constraint '{} {}' on constructor '{}' must apply the class to a plain type variable (the Haskell 2010 form 'C a')",
-                            c.class_name, shown, con_name),
-                    };
-                    self.push_error_ctx(DiagnosticKind::Other(msg), ctx.to_string());
-                }
+            if !self.classes.contains_key(&c.class_name) {
+                let kind = self.scope_error(&c.class_name).unwrap_or_else(|| DiagnosticKind::Other(format!(
+                    "Unknown typeclass '{}' in the context of constructor '{}': the constraint names the class the packed value must have an instance of, so it must be a class that is in scope",
+                    c.class_name, con_name)));
+                self.push_error_ctx(kind, ctx.to_string());
+                continue;
+            }
+            let arg = self.ast_type_to_ty(c.type_arg.unspanned());
+            if let Some(stray) = arg.free_vars().into_iter().find(|v| !con_vars.contains(&v.name)) {
+                self.push_error_ctx_note(
+                    DiagnosticKind::Other(format!(
+                        "Constraint '{} {}' on constructor '{}' mentions the type variable '{}', which occurs in none of the constructor's fields and not in its result type: no use of '{}' could ever say which type '{}' is, so no instance could be chosen for it",
+                        c.class_name, crate::types::paren_ty(&arg), con_name, stray.name, con_name, stray.name)),
+                    ctx.to_string(),
+                    "GHC rejects this too, in the ambiguity check for the constructor (\"The type variable … is ambiguous\").",
+                );
             }
         }
     }
@@ -2603,26 +2671,19 @@ impl Checker {
                 .map(|n| TyVar { name: n.clone(), id: u32::MAX })
                 .collect();
 
-            // The constraints declared on those variables (`forall a. Show a
-            // => …`). Only the Haskell-2010 form `C a` over a variable bound
-            // by THIS constructor's forall can mean anything here; pass 2b
-            // rejects everything else, so a malformed constraint is dropped
-            // rather than half-registered.
-            let mut ex_constraints: Vec<TyConstraint> = con.existential_constraints.iter()
-                .filter_map(|c| match c.type_arg.unspanned() {
-                    Type::Var(v) if con.existential_vars.contains(v) =>
-                        Some(TyConstraint { class_name: c.class_name.clone(), type_var: v.clone() }),
-                    _ => None,
-                })
+            // The constructor's context, as written (`forall a. Show a =>
+            // …`, or a GADT signature's): every constraint, at whatever
+            // type. Pass 2b reports a malformed one
+            // (`validate_constructor_context`).
+            let mut context: Vec<(String, Ty)> = con.existential_constraints.iter()
+                .map(|c| (c.class_name.clone(), self.ast_type_to_ty(c.type_arg.unspanned())))
                 .collect();
 
             let (field_types, con_result_type) = if let Some(gadt_ty) = &con.gadt_type {
                 // GADT constructor: decompose type sig into args + return
                 // type, collecting the implicitly-declared existentials
                 // (field variables that do not reach the result type) and
-                // any context constraints on them. Malformed constraints
-                // (unknown class, non-existential variable) are reported in
-                // pass 2b, like the `forall`-syntax ones.
+                // the signature's context.
                 let (gadt_constraints, args, result, gadt_ex) =
                     self.analyze_gadt_signature(gadt_ty);
                 for v in gadt_ex {
@@ -2631,13 +2692,7 @@ impl Checker {
                     }
                 }
                 for c in &gadt_constraints {
-                    if let Type::Var(v) = c.type_arg.unspanned()
-                        && ex_tvars.iter().any(|t| &t.name == v) {
-                            ex_constraints.push(TyConstraint {
-                                class_name: c.class_name.clone(),
-                                type_var: v.clone(),
-                            });
-                        }
+                    context.push((c.class_name.clone(), self.ast_type_to_ty(c.type_arg.unspanned())));
                 }
                 (args, result)
             } else {
@@ -2684,7 +2739,11 @@ impl Checker {
                         && field_types.len() == 2),
                 field_types: field_types.clone(), type_vars: con_type_vars, result_type: con_result_type.clone(),
                 existential_vars: ex_tvars,
-                existential_constraints: ex_constraints,
+                // A constraint on a variable the constructor's type does
+                // not mention is reported (pass 2b) and binds nothing.
+                context: context.into_iter()
+                    .filter(|(_, arg)| arg.free_vars().iter().all(|v| all_scheme_vars.contains(v)))
+                    .collect(),
             });
             self.env.insert(con_key, Scheme { vars: all_scheme_vars, mult_vars: vec![], ty: con_type });
             if con.strict.iter().any(|s| *s) {
@@ -2917,7 +2976,7 @@ impl Checker {
             type_vars: tvars.clone(),
             result_type: result_type.clone(),
             existential_vars: vec![],
-            existential_constraints: vec![],
+            context: vec![],
         });
         self.env.insert(con_key, Scheme {
             vars: tvars,
@@ -3205,7 +3264,8 @@ impl Checker {
             if let Decl::DataDef { name, type_vars, constructors, .. } = decl {
                 let promotable = type_vars.is_empty()
                     && constructors.iter().all(|c|
-                        c.gadt_type.is_none() && c.existential_vars.is_empty());
+                        c.gadt_type.is_none() && c.existential_vars.is_empty()
+                            && c.existential_constraints.is_empty());
                 if promotable {
                     self.promotable_kinds.insert(name.clone());
                 }
@@ -3328,36 +3388,15 @@ impl Checker {
                 Decl::DataDef { name, type_vars, constructors, .. } => {
                     let ctx = format!("the definition of data type '{}'", name);
                     for con in constructors {
-                        // Validate the constraints on this constructor's
-                        // existential variables (`forall a. Show a => …`).
-                        // register_data_type (pass 1, before classes existed)
-                        // silently dropped anything malformed; report it here
-                        // so a typo'd class or a constraint on the wrong
-                        // variable cannot silently become "no constraint".
-                        self.validate_existential_constraints(
-                            &con.name,
-                            &con.existential_constraints,
-                            |v| con.existential_vars.iter().any(|ev| ev == v),
-                            ExConstraintForm::Forall,
-                            &ctx,
-                        );
+                        // The constructor's context: `forall a. Show a
+                        // => …`, or a GADT signature's. (register_data_type
+                        // ran in pass 1, before the classes existed.)
                         if let Some(gadt_ty) = &con.gadt_type {
-                            // A GADT signature's context is subject to the
-                            // same rules as a forall-constructor's: each
-                            // constraint must name a known class and apply
-                            // it to one of the constructor's EXISTENTIAL
-                            // variables (a variable that reaches the result
-                            // type is the caller's, and its constraints
-                            // belong on the functions that use the type).
-                            let (gadt_constraints, _, _, ex_vars) =
+                            let (gadt_constraints, args, result, _) =
                                 self.analyze_gadt_signature(gadt_ty);
-                            self.validate_existential_constraints(
-                                &con.name,
-                                &gadt_constraints,
-                                |v| ex_vars.iter().any(|t| t.name == v),
-                                ExConstraintForm::Gadt,
-                                &ctx,
-                            );
+                            let con_vars: HashSet<String> = args.iter().chain(std::iter::once(&result))
+                                .flat_map(|t| t.free_vars()).map(|v| v.name).collect();
+                            self.validate_constructor_context(&con.name, &gadt_constraints, &con_vars, &ctx);
                             // A GADT signature scopes its own type variables
                             // (the header parameters are arity markers), so
                             // it is checked as a standalone complete type.
@@ -3374,6 +3413,14 @@ impl Checker {
                             ConstructorFields::Named(fields) =>
                                 fields.iter().map(|f| &f.ty).collect(),
                         };
+                        if !con.existential_constraints.is_empty() {
+                            let mut con_vars: HashSet<String> = type_vars.iter().cloned().collect();
+                            for ft in &field_types {
+                                con_vars.extend(self.ast_type_to_ty(ft).free_vars().into_iter().map(|v| v.name));
+                            }
+                            self.validate_constructor_context(
+                                &con.name, &con.existential_constraints, &con_vars, &ctx);
+                        }
                         let params = self.param_kind_seed(name, type_vars);
                         self.check_constructor_kinds(&field_types, params, &ctx);
                     }

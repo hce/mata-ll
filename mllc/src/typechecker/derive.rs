@@ -372,7 +372,7 @@ impl Checker {
     }
 
     /// The first constructor a structural derive cannot cover, with the
-    /// reason: one with existential variables, or one whose result type is
+    /// reason: one with existential variables or a context, or one whose result type is
     /// not the data type applied to its own distinct parameters (a GADT
     /// refinement such as `IntE :: Int -> Expr Int`).
     fn non_vanilla_constructor(
@@ -385,6 +385,12 @@ impl Checker {
             let Some(ci) = self.constructors.get(key) else { continue };
             if !ci.existential_vars.is_empty() {
                 return Some((con.name.clone(), "has existential type variables"));
+            }
+            // A constructor with a context holds a dictionary no derived
+            // instance head accounts for (GHC: "Constructor … has
+            // existentials or constraints in its type").
+            if !ci.context.is_empty() {
+                return Some((con.name.clone(), "has constraints in its type"));
             }
             // Peel `T a b …` into its argument list.
             let mut args = Vec::new();

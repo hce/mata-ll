@@ -44,6 +44,69 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **What a GADT match brings into scope is given to every class
+  constraint raised under it** (Q123, Q159, Q30, Q164). Four rejections
+  of programs GHC accepts, and one acceptance of programs it rejects,
+  were one missing thing: a pattern match gives the alternative it
+  guards the equalities of the constructor's result type AND the
+  constraints of its context, and a class constraint raised anywhere in
+  the alternative is solved under them, whenever its type is finally
+  known. *A constructor's context on a variable of its result type* was
+  refused at the declaration: `data Ev f where Ev :: Applicative f => Ev
+  f` and `MkG :: Functor f => f a -> G (f a)` were "Constraint … does
+  not mention any of its existential variables" (Q123, Q159). A context
+  is now at any type, on any variable of the constructor, in GADT syntax
+  and in the `forall` form — `Applicative f`, `Show (f a)`, a family
+  application — with GHC's meaning: applying the constructor owes each
+  constraint at the types of the use (`Ev :: Ev Blob` is "No instance
+  for 'Applicative Blob'"), the value carries the dictionaries, and a
+  match gives each constraint at the types of the match (`pureWith ::
+  Ev f -> a -> f a; pureWith Ev x = pure x`). A constraint on a variable
+  the constructor's type does not mention is ambiguous, as in GHC, and a
+  type with such a constructor has no derived instance. *A class
+  constraint at a structured refinement* had no evidence (Q30): matching
+  `P :: E b -> E b -> E (b, b)` at `E a` proves `a ~ (b, b)`, and `show
+  (ev x, ev y)` under `Show a =>` was "Ambiguous type: nothing here
+  determines the type '(a, a)'". What is known of `a` is now known of
+  the image — the signature's `Show a` is `Show (b, b)` in that
+  alternative, GHC's rewriting of the given through the equality — and
+  of nothing else: `show (ev x)` wants `Show b`, which the given does
+  not provide ("a given is used as it stands"; GHC: "Could not deduce
+  (Show a1) from the context: Show a"). *A class constraint whose type
+  inference connected to the refined index only after the alternative*
+  was judged without the refinement (Q164): `late g x = k x where k = \y
+  -> case g of { GI -> show y; GB -> show y }` asked for `Show a` in
+  the signature. And *a variable of the constructor's own type left in
+  a refinement's image* (`b` above) was a flexible variable the
+  alternative could bind: `bad (P x y) = ev x + 1` made it `Int`, was
+  accepted, and failed at run time on a pair ("attempt to perform
+  arithmetic on a table value"); `leak :: S a -> Int; leak (MkS x) = x`
+  with `MkS :: b -> S [b]` returned a Bool as an Int. It is now the
+  rigid variable GHC makes it ("'b' is a rigid type variable bound by
+  the pattern match on constructor 'P'"). Mechanism: a wanted class
+  constraint carries the givens in force where it was raised
+  (`Wanted::givens`: the equalities and the class constraints of the
+  enclosing matches, exactly what a deferred equality carries) and is
+  judged under them at the function boundary (`judge_under`,
+  `entail_step`'s lookup of `local_givens` before any instance); the
+  typed tree's alternatives are read through the equalities once the
+  final substitution is known (`TClause::read_through_match_eqs`), so a
+  method is dispatched at the alternative's type in every form of the
+  function; a pattern node records what its match gives
+  (`tir::MatchGivens`); and the monomorphizer's captured dictionaries —
+  until now for an existential's context only — are one mechanism for
+  every constraint of a constructor's context, bound at a match to the
+  constraint at the match's types (a rigid type, or a type variable of
+  a body compiled once for every type: `pure` in the shared form of a
+  polymorphic-recursive `depth :: Int -> Ev f -> a -> f Int` reads the
+  stored dictionary), while a constraint solved through an equality is
+  dispatched at the type read back through it (the instance at `(Int,
+  Int)` in a copy, the dictionary held for `a` elsewhere). A local
+  binding's variable that a pattern match's given mentions stays
+  monomorphic like a wanted's. (GHC-goldened cases
+  `gadt_constructor_context`, `gadt_refinement_given`,
+  `gadt_late_class_constraint`; rejections in compile_errors, "What a
+  GADT match gives".)
 - **A class constraint the program wrote is a constraint the checker
   has** (Q26, Q158). Two places dropped or refused a context GHC2021
   accepts. A *signature's context at a compound type* was not a given:

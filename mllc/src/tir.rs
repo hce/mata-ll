@@ -615,11 +615,14 @@ impl TPattern {
     pub fn apply_subst(self, subst: &Subst) -> Self {
         match self {
             TPattern::Var(n, ty) => TPattern::Var(n, ty.apply_subst(subst)),
-            TPattern::Constructor { name, args, skolems } => TPattern::Constructor {
-                name,
-                args: args.into_iter().map(|p| p.apply_subst(subst)).collect(),
-                skolems,
-            },
+            TPattern::Constructor { name, args, mut givens } => {
+                givens.map_types(&|t| t.apply_subst(subst));
+                TPattern::Constructor {
+                    name,
+                    args: args.into_iter().map(|p| p.apply_subst(subst)).collect(),
+                    givens,
+                }
+            }
             TPattern::Paren(p) => TPattern::Paren(Box::new(p.apply_subst(subst))),
             TPattern::Tuple(ps) => TPattern::Tuple(ps.into_iter().map(|p| p.apply_subst(subst)).collect()),
             TPattern::As(n, p) => TPattern::As(n, Box::new(p.apply_subst(subst))),
@@ -644,7 +647,10 @@ impl TPattern {
     pub fn map_types(&mut self, f: &impl Fn(&Ty) -> Ty) {
         match self {
             TPattern::Var(_, ty) => *ty = f(ty),
-            TPattern::Constructor { args, .. } => { for p in args.iter_mut() { p.map_types(f); } }
+            TPattern::Constructor { args, givens, .. } => {
+                givens.map_types(f);
+                for p in args.iter_mut() { p.map_types(f); }
+            }
             TPattern::Paren(p) => p.map_types(f),
             TPattern::As(_, p) | TPattern::Bang(p) => p.map_types(f),
             TPattern::Tuple(ps) => { for p in ps.iter_mut() { p.map_types(f); } }
@@ -1177,6 +1183,131 @@ impl TCaseBranch {
 }
 
 
+/// What a match on a constructor brings into scope for the alternative it
+/// guards — GHC's givens of a pattern match — as the passes after the
+/// checker need them.
+///
+/// `vars` is the type each variable of the constructor's CONTEXT stands
+/// for at this match, by the variable's name in the constructor's
+/// signature: the rigid skolem minted for an existential variable (`a` of
+/// `forall a. Show a => MkBox a`), and whatever the scrutinee's type makes
+/// of a variable that reaches the result type (`f` of `Ev :: Applicative f
+/// => Ev f` matched at `Ev g` is `g`). The monomorphizer binds the
+/// dictionaries the constructor captured to the constraints at THESE
+/// types. Every existential skolem is named after its constructor's
+/// variable, so the name alone cannot tell a nested existential pattern's
+/// skolem from this one's (`B (A y) p q`, both over `a`): the types on the
+/// node are the only binding.
+///
+/// `eqs` is the type equalities the match proved: each rigid variable of
+/// the scrutinee's type the constructor's result type refined, with its
+/// image (`a ~ (b, b)` for `P :: E b -> E b -> E (b, b)` matched at `E
+/// a`; `b` is then a rigid variable this match introduced). The checker
+/// has already read the alternative's types through them; the
+/// monomorphizer reads them the other way: in a copy where `a` is `(Int,
+/// Int)` the equality says what `b` is, and where `a` stays a variable a
+/// dictionary held for `a` is the dictionary at the image.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MatchGivens {
+    pub vars: Vec<(String, Ty)>,
+    pub eqs: Vec<(Ty, Ty)>,
+}
+
+/// The equalities of `patterns` (`MatchGivens::eqs`) whose left side is
+/// still a rigid skolem, as one map from the skolem to its image — the
+/// form `Ty::demote_skolems` applies. An enclosing pattern's image is read
+/// through the equalities of the patterns nested in it (`a ~ (b, b)` with
+/// `b ~ Int` below is `a ~ (Int, Int)`).
+fn skolem_eqs<'a>(patterns: impl IntoIterator<Item = &'a TPattern>) -> std::collections::HashMap<u32, Ty> {
+    let mut eqs: Vec<(Ty, Ty)> = Vec::new();
+    for p in patterns {
+        p.collect_eqs(&mut eqs);
+    }
+    let mut map: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
+    for (lhs, image) in eqs {
+        let Ty::Skolem(_, id) = lhs else { continue };
+        let one = std::collections::HashMap::from([(id, image.clone())]);
+        for img in map.values_mut() {
+            *img = img.demote_skolems(&one);
+        }
+        map.insert(id, image.demote_skolems(&map));
+    }
+    map
+}
+
+impl TExpr {
+    /// Read the types of every case alternative through the equalities
+    /// its pattern proved (`TClause::read_through_match_eqs`).
+    fn read_through_match_eqs(&mut self) {
+        if let TExprKind::Case { branches, .. } = &mut self.kind {
+            for b in branches.iter_mut() {
+                let map = skolem_eqs(std::iter::once(&b.pattern));
+                if map.is_empty() {
+                    continue;
+                }
+                for g in &mut b.guards {
+                    g.condition.map_types(&|t| t.demote_skolems(&map));
+                    g.body.map_types(&|t| t.demote_skolems(&map));
+                }
+                if let Some(body) = &mut b.body {
+                    body.map_types(&|t| t.demote_skolems(&map));
+                }
+            }
+        }
+        self.visit_children_mut(&mut |c| c.read_through_match_eqs());
+    }
+}
+
+impl TClause {
+    /// Read the types of everything a GADT match guards through the
+    /// equalities the match proved: inside the alternative of `GI :: G
+    /// Int` matched at `G a`, `a` IS `Int`, and every type there says so.
+    /// The checker types an alternative in the refined environment, so
+    /// nearly every type already does; the ones that do not are those
+    /// inference connected to the refined index only after the
+    /// alternative was left (`k = \y -> case g of GI -> show y`, with `k`
+    /// applied to an `a` later: `y` was an unknown while the alternative
+    /// was checked). The typed tree is read by type from here on — a
+    /// method is dispatched at the type its use carries — so the
+    /// alternative must carry the type the wanted was solved at. Applied
+    /// once, to the finally substituted clause, while the refined
+    /// variables are still the rigid skolems the equalities name.
+    pub fn read_through_match_eqs(&mut self) {
+        let map = skolem_eqs(&self.patterns);
+        if !map.is_empty() {
+            let f = |t: &Ty| t.demote_skolems(&map);
+            for g in &mut self.guards {
+                g.condition.map_types(&f);
+                g.body.map_types(&f);
+            }
+            if let Some(b) = &mut self.body { b.map_types(&f); }
+            for b in &mut self.where_binds {
+                for p in &mut b.patterns { p.map_types(&f); }
+                b.body.map_types(&f);
+            }
+        }
+        for g in &mut self.guards {
+            g.condition.read_through_match_eqs();
+            g.body.read_through_match_eqs();
+        }
+        if let Some(b) = &mut self.body { b.read_through_match_eqs(); }
+        for b in &mut self.where_binds {
+            b.body.read_through_match_eqs();
+        }
+    }
+}
+
+impl MatchGivens {
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty() && self.eqs.is_empty()
+    }
+
+    pub fn map_types(&mut self, f: &impl Fn(&Ty) -> Ty) {
+        for (_, t) in self.vars.iter_mut() { *t = f(t); }
+        for (l, r) in self.eqs.iter_mut() { *l = f(l); *r = f(r); }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TPattern {
     Var(String, Ty),
@@ -1184,17 +1315,11 @@ pub enum TPattern {
     Constructor {
         name: String,
         args: Vec<TPattern>,
-        /// The existential skolems THIS pattern minted, one per existential
-        /// variable of the constructor, as (variable name, skolem id) —
-        /// recorded by the checker when it checks the pattern, read by the
-        /// monomorphizer to bind the constructor's captured dictionaries to
-        /// its own hidden types. Every existential skolem is named after
-        /// its constructor's variable, so the name alone cannot tell a
-        /// nested existential pattern's skolem from this one's (`B (A y) p
-        /// q`, both over `a`): the ids on the node are the only binding.
-        /// Empty for a constructor without existential variables and for
-        /// every synthesized pattern (`TPattern::ctor`).
-        skolems: Vec<(String, u32)>,
+        /// What THIS match brings into scope (`MatchGivens`), recorded by
+        /// the checker when it checks the pattern. Empty for a constructor
+        /// without a context that refines nothing, and for every
+        /// synthesized pattern (`TPattern::ctor`).
+        givens: MatchGivens,
     },
     /// Literal pattern with the TYPE the scrutinee was checked at. An
     /// integer literal pattern is Num-polymorphic in the source (Haskell
@@ -1233,12 +1358,27 @@ pub enum TPattern {
 }
 
 impl TPattern {
-    /// A constructor pattern that mints no existential skolem — every
+    /// A constructor pattern that brings nothing into scope — every
     /// pattern the compiler synthesizes (derived instances, the
     /// monomorphizer's dispatch cases, newtype selectors); only the
-    /// checker's pattern walk mints skolems and builds the variant directly.
+    /// checker's pattern walk records givens and builds the variant directly.
+    /// The type equalities this pattern's constructor matches proved
+    /// (`MatchGivens::eqs`), an enclosing pattern's before those of the
+    /// patterns in its fields.
+    pub fn collect_eqs(&self, out: &mut Vec<(Ty, Ty)>) {
+        match self {
+            TPattern::Constructor { args, givens, .. } => {
+                out.extend(givens.eqs.iter().cloned());
+                for a in args { a.collect_eqs(out); }
+            }
+            TPattern::Paren(p) | TPattern::As(_, p) | TPattern::Bang(p) => p.collect_eqs(out),
+            TPattern::Tuple(ps) => { for p in ps { p.collect_eqs(out); } }
+            TPattern::Var(..) | TPattern::Wildcard | TPattern::LitPat(..) | TPattern::LitEq { .. } => {}
+        }
+    }
+
     pub fn ctor(name: String, args: Vec<TPattern>) -> TPattern {
-        TPattern::Constructor { name, args, skolems: Vec::new() }
+        TPattern::Constructor { name, args, givens: MatchGivens::default() }
     }
 
     /// Does matching this pattern force its scrutinee to WHNF? `Var` and

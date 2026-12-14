@@ -1,0 +1,27 @@
+Just 3
+[T 4]
+[Just 5,Just 5,Just 5]
+Just 2
+[2]
+Just 20
+[20]
+Just "[[[[[[[[[[[[[[[[[[[[T 1]]]]]]]]]]]]]]]]]]]]"
+["[[T 2]]"]
+Just 4
+[2,3]
+Just (T 5)
+[Just (T 6),Nothing]
+Just (T 7)
+[T 8]
+T 9
+(True,False,True)
+(42,1.5)
+(True,False)
+Just 12
+[20]
+30
+(Just 7,[2])
+True
+[1,2]
+[True]
+[[4]]

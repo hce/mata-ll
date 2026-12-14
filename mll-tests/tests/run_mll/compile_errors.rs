@@ -14430,3 +14430,176 @@ fn an_equality_over_a_rigid_variable_is_false_where_it_is_met() {
     let source = format!("{EQ_FAMILY}data G a where\n  GI :: G Int\n  GB :: G Bool\n\nk :: G (F a) -> a -> F a\nk GI _ = 1\nk GB _ = True\n{TF_MAIN}");
     expect_error_at(&source, &[(16, 3)], &["Cannot unify 'F a' with 'Int'", "in clause 1 of 'k'"]);
 }
+
+// ---- What a GADT match gives, and what it does not (Q123, Q159, Q30,
+// Q164). The accept sides are cases/gadt_constructor_context.mll,
+// gadt_refinement_given.mll and gadt_late_class_constraint.mll, each
+// GHC-goldened; every program here is one GHC rejects too.
+
+const GIVEN_MAIN: &str = "\nmain :: IO ()\nmain = print 1\n";
+
+// A given is used at exactly the type it is stated at: `Show [a]` from a
+// constructor's context is no `Show a` (GHC: "Could not deduce (Show a)
+// from the context: Show [a] bound by a pattern with constructor: MkP"),
+// and under `a ~ (b, b)` the signature's `Show a` is `Show (b, b)`, not
+// `Show b`.
+#[test]
+fn a_given_of_a_match_is_not_taken_apart() {
+    let source = format!(
+        "data P a where\n  MkP :: Show [a] => a -> P a\n\nsp :: P a -> String\nsp (MkP x) = show x\n{GIVEN_MAIN}");
+    let msg = expect_error_at(&source, &[(5, 14)], &[
+        "No instance for 'Show a'",
+        "the pattern match around it gives 'Show [a]' (the context of constructor 'MkP')",
+        "it is not taken apart",
+        "Could not deduce (Show a) from the context",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+
+    let source = format!(
+        "data E a where\n  I :: Int -> E Int\n  P :: E b -> E b -> E (b, b)\n\n\
+         ev :: E a -> a\nev (I n) = n\nev (P x y) = (ev x, ev y)\n\n\
+         showEv :: Show a => E a -> String\nshowEv (I n) = show n\nshowEv (P x y) = show (ev x)\n{GIVEN_MAIN}");
+    let msg = expect_error_at(&source, &[(11, 18)], &[
+        "No instance for 'Show b'",
+        "'b' is a rigid type variable bound by the pattern match on constructor 'P'",
+        "gives 'Show (b, b)' ('Show a' with 'a ~ (b, b)' from the match)",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+}
+
+// The given holds in the alternative its pattern guards and nowhere else:
+// not in a sibling alternative, not for a constraint raised before the
+// match (`s = show x` stands outside it, whatever uses `s` inside), and
+// not without the match at all.
+#[test]
+fn a_given_of_a_match_holds_in_its_alternative_only() {
+    let source = format!(
+        "data G a where\n  GS :: Show a => a -> G a\n  GN :: G a\n\n\
+         f :: G a -> a -> String\nf g x = case g of\n  GS _ -> show x\n  GN -> show x\n{GIVEN_MAIN}");
+    let msg = expect_error_at(&source, &[(8, 9)], &["No instance for 'Show a'", "in definition of 'f'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    assert!(!msg.contains("the pattern match around it"), "no match is around the sibling:\n{msg}");
+
+    let source = format!(
+        "data G a where\n  GI :: G Int\n  GB :: G Bool\n\n\
+         late2 :: G a -> a -> String\nlate2 g x = let s = show x in case g of {{ GI -> s; GB -> s }}\n{GIVEN_MAIN}");
+    let msg = expect_error_at(&source, &[(6, 21)], &["No instance for 'Show a'", "in definition of 'late2'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+
+    let source = format!(
+        "data Ev f where\n  Ev :: Applicative f => Ev f\n\n\
+         out :: Ev f -> Int -> f Int\nout e n = pure n\n{GIVEN_MAIN}");
+    expect_error_at(&source, &[(5, 11)], &["No instance for 'Applicative f'"]);
+}
+
+// Applying the constructor owes its context at the types of the use.
+#[test]
+fn a_constructor_owes_its_context_where_it_is_applied() {
+    let source = format!(
+        "data Ev f where\n  Ev :: Applicative f => Ev f\n\ndata Blob a = Blob a\n\n\
+         e :: Ev Blob\ne = Ev\n{GIVEN_MAIN}");
+    let msg = expect_error_at(&source, &[(7, 5)], &["No instance for 'Applicative Blob'", "in definition of 'e'"]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+
+    let source = format!(
+        "data G a where\n  MkG :: Functor f => f a -> G (f a)\n\ndata Blob a = Blob a\n\n\
+         g :: G (Blob Int)\ng = MkG (Blob 1)\n{GIVEN_MAIN}");
+    expect_error_at(&source, &[(7, 5)], &["No instance for 'Functor Blob'"]);
+}
+
+// A constraint on a variable the constructor's type does not mention is
+// ambiguous (GHC: "The type variable 'b0' is ambiguous … In the ambiguity
+// check for 'MkT'"), in both surface forms; an unknown class is unknown.
+#[test]
+fn a_constructor_context_is_about_the_constructors_own_variables() {
+    let source = format!("data T where\n  MkT :: Show b => Int -> T\n{GIVEN_MAIN}");
+    let msg = expect_compile_error(&source, &[], &[
+        "Constraint 'Show b' on constructor 'MkT' mentions the type variable 'b', which occurs in none of the constructor's fields and not in its result type",
+        "in the definition of data type 'T'",
+        "the ambiguity check for the constructor",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    let source = format!("data U a = forall b. Show c => MkU a b\n{GIVEN_MAIN}");
+    expect_compile_error(&source, &[], &["Constraint 'Show c' on constructor 'MkU' mentions the type variable 'c'"]);
+    let source = format!("data T where\n  MkT :: Shw a => a -> T\n{GIVEN_MAIN}");
+    expect_compile_error(&source, &[], &["Unknown typeclass 'Shw' in the context of constructor 'MkT'"]);
+}
+
+// A variable of the constructor's own type that a match leaves in the
+// image of a refinement is rigid in the alternative (GHC: "'a1' is a
+// rigid type variable bound by a pattern with constructor: P"). It was a
+// flexible variable: `ev x + 1` made it Int and the function ran on a
+// pair ("attempt to perform arithmetic on a table value"), and `leak`
+// returned a Bool as an Int.
+#[test]
+fn a_refinement_image_variable_is_rigid_in_the_alternative() {
+    let pre = "data E a where\n  I :: Int -> E Int\n  P :: E b -> E b -> E (b, b)\n\n\
+               ev :: E a -> a\nev (I n) = n\nev (P x y) = (ev x, ev y)\n\n";
+    let source = format!("{pre}bad :: E a -> Int\nbad (I n) = n\nbad (P x y) = ev x + 1\n{GIVEN_MAIN}");
+    let msg = expect_error_at(&source, &[(11, 15)], &[
+        "Cannot match 'b' with 'Int'",
+        "in clause 2 of 'bad'",
+        "'b' is a rigid type variable bound by the pattern match on constructor 'P'",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+
+    let source = format!(
+        "data S a where\n  MkS :: b -> S [b]\n\nleak :: S a -> Int\nleak (MkS x) = x\n{GIVEN_MAIN}");
+    expect_error_at(&source, &[(5, 16)], &[
+        "Cannot match 'b' with 'Int'",
+        "'b' is a rigid type variable bound by the pattern match on constructor 'MkS'",
+    ]);
+
+    // The image's variable is not the index (GHC: "Couldn't match type
+    // 'a1' with '(a1, a1)'").
+    let source = format!("{pre}leak :: E a -> a\nleak (P x y) = ev x\nleak (I n) = n\n{GIVEN_MAIN}");
+    expect_error_at(&source, &[(10, 16)], &["Cannot match 'b' with '(b, b)'"]);
+}
+
+// The two deviations that remain (HASKDIFF, "What a GADT match gives").
+// mata-ll has no untouchable variables: a local binding stays monomorphic
+// in the variables a pattern match's given mentions, so the use connects
+// the given to the constraint — GHC generalizes the closed `k` and
+// rejects ("Could not deduce 'Applicative f' from the context:
+// Applicative f1"). And an ordinary equality inside an alternative is
+// decided where it is met, where GHC defers it under the alternative's
+// equality and accepts.
+#[test]
+fn the_remaining_deviations_of_gadt_givens_are_as_documented() {
+    let lenient = "data Ev f where\n  Ev :: Applicative f => Ev f\n\n\
+                   viaLet :: Ev f -> f Int\nviaLet e = let k = \\Ev -> pure 9 in k e\n\n\
+                   main :: IO ()\nmain = print (viaLet (Ev :: Ev Maybe))\n";
+    assert!(compile(lenient, Path::new("."), &[]).is_ok(),
+        "a given of a local binding's pattern is connected by the binding's use");
+
+    let source = format!(
+        "data G a where\n  GI :: G Int\n  GB :: G Bool\n\n\
+         late :: G a -> a -> String\nlate g x =\n  let k y = case g of\n        GI -> show (y + 1)\n        GB -> show (not y)\n  in k x\n{GIVEN_MAIN}");
+    expect_compile_error(&source, &[], &["Cannot match 'Bool' with 'a'", "in definition of 'late'"]);
+
+    // A context at a closed type that has no instance: a constructor
+    // nothing can apply, whose alternative compiles all the same (GHC
+    // accepts it too).
+    let unreachable = "data Blob = Blob\n\ndata W where\n  W :: Show Blob => Int -> W\n\n\
+                       f :: W -> String\nf (W n) = show Blob <> show n\n\n\
+                       main :: IO ()\nmain = print 1\n";
+    assert!(compile(unreachable, Path::new("."), &[]).is_ok(),
+        "an alternative under a given at a closed type compiles from the given");
+}
+
+// A constructor with a context holds a dictionary no derived instance
+// head accounts for (GHC: "Can't make a derived instance of 'Show (W
+// a)': Constructor 'MkW' has constraints in its type"), and the context
+// is kind-checked with the constructor's type (GHC: "Expecting one more
+// argument to 'a'").
+#[test]
+fn a_constructor_context_blocks_deriving_and_is_kind_checked() {
+    let source = format!("data W a where\n  MkW :: Show a => a -> W a\n  deriving Show\n{GIVEN_MAIN}");
+    let msg = expect_compile_error(&source, &[], &[
+        "Cannot derive 'Show' for 'W': constructor 'MkW' has constraints in its type",
+        "write the instance by hand for this type",
+    ]);
+    assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    let source = format!("data K where\n  K :: Functor a => a -> K\n{GIVEN_MAIN}");
+    expect_error_at(&source, &[(2, 21)], &["Kind error: 'a' has kind Type -> Type"]);
+}

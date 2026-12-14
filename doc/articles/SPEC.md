@@ -303,8 +303,35 @@ if/case, the body of a let); a case whose result type is only inferred
 concrete type as its result, which a second index then contradicts —
 the message says so and what to write (HASKDIFF.md, "GADT matches need
 their result type where they are checked").
-This refinement is purely compile-time; the runtime representation is
-identical to standard ADTs (tag at index 1, fields after). The above
+
+A constructor may carry a context, on any of its type variables and at
+any type:
+
+    data Ev f where
+        Ev :: Applicative f => Ev f
+
+    data G a where
+        MkG :: Functor f => f a -> G (f a)
+
+    pureWith :: Ev f -> a -> f a
+    pureWith Ev x = pure x
+
+Applying the constructor owes the context at the types of the use (`Ev
+:: Ev Maybe` needs `Applicative Maybe`), and a match gives it to the
+branch, beside the equalities: `pure x` above is solved by the match on
+`Ev`, with no `Applicative f` in the signature. A class constraint
+anywhere in the branch is solved under what the match gives, and what
+is known of a refined variable is known of its image: with `P :: Expr b
+-> Expr b -> Expr (b, b)`, a branch of `showE :: Show a => Expr a ->
+String` matching `P x y` has `a ~ (b, b)` and therefore `Show (b, b)` —
+and not `Show b`; a given is used at exactly the type it is stated at.
+The value carries the context's dictionaries as hidden trailing fields
+(the representation "Existential types" below describes, the same for
+every constructor context); the refinement itself has no runtime
+trace.
+The refinement is purely compile-time; the runtime representation of a
+constructor without a context is identical to standard ADTs (tag at
+index 1, fields after). The above
 could translate to:
 
     local eval = function(e)

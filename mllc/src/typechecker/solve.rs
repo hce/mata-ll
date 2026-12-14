@@ -82,6 +82,12 @@ impl Checker {
         if !self.ctx_givens.is_empty() && self.given_provides(&self.ctx_givens, class, ty) {
             return Entailment::Satisfied;
         }
+        // And what the pattern matches around the constraint give
+        // (`judge_under`): the context of a matched constructor, at the
+        // type of the match — a bare variable like any other type.
+        if !self.local_givens.is_empty() && self.local_given_provides(class, ty) {
+            return Entailment::Satisfied;
+        }
         match ty {
             // Polymorphic — not this definition's job to discharge.
             Ty::Var(_) => Entailment::Deferred,
@@ -551,6 +557,169 @@ impl Checker {
         })
     }
 
+    /// Does a given of the wanted being judged (`local_givens`) provide
+    /// `class ty`? The rule of `given_provides` — the same type, in
+    /// family-normal form, at the class or a subclass of it; nothing is
+    /// decomposed — over givens at any type.
+    fn local_given_provides(&self, class: &str, ty: &Ty) -> bool {
+        let mut normal: Option<Ty> = None;
+        self.local_givens.iter().any(|(g, gt)| {
+            self.class_satisfies(g, class) && {
+                let ty = normal.get_or_insert_with(|| self.reduce_family_ty(ty).unwrap_or_else(|| ty.clone()));
+                gt == ty
+            }
+        })
+    }
+
+    /// Prepare to judge one wanted: the type `ty` it is at, read at the
+    /// end of its definition (`subst`) and through the equalities of the
+    /// pattern matches it stands in (`givens`), and — in `local_givens`,
+    /// for `entail_step` — the class constraints those matches give it,
+    /// at their final types:
+    ///
+    ///   * the context of each matched constructor, at the types of its
+    ///     match (`Applicative f` under a match on `Ev :: Applicative f
+    ///     => Ev f` at `Ev f`);
+    ///   * what is known of a rigid variable a match refined, at the
+    ///     variable's image: under `a ~ (b, b)` the signature's `Show a`
+    ///     IS `Show (b, b)` — GHC rewrites the given through the
+    ///     equality. It is that one constraint and no more: `Show b` does
+    ///     not follow from it (a given is not decomposed).
+    ///
+    /// A variable the wanted or a given mentions may have been solved to
+    /// a refined rigid variable only after the match was left; reading
+    /// everything through the equalities here is what makes the moment
+    /// of solving irrelevant.
+    pub(super) fn judge_under(
+        &mut self,
+        ty: &Ty,
+        givens: Option<&Givens>,
+        subst: &Subst,
+        demote: &HashMap<u32, Ty>,
+        renames: &HashMap<String, String>,
+    ) -> Ty {
+        self.local_givens.clear();
+        self.local_givens_shown.clear();
+        let rty = ty.apply_subst(subst);
+        let Some(g) = givens else {
+            return rty.demote_skolems(demote);
+        };
+        // The equalities at their final types, each image read through
+        // the others (an image may mention a variable that was solved to
+        // another refined index). Bounded: an image that came to mention
+        // its own index is left as it is.
+        let mut eqs: SkolemMap = g.eqs.iter().map(|(id, img)| (*id, img.apply_subst(subst))).collect();
+        for _ in 0..4 {
+            let before = eqs.clone();
+            let mut changed = false;
+            for (id, img) in eqs.iter_mut() {
+                let mut others = before.clone();
+                others.remove(id);
+                let next = img.demote_skolems(&others);
+                if next != *img {
+                    *img = next;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        let normal = |ck: &Self, t: Ty| ck.reduce_family_ty(&t).unwrap_or(t);
+        // A given as a diagnostic shows it: the signature's variables
+        // under the names the program wrote (they carry freshened names
+        // here, as in the missing-context report).
+        let spelled = |ck: &Self, t: &Ty| -> String {
+            let mut shown = t.clone();
+            for v in t.free_vars() {
+                let source = renames.iter()
+                    .find(|(_, fresh)| fresh.as_str() == v.name)
+                    .map(|(src, _)| src)
+                    .or_else(|| ck.instance_var_spelling.get(&v.name));
+                if let Some(src) = source {
+                    shown = shown.apply_subst(&Subst::singleton(
+                        v.clone(),
+                        Ty::Var(TyVar { name: src.clone(), id: v.id }),
+                    ));
+                }
+            }
+            paren_ty(&shown).to_string()
+        };
+        for cg in &g.classes {
+            let at = normal(self, cg.ty.apply_subst(subst).demote_skolems(&eqs).demote_skolems(demote));
+            self.local_givens_shown.push((
+                cg.class.clone(),
+                format!("{} {}", cg.class, spelled(self, &at)),
+                format!("the context of constructor '{}'", self.source_name(&cg.con)),
+            ));
+            self.local_givens.push((cg.class.clone(), at));
+        }
+        let mut refined: Vec<&u32> = eqs.keys().collect();
+        refined.sort();
+        for id in refined {
+            let Some(info) = self.existential_skolems.get(id) else { continue };
+            let at = normal(self, eqs[id].demote_skolems(demote));
+            for class in &info.givens {
+                self.local_givens_shown.push((
+                    class.clone(),
+                    format!("{} {}", class, spelled(self, &at)),
+                    format!("'{} {}' with '{} ~ {}' from the match", class, info.var, info.var, spelled(self, &at)),
+                ));
+                self.local_givens.push((class.clone(), at.clone()));
+            }
+        }
+        // The same for the definition's own givens at compound types
+        // (`ctx_givens`, over the demoted signature variables): `Show
+        // [a]` in the signature is `Show [(b, b)]` under `a ~ (b, b)`.
+        if !self.ctx_givens.is_empty() {
+            let through: HashMap<TyVar, Ty> = eqs.iter()
+                .filter_map(|(id, img)| match demote.get(id) {
+                    Some(Ty::Var(v)) => Some((v.clone(), img.demote_skolems(demote))),
+                    _ => None,
+                })
+                .collect();
+            if !through.is_empty() {
+                let through = Subst::from_map(through);
+                let rewritten: Vec<(String, Ty, Ty)> = self.ctx_givens.iter()
+                    .filter_map(|(class, t)| {
+                        let at = t.apply_subst(&through);
+                        (at != *t).then(|| (class.clone(), t.clone(), normal(self, at)))
+                    })
+                    .collect();
+                for (class, written, at) in rewritten {
+                    self.local_givens_shown.push((
+                        class.clone(),
+                        format!("{} {}", class, spelled(self, &at)),
+                        format!("the context's '{} {}' under the match's equalities", class, spelled(self, &written)),
+                    ));
+                    self.local_givens.push((class, at));
+                }
+            }
+        }
+        rty.demote_skolems(&eqs).demote_skolems(demote)
+    }
+
+    /// GHC's "from the context: … bound by a pattern with constructor: …"
+    /// for an unsolved `class …` that stands inside pattern matches which
+    /// give the class (or a subclass of it) at another type: the given
+    /// the program may have expected to cover it, and why it does not.
+    /// `None` when no given of the matches is about the class.
+    pub(super) fn match_given_note(&self, class: &str, wanted: &str) -> Option<String> {
+        let about: Vec<String> = self.local_givens_shown.iter()
+            .filter(|(g, _, _)| self.class_satisfies(g, class))
+            .map(|(_, shown, from)| format!("'{}' ({})", shown, from))
+            .collect();
+        if about.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "the pattern match around it gives {}, which is used at exactly the type it is stated at: \
+             it is no evidence for '{}' (a given is used as it stands — it is not taken apart into \
+             constraints on the parts of its type — and a constraint at one type says nothing of \
+             another). GHC reports this as \"Could not deduce ({}) from the context: … bound by a \
+             pattern with constructor: …\"",
+            about.join(", "), wanted, wanted,
+        ))
+    }
+
     /// GHC's "from the context: …" for an unsolved `class …` in a
     /// definition whose context holds the class (or a subclass of it) at
     /// a compound type: the constraint the program may have expected to
@@ -627,10 +796,24 @@ impl Checker {
     /// constraint reaches the function boundary as an undetermined one.
     pub(super) fn constraint_bound_vars(&self, subst: &Subst) -> HashSet<TyVar> {
         let mut out = HashSet::new();
-        for (class, cty, _) in &self.wanted {
+        for Wanted { class, ty: cty, givens, .. } in &self.wanted {
             let rty = cty.apply_subst(subst);
             if rty.free_vars().is_empty() { continue; }
+            let before = out.len();
             self.collect_constraint_bound_vars(class, &rty, &mut out);
+            // A constraint that is still open may be one a pattern match
+            // around it gives (`Wanted::givens`), at a type the match
+            // does not know yet: `h Ev = pure 1` gives `Applicative p`
+            // for the `p` of `h`'s parameter and wants `Applicative i`
+            // for its result. Whether the two are one constraint is
+            // decided by what `h` is applied to — so the given's
+            // variables are as monomorphic as the wanted's: quantifying
+            // `p` would cut the given off from every use.
+            if out.len() > before && let Some(g) = givens {
+                for cg in &g.classes {
+                    out.extend(cg.ty.apply_subst(subst).free_vars());
+                }
+            }
         }
         out
     }
@@ -661,13 +844,13 @@ impl Checker {
     pub(super) fn reduce_wanted_over(&mut self, quantified: &HashSet<TyVar>, subst: &Subst) {
         if quantified.is_empty() { return; }
         let wanted = std::mem::take(&mut self.wanted);
-        for (class, cty, use_span) in wanted {
-            let rty = cty.apply_subst(subst);
+        for w in wanted {
+            let rty = w.ty.apply_subst(subst);
             if !rty.free_vars().iter().any(|v| quantified.contains(v)) {
-                self.wanted.push((class, cty, use_span));
+                self.wanted.push(w);
                 continue;
             }
-            self.residual_wanted(&class, &rty, use_span);
+            self.residual_wanted(&w.class, &rty, &w);
         }
     }
 
@@ -675,17 +858,22 @@ impl Checker {
     /// where it cannot be decided here (a variable, an undecided shape) or
     /// never holds (the boundary reports it), its demands' residuals where
     /// an instance reduces it, nothing where it is satisfied outright.
-    fn residual_wanted(&mut self, class: &str, ty: &Ty, use_span: Option<Span>) {
+    fn residual_wanted(&mut self, class: &str, ty: &Ty, of: &Wanted) {
         let step = match self.entail_step(class, ty) {
             Entailment::Deferred | Entailment::Stuck | Entailment::Failed => None,
             Entailment::Satisfied => Some(Vec::new()),
             Entailment::Demands { subs, .. } => Some(subs),
         };
         match step {
-            None => self.wanted.push((class.to_string(), ty.clone(), use_span)),
+            None => self.wanted.push(Wanted {
+                class: class.to_string(),
+                ty: ty.clone(),
+                span: of.span,
+                givens: of.givens.clone(),
+            }),
             Some(subs) => {
                 for (c, t) in subs {
-                    self.residual_wanted(&c, &t, use_span);
+                    self.residual_wanted(&c, &t, of);
                 }
             }
         }
@@ -761,7 +949,7 @@ impl Checker {
                     arg.subst_names(&binds)
                 }
             };
-            self.wanted.push((class_name, wanted, self.arising_at));
+            self.want(class_name, wanted);
         }
     }
 

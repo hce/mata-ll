@@ -368,8 +368,8 @@ impl Checker {
         // Maybe, its constructors in the order of base's declaration
         // (`data Maybe a = Nothing | Just a`): the order a diagnostic
         // lists them in.
-        self.constructors.insert("Just".into(), ConInfo { type_name: "Maybe".into(), variant_index: 2, total_variants: 2, infix: false, field_types: vec![ta.clone()], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], existential_constraints: vec![] });
-        self.constructors.insert("Nothing".into(), ConInfo { type_name: "Maybe".into(), variant_index: 1, total_variants: 2, infix: false, field_types: vec![], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], existential_constraints: vec![] });
+        self.constructors.insert("Just".into(), ConInfo { type_name: "Maybe".into(), variant_index: 2, total_variants: 2, infix: false, field_types: vec![ta.clone()], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], context: vec![] });
+        self.constructors.insert("Nothing".into(), ConInfo { type_name: "Maybe".into(), variant_index: 1, total_variants: 2, infix: false, field_types: vec![], type_vars: vec![a.clone()], result_type: Ty::app(Ty::Con("Maybe".into()), ta.clone()), existential_vars: vec![], context: vec![] });
         self.env_scheme("Just", vec![a.clone()], Ty::arrow(ta.clone(), Ty::app(Ty::Con("Maybe".into()), ta.clone())));
         self.env_scheme("Nothing", vec![a.clone()], Ty::app(Ty::Con("Maybe".into()), ta.clone()));
         self.env.insert("True".into(), Scheme::mono(Ty::Con("Bool".into())));
@@ -384,7 +384,7 @@ impl Checker {
             type_vars: vec![a.clone()],
             result_type: Ty::list(ta.clone()),
             existential_vars: vec![],
-            existential_constraints: vec![],
+            context: vec![],
         });
         self.constructors.insert("[]".into(), ConInfo {
             type_name: "[]".into(), variant_index: 1, total_variants: 2,
@@ -393,7 +393,7 @@ impl Checker {
             type_vars: vec![a.clone()],
             result_type: Ty::list(ta.clone()),
             existential_vars: vec![],
-            existential_constraints: vec![],
+            context: vec![],
         });
         // (:) :: a -> [a] -> [a]
         self.env_scheme(":", vec![a.clone()], Ty::fun(&[ta.clone(), Ty::list(ta.clone())], Ty::list(ta.clone())));

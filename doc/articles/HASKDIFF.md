@@ -1343,14 +1343,15 @@ type-checks and stays sound. Differences from GHC:
 - **A class at a family application needs the constraint in the
   signature**, as in GHC: `f :: a -> F a -> String; f _ y = show y` is
   "No instance for 'Show (F a)'", and `f :: Show (F a) => …` hands the
-  constraint to the caller, at whose type the application reduces. Two
-  places GHC lets the constraint be written and mata-ll does not: an
+  constraint to the caller, at whose type the application reduces. A
+  constructor's context may hold it too (`E :: Show (F a) => a -> F a ->
+  E`: the value carries the dictionary, a match gives the constraint).
+  One place GHC lets the constraint be written and mata-ll does not: an
   *instance context* (`instance Show (F a) => Show (T a)`; GHC with
-  FlexibleContexts) and an *existential constructor's context* (`E ::
-  Show (F a) => a -> F a -> E`) hold constraints on type variables only,
-  and `deriving` over a field of such a type is rejected as in GHC,
-  whose remedy — standalone deriving with the context written out — does
-  not exist here.
+  FlexibleContexts) holds constraints on type variables only, and
+  `deriving` over a field of such a type is rejected as in GHC, whose
+  remedy — standalone deriving with the context written out — does not
+  exist here.
 - **An equality with a family application waits until it can be
   decided**, as in GHC: `F a ~ Bool` is neither true nor false while `a`
   is unknown, so it is kept as a wanted, looked at again whenever a
@@ -1922,10 +1923,11 @@ generic over them, as in GHC. The differences:
 
 Existential types behave as in GHC: unpacking skolemizes the hidden
 variable, escapes are rejected, constructor contexts
-(`forall a. Show a => …`) are enforced at pack and unpack and their
-class dictionaries are captured in the constructor (so `show x` on the
-unpacked value prints as GHC does), and record fields with existential
-types have no selector and no record update.
+(`forall a. Show a => …`; on any variable of the constructor and at any
+type, see "What a GADT match gives") are enforced at pack and unpack
+and their class dictionaries are captured in the constructor (so `show
+x` on the unpacked value prints as GHC does), and record fields with
+existential types have no selector and no record update.
 
 `where`-bindings generalize like `let`-bindings: an unconstrained
 polymorphic helper used at two types works (`go y = [y]` at `Int` and
@@ -2010,40 +2012,69 @@ b`) is checked against that signature only after its body has been
 inferred, so its constructor patterns do not refine `b` (rejected as a
 signature mismatch; GHC accepts it).
 
-## A class constraint at a structured GADT refinement has no evidence
+## What a GADT match gives: as in GHC, with no untouchable variables
 
-A GADT constructor pattern refines the signature's index for its clause
-or case alternative, and a class constraint the body wants at the
-refined type is solved at that type: under `a ~ Int` from `GI :: G Int`,
-`show (x + 1)` in `describe :: Show a => G a -> a -> String` wants `Show
-Int` and `Num Int`, which the instances give, exactly as under GHC. The
-deviation is a refinement whose image still contains a type variable of
-the pattern: `P :: E a -> E a -> E (a, a)` matched in `showEv :: Show a
-=> E a -> String` gives `a ~ (b, b)` for a `b` the pattern introduced,
-and `show (ev x, ev y)` wants `Show (b, b)`. GHC rewrites the given
-`Show a` through the equality and solves it. mata-ll has no evidence
-for that wanted: `b` occurs in no type a caller fixes, so the clause is
-rejected as ambiguous ("nothing here determines the type '(a, a)'" —
-the message spells the variable as the constructor's signature does), in
-a clause pattern and in a case alternative alike. Write the clause so
-the constraint is at a type the signature or an instance gives
-(`showEv (P x y) = … show (ev x) …` needs `Show b`, which GHC also
-rejects; a `Show (a, a)` context, or a separate function at the pair
-type, states what is wanted).
+A pattern match on a constructor gives the alternative it guards what
+GHC gives it: the equalities of the constructor's result type, and
+every constraint of the constructor's context, at whatever type the
+context is written — on an existential variable (`MkBox :: Show a => a
+-> Box`), on a variable of the result type (`Ev :: Applicative f => Ev
+f`, `MkG :: Functor f => f a -> G (f a)`), at a compound type (`MkS ::
+Show (f a) => f a -> S f a`), in GADT syntax or after a `forall`.
+Applying the constructor owes the context at the types of the use, the
+value carries the dictionaries, and a class constraint raised anywhere
+in the alternative — in its body, a guard, a where-binding, a lambda or
+a local function — is solved under what the match gives, however late
+inference determines its type: `late g x = k x where k = \y -> case g
+of { GI -> show y; GB -> show y }` is accepted, the `Show` of `y` being
+`Show Int` in the first alternative although `y` only becomes `a` at
+`k x`. A given is used as GHC uses it: at exactly the type it is stated
+at (`Show [a]` gives no `Show a`), and rewritten through the match's
+equalities — under `a ~ (b, b)` from `P :: E b -> E b -> E (b, b)` the
+signature's `Show a` is `Show (b, b)`, so `show (ev x, ev y)` is
+solved and `show (ev x)` is "No instance for 'Show b'". The variable
+`b` is rigid in the alternative, as in GHC. A constraint on a variable
+the constructor's type does not mention is rejected as ambiguous, and a
+type with a constructor that has a context has no derived instance
+("has constraints in its type"), both as in GHC.
 
-A second deviation is a constraint raised inside a refined alternative
-at a type that inference connects to the refined index only *after*
-the alternative: `late g x = k x where k = \y -> (case g of { GI ->
-show y; GB -> show y } :: String)` with `late :: G a -> a -> String`.
-While the alternative is checked `y` has an unknown type; `k x` then
-makes it `a`. GHC solves `Show a` under the alternative's `a ~ Int`;
-mata-ll judges the class constraint at the function boundary, at `a`,
-and asks for `Show a` in the signature. (A type *equality* with a
-family application raised in such an alternative is decided under the
-alternative's refinement, whenever its variable is solved.) Give the
-lambda's parameter its type where it is written — match in the clause
-(`late GI x = show x`) or pass the indexed value to a function with a
-signature.
+Three differences remain.
+
+*No untouchable variables (mata-ll accepts more).* GHC does not let an
+alternative with givens decide a type variable from outside it, and it
+generalizes a closed local binding even when its body matches a GADT
+constructor; so `viaLet e = let k = \Ev -> pure 9 in k e` (with `viaLet
+:: Ev f -> f Int`) is rejected there — `k` is generalized to `Ev f1 ->
+f Int`, and its `Applicative f1` says nothing of `f`. mata-ll keeps a
+local binding monomorphic in every variable a pending class constraint
+or a given of its pattern matches mentions, so `k e` connects the two
+and the program is accepted. The other direction of the same rule is
+the deviation of the next paragraph.
+
+*An ordinary equality inside an alternative is decided where it is
+met.* A class constraint and an equality with a type-family application
+wait for their types; a plain equality does not. `k y = case g of { GI
+-> show (y + 1); GB -> show (not y) }`, with `k` applied to an `a`
+afterwards, makes `y` a `Bool` in the second alternative, for the whole
+of `k`, and the first alternative then disagrees. GHC defers `y ~ Bool`
+under the alternative's `a ~ Bool` and accepts. Give the parameter its
+type where it is written — match in the clause, or pass the indexed
+value to a function with a signature (the same remedy as for a GADT
+match whose result type is inferred, above).
+
+*Where the type is known at the match, the instance is used.* A match
+at a closed type (`pureWith (Ev :: Ev Maybe) x`, in the copy of
+`pureWith` for `Maybe`) dispatches `pure` through the `Maybe` instance,
+not through the dictionary the value carries; GHC always uses the
+given. The two are the same dictionary in every program mata-ll
+accepts (it has no overlapping or incoherent instances), so nothing
+observable differs. The stored dictionary is what is used wherever no
+instance can be read off the type: at an existential's hidden type, at
+a variable a match introduced (`same :: G b -> b; same (MkG x) = fmap
+id x`), and at a type variable of a function that is compiled once for
+every type — and at a closed type that has no instance at all (`W ::
+Show Blob => Int -> W` without a `Show Blob` is a constructor nothing
+can apply; `f (W n) = show Blob` compiles, as under GHC).
 
 ## Linear types match GHC's `LinearTypes`
 

@@ -1231,6 +1231,57 @@ argument. Pinned, position by position against GHC, in
   other). The skolems are demoted back to the flexible variables once
   all clauses are checked (`demote_skolems`), so generalization, the
   dictionary convention and the monomorphizer see ordinary variables.
+- **What a pattern match gives** (`check_pattern`, `in_region`,
+  `judge_under`). A match on a constructor gives the alternative it
+  guards two things, GHC's givens of the implication: the equalities
+  `unify_refining` returned, and the constructor's context
+  (`ConInfo::context`: every constraint as (class, type) over the
+  constructor's variables — on an existential variable or on one that
+  reaches the result type, bare or compound) at the types of the match.
+  `check_pattern` appends the class givens to `Checker::pat_givens`; the
+  owner of the alternative (a clause's right-hand side, a case
+  alternative, the body of a local equation or where-function) takes
+  them and runs the alternative inside `in_region`, which extends
+  `eq_givens` and `class_givens` and builds the one shared snapshot
+  `Checker::region` (`Givens`). Every class constraint raised there
+  (`want`) carries the snapshot (`Wanted::givens`), exactly as a
+  deferred equality carries the refinements: the wanted stands inside
+  the match, whenever its type is finally known. The patterns of a
+  constructor's own fields are checked under its givens too
+  (`with_givens`), so a literal pattern's `Eq`/`Num` under `MkQ :: (Eq
+  a, Num a) => a -> Q a` is solved by the context. At the function
+  boundary `judge_under` prepares each wanted: the final substitution
+  is applied to its type and to its givens, the equalities are closed
+  over each other, the wanted's type is read through them (a variable
+  solved to a refined index AFTER the alternative reads as the image),
+  and the class givens become `Checker::local_givens` — the matched
+  constructors' contexts, plus, for every refined rigid variable, what
+  is known of the variable at its image (the classes
+  `existential_skolems` records for it: under `a ~ (b, b)` the
+  signature's `Show a` is `Show (b, b)`, and its `Show [a]` — a given
+  of `ctx_givens` — is `Show [(b, b)]`; GHC rewrites the givens through
+  the equality). `entail_step` looks a constraint up in `local_givens`
+  before any instance, syntactically, at a bare variable as at any type
+  — so every walk over it agrees, and a given is never taken apart. A
+  variable of the constructor's own type that the match leaves in a
+  refinement's image is minted as a rigid skolem
+  (`SkolemOrigin::Refinement`, with the classes the context states for
+  it), unless a type outside the pattern was unified with it; it is in
+  `pattern_skolems`, so it cannot escape the alternative. In a let/where
+  group the variables of a pending wanted's class givens are as
+  monomorphic as the wanted's own (`constraint_bound_vars`): quantifying
+  the parameter type of `h Ev = pure 1` would cut the given off from
+  the use that connects it to the result. Two things reach the passes
+  after the checker. The pattern node records what its match gives
+  (`tir::MatchGivens`: the type of each context variable at the match,
+  and the equalities). And once the final substitution is applied,
+  `TClause::read_through_match_eqs` reads every type inside an
+  alternative through the alternative's equalities, while the refined
+  variables are still the skolems the equalities name: the checker
+  types an alternative in the refined environment, so this changes only
+  the types inference connected to the index after the alternative was
+  left — but those must change, because everything downstream reads a
+  method's instance off the type its use carries.
 - **Derived `Show` and constructor fixity.** A `Constructor` carries
   how it was declared (`declared_infix`: `a :+: b`, ``Int `Tag` String``)
   and its declared fixity (`fixity`, filled in by `Rename::constructor`
@@ -1517,19 +1568,60 @@ constant folding (§7) can then recognize them.
   discharges a superclass demand by entailment (`class_satisfies`), which
   leaves no runtime evidence, so the closure is what makes `x == y` under
   `Ord a` read a dictionary. The same closure gives a context instance's
-  dictionary form its parameters and an existential constructor its
-  hidden dictionary fields; `TFunction::dict_params` is the call
-  convention every DictCall site agrees with. A match on a constrained
-  existential constructor gets hidden trailing binders for those fields
-  (`ex_rewrite_pattern`), each recorded as the evidence for its class
-  at the pattern's OWN skolem — the one the checker minted for that
-  pattern and stored on the node (`TPattern::Constructor::skolems`).
-  The node is the only binding: every existential skolem is named after
-  its constructor's variable, so a nested existential pattern over a
-  same-named variable (`B (A y) p q`, both over `a`) is not
-  distinguishable by name. The dictionary rewrite passes revisit the
-  extended patterns and read the same node, so both passes see one
-  mapping. Method dispatch is ONE
+  dictionary form its parameters and a constructor with a context its
+  hidden dictionary fields (`ExCtor`: one per constraint of the closure,
+  whether the constraint is about an existential variable or one that
+  reaches the result type); `TFunction::dict_params` is the call
+  convention every DictCall site agrees with. An application of such a
+  constructor is packed with the dictionaries (`ex_pack_dicts`: the
+  constructor's variables are bound from the argument types AND the
+  result type — `Ev :: Ev Maybe` has no argument — and a constructor
+  without fields is its own saturated application). A match on it gets
+  hidden trailing binders for those fields (`ex_rewrite_pattern`), each
+  recorded as the evidence for its constraint at the types of THAT
+  match, which the checker stored on the node (`tir::MatchGivens::vars`:
+  the skolem minted for an existential variable, the scrutinee's type
+  for a result-type variable). The node is the only binding: every
+  existential skolem is named after its constructor's variable, so a
+  nested existential pattern over a same-named variable (`B (A y) p q`,
+  both over `a`) is not distinguishable by name. The evidence in scope
+  is `Monomorphizer::match_ev` — of the body being walked only:
+  `mono_function` sets it aside, because a copy is generated from inside
+  the walk of the use that first needs it. `match_dict_for` finds a
+  dictionary by class and type, for a type no instance can be read off
+  — a rigid type, or a type variable of a body compiled once for every
+  type (the shared form of a constraint-free function past the cap:
+  `pure` under a match on `Ev :: Applicative f => Ev f` reads the
+  binder). At a closed type the instance is used; in a coherent program
+  it is the same dictionary (a closed type WITHOUT an instance, which
+  only a constructor nothing can apply states, reads the binder too).
+  A call of a constrained function whose constraints only
+  such dictionaries answer takes dictionary passing
+  (`match_dict_call_wanted`). The equalities of a match whose image is
+  not a closed type are in `match_ev` as well (`MatchEv::Eq`): a
+  constraint the checker solved from a given rewritten through `a ~ (b,
+  b)` has no evidence at `(b, b)`, and is dispatched at the type read
+  back through the equality (`dispatch_type`, `fold_match_eqs`) — the
+  instance at `(Int, Int)` in a copy where `a` is that type, the
+  dictionary parameter or captured dictionary for `a` elsewhere. The
+  use's node takes that type and its operands are cast to it
+  (`use_type_under_match_eqs`, `cast_under_match_eqs`; GHC casts the
+  argument along the coercion), so a body no evidence reaches reads
+  like any other shared body. The fold happens only where the type as
+  written decides nothing: `Show (b, b)` from a `Show b` the
+  constructor captured is the tuple's structural dictionary over the
+  binder. Two equalities are not folded through: one whose image holds
+  a function type (no class has an instance at one, and the fold would
+  hide arrows the calling convention counts), and one whose left side
+  occurs in its own image, which a copy of a function at the rigid
+  variable of one of its own patterns produces (`ev x` under `P x y` is
+  a use at `P`'s `b`; the copy for it substitutes that `b` for the
+  index, and the pattern's `b` in the copy is another match's). Such a
+  copy exists because a use at a rigid type is not a polymorphic use:
+  it is specialized at that type, where a flexible variable in its
+  place was served by the enclosing copy. The dictionary rewrite passes revisit the extended patterns
+  and read the same node, so both passes see one mapping. Method
+  dispatch is ONE
   decision for both passes, `dispatch_method` (see `MethodUse`): the
   main walk and the dictionary rewrite call it from every arm where a
   method can appear — a named use, an infix operator (the operator's own
@@ -1854,7 +1946,7 @@ cannot do to a program is §8's subject ("The order of the emitted
 definitions"). Three numberings in the emitted text follow the same
 order and move with it: a definition's `__mll_fn` slot (its position in
 the module), a lifted thunk body's `__mll_tkf` index (emission order),
-and the binder of a captured existential dictionary (`__exd<k>_<i>`,
+and the binder of a dictionary a constructor captured (`__exd<k>_<i>`,
 numbered by `ex_binder_counter` across the module so that no two
 binders meet when one body is inlined into another). A generated NAME
 (`count·IntTInt`) is a function of what it names — base and type — and
@@ -1941,8 +2033,8 @@ guard's, `dispatch_method`) over the literal converted by the type's
 `fromInteger` (`literal_use`) — a module-level constant per (literal,
 type) at a ground type, the dictionaries' methods in a dictionary-passing
 body (the rewrite's revisit of the patterns decides what the main walk
-deferred, through `cur_dict_env`), and the captured dictionaries of an
-existential pattern for a literal in one of its own fields (which codegen
+deferred, through `cur_dict_env`), and the captured dictionaries of a
+constructor pattern for a literal in one of its own fields (which codegen
 reads off the matched value, `pattern_dict_paths`, since the clause binds
 nothing while its match is tested). A pattern whose type codegen cannot
 name — a local binding left polymorphic — keeps the runtime's

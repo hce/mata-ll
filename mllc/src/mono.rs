@@ -90,32 +90,57 @@ enum MethodUse {
 /// the per-class fallback `class -> parameter` (the FIRST constraint of the
 /// class, for a use whose variable name the body no longer matches). Both
 /// views are minted by `dict_param_tables`. The main walk carries the EMPTY
-/// environment: there, evidence comes only from the captured dictionaries
-/// of an enclosing existential match (`Monomorphizer::skolem_dicts`), and
-/// `dict_evidence_for` answers "no" for every type variable.
+/// environment: there, evidence comes only from the dictionaries the
+/// constructors of the enclosing pattern matches captured
+/// (`Monomorphizer::match_ev`), and `dict_evidence_for` answers "no" for
+/// every type variable no such dictionary is about.
 #[derive(Debug, Clone, Default)]
 struct DictEnv {
     class_to_dict: HashMap<String, String>,
     env: HashMap<(String, String), String>,
 }
 
-/// A constrained existential constructor (`data Box = forall a. Show a =>
-/// MkBox a`), as the monomorphizer sees it. GHC's representation is the
-/// model: the constructor CAPTURES the class dictionaries for its hidden
-/// type at pack time — one hidden trailing field per (class, variable) in
-/// `captures` — and a match binds them back, so a method used at the hidden
-/// type (a skolem inside the match) dispatches through the captured
-/// dictionary. Without the capture the solver's "satisfied" for `Show a`
-/// had no runtime evidence, and `show x` on the unpacked value fell to the
-/// type-erased runtime `show` (a user ADT printed as a tuple).
+/// A constructor with a context (`data Box = forall a. Show a => MkBox a`,
+/// `Ev :: Applicative f => Ev f`), as the monomorphizer sees it. GHC's
+/// representation is the model: the constructor CAPTURES the class
+/// dictionaries of its context where it is applied — one hidden trailing
+/// field per constraint in `captures` — and a match binds them back, so a
+/// method used inside the match at the type a constraint is about
+/// dispatches through the captured dictionary wherever no instance can be
+/// read off the type: at an existential's hidden type (a skolem inside the
+/// match), and at a type variable of a body compiled once for every type
+/// (`pureWith :: Ev f -> a -> f a` in its shared form). Without the
+/// capture the solver's "satisfied" for `Show a` had no runtime evidence,
+/// and `show x` on the unpacked value fell to the type-erased runtime
+/// `show` (a user ADT printed as a tuple). It is one mechanism for every
+/// constraint of the context, whether its variable is hidden or reaches
+/// the constructor's result type.
 #[derive(Debug, Clone)]
 struct ExCtor {
-    /// The declared field types, over the existential variables by NAME.
+    /// The declared field types and result type, over the constructor's
+    /// variables by NAME.
     field_types: Vec<Ty>,
+    result_type: Ty,
     /// The dictionaries captured, in order: the superclass closure of the
     /// declared context (`superclass_closure` — an `Ord a` given also
-    /// answers `==`), as (class, existential variable).
-    captures: Vec<(String, String)>,
+    /// answers `==`), as (class, argument over the constructor's
+    /// variables).
+    captures: Vec<(String, Ty)>,
+}
+
+/// One thing a pattern match brings into scope for the expressions it
+/// guards (`Monomorphizer::match_ev`), read off the pattern node
+/// (`tir::MatchGivens`).
+#[derive(Debug, Clone)]
+enum MatchEv {
+    /// A captured dictionary: `class` at the type `at`, held by the
+    /// pattern-bound variable `binder`.
+    Dict { class: String, at: Ty, binder: String },
+    /// A type equality the match proved, `lhs ~ image`, where the image
+    /// is not a closed type: `a ~ (b, b)` for `b` a rigid variable the
+    /// match introduced. Evidence held for a type built from `lhs` is the
+    /// evidence at that type built from `image` (`fold_match_eqs`).
+    Eq { image: Ty, lhs: Ty },
 }
 
 /// The transitive superclass closure of a constraint list — THE order every
@@ -165,12 +190,13 @@ fn superclass_closure(
 }
 
 pub struct Monomorphizer {
-    /// Constrained existential constructors by name (see `ExCtor`).
+    /// Constructors with a context by name (see `ExCtor`).
     ex_ctors: HashMap<String, ExCtor>,
-    /// Captured dictionaries in scope, innermost last: (class, skolem id)
-    /// -> the pattern-bound variable holding the dictionary (pushed by the
-    /// pattern rewrite for the clause/branch/binding it scopes over).
-    skolem_dicts: Vec<((String, u32), String)>,
+    /// What the enclosing pattern matches give, innermost last: the
+    /// captured dictionaries their constructors bind and the equalities
+    /// they proved (pushed by the pattern rewrite for the
+    /// clause/branch/binding it scopes over).
+    match_ev: Vec<MatchEv>,
     /// Counter for fresh dictionary binder names.
     ex_binder_counter: usize,
     /// Known polymorphic functions (name -> TFunction)
@@ -565,20 +591,26 @@ impl Monomorphizer {
             method_dict_constraints.insert(method.clone(), closed.into_iter().map(|(c, _)| c).collect());
         }
 
-        // Constrained existential constructors: the dictionaries each one
-        // captures — the superclass closure of its declared context.
+        // Constructors with a context: the dictionaries each one captures
+        // — the superclass closure of its declared context.
         let classes_ref = checker.get_classes();
         let mut ex_ctors: HashMap<String, ExCtor> = HashMap::new();
         for (cname, info) in checker.get_constructors() {
-            if info.existential_constraints.is_empty() {
+            if info.context.is_empty() {
                 continue;
             }
             let captures = superclass_closure(
                 classes_ref,
-                info.existential_constraints.iter().map(|c| (c.clone(), None)).collect(),
-            ).into_iter().map(|(c, _)| (c.class_name, c.type_var)).collect();
+                info.context.iter()
+                    .map(|(class, arg)| (
+                        TyConstraint { class_name: class.clone(), type_var: format!("{:?}", arg) },
+                        Some(arg.clone()),
+                    ))
+                    .collect(),
+            ).into_iter().filter_map(|(c, arg)| Some((c.class_name, arg?))).collect();
             ex_ctors.insert(cname.clone(), ExCtor {
                 field_types: info.field_types.clone(),
+                result_type: info.result_type.clone(),
                 captures,
             });
         }
@@ -646,7 +678,7 @@ impl Monomorphizer {
 
         Monomorphizer {
             ex_ctors,
-            skolem_dicts: Vec::new(),
+            match_ev: Vec::new(),
             ex_binder_counter: 0,
             poly_fns: HashMap::new(),
             builtins,
@@ -867,7 +899,11 @@ impl Monomorphizer {
                         }
                     }
                     TConFields::Named(fs) => {
-                        for (i, (cls, var)) in ex.captures.iter().enumerate() {
+                        for (i, (cls, arg)) in ex.captures.iter().enumerate() {
+                            let var = match arg {
+                                Ty::Var(v) => v.name.as_str(),
+                                _ => "at",
+                            };
                             let name = format!("__exdict_{}_{}_{}", cls, var, i);
                             fs.push(TRecordField { key: name.clone(), name, ty: Ty::Unit });
                         }
@@ -1319,6 +1355,18 @@ impl Monomorphizer {
         // lines up with the real representation instead of the un-reduced
         // `Rep T`.
         let binding = self.reduce_families(&binding).unwrap_or(binding);
+        // A binding only an equality of an enclosing match decides is
+        // dispatched at the type read back through it (`dispatch_type`):
+        // the whole use is, so that an instance method is specialized at
+        // that type too.
+        if let Some(folded) = self.dispatch_type(&class, &binding, ev) {
+            let folded_use = self.fold_match_eqs(use_ty);
+            if self.class_var_binding(method, &folded_use)
+                .map(|b| self.reduce_families(&b).unwrap_or(b)) == Some(folded)
+            {
+                return self.dispatch_method(method, &folded_use, ev);
+            }
+        }
         if !self.needs_evidence(&class, &binding) {
             let reduced_use_ty = self.reduce_families(use_ty).unwrap_or_else(|| use_ty.clone());
             return match self.resolve_at_type(method, &binding, &reduced_use_ty) {
@@ -1411,7 +1459,14 @@ impl Monomorphizer {
     /// for every argument that is not ground.
     fn needs_evidence(&self, class: &str, ty: &Ty) -> bool {
         if ty.free_vars().is_empty() && !Self::contains_skolem(ty) {
-            return false;
+            // A closed type's evidence is its instance — except where it
+            // has none and a matched constructor's context states the
+            // constraint all the same (`W :: Show Blob => Int -> W`: a
+            // constructor nothing can apply, whose alternative still
+            // compiles, from the dictionary the value would carry).
+            return !self.match_ev.is_empty()
+                && !self.closed_has_instance(class, ty)
+                && self.match_dict_for(class, ty).is_some();
         }
         match ty {
             Ty::Var(_) | Ty::Skolem(..) => true,
@@ -1451,10 +1506,24 @@ impl Monomorphizer {
     /// shape of Eq/Ord/Show needs its elements', and a parameterized
     /// instance needs what its context demands of the bound arguments.
     fn dict_evidence_for(&self, class: &str, ty: &Ty, ev: &DictEnv) -> bool {
+        self.dict_evidence_at(class, ty, ev) || self.dispatch_type(class, ty, ev)
+            .is_some_and(|folded| self.dict_evidence_at(class, &folded, ev))
+    }
+
+    /// `dict_evidence_for` at the type as written, every part of it:
+    /// `dispatch_type` reads the type through the enclosing matches'
+    /// equalities when this says no.
+    fn dict_evidence_at(&self, class: &str, ty: &Ty, ev: &DictEnv) -> bool {
+        // A dictionary a matched constructor captured for exactly this
+        // type (`match_dict_for`): a type variable, a rigid type, a type
+        // built over them.
+        if self.match_dict_for(class, ty).is_some() {
+            return true;
+        }
         match ty {
             Ty::Var(v) => ev.env.contains_key(&(class.to_string(), v.name.clone()))
                 || ev.class_to_dict.contains_key(class),
-            Ty::Skolem(_, id) => self.skolem_dict_for(class, *id).is_some(),
+            Ty::Skolem(..) => false,
             _ if ty.free_vars().is_empty() && !Self::contains_skolem(ty) => true,
             _ => {
                 // A compound binding (`Rep a`) that IS one of the enclosing
@@ -1466,7 +1535,7 @@ impl Monomorphizer {
                 if Self::is_structural_class(class)
                     && let Some((_, elems)) = Self::structural_shape(ty)
                 {
-                    return elems.iter().all(|e| self.dict_evidence_for(class, e, ev));
+                    return elems.iter().all(|e| self.dict_evidence_at(class, e, ev));
                 }
                 let Some(head) = InstHead::of(ty) else { return false };
                 let Some(inst) = self.instances.get(&(class.to_string(), head)) else {
@@ -1477,10 +1546,10 @@ impl Monomorphizer {
                         let mut bind: HashMap<String, Ty> = HashMap::new();
                         self.collect_subst_by_name(&inst.target_type, ty, &mut bind);
                         ctx.iter().all(|c| match bind.get(&c.type_var) {
-                            Some(sub) => self.dict_evidence_for(&c.class_name, sub, ev),
+                            Some(sub) => self.dict_evidence_at(&c.class_name, sub, ev),
                             None => false,
                         }) && inst.applied.iter()
-                            .all(|(c, arg)| self.dict_evidence_for(c, &arg.subst_names(&bind), ev))
+                            .all(|(c, arg)| self.dict_evidence_at(c, &arg.subst_names(&bind), ev))
                     }
                     // A builtin instance registered without a context: its
                     // head-keyed static dictionary.
@@ -2096,6 +2165,17 @@ impl Monomorphizer {
             Ty::Arrow(a, b, _) | Ty::App(a, b) => Self::contains_skolem(a) || Self::contains_skolem(b),
             Ty::List(a) | Ty::IO(a) | Ty::LuaIO(_, a) | Ty::Forall(_, a) => Self::contains_skolem(a),
             Ty::Tuple(elems) => elems.iter().any(Self::contains_skolem),
+        }
+    }
+
+    /// Does the type contain a function type anywhere?
+    fn contains_arrow(ty: &Ty) -> bool {
+        match ty {
+            Ty::Arrow(..) => true,
+            Ty::Con(_) | Ty::Var(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => false,
+            Ty::App(a, b) => Self::contains_arrow(a) || Self::contains_arrow(b),
+            Ty::List(a) | Ty::IO(a) | Ty::LuaIO(_, a) | Ty::Forall(_, a) => Self::contains_arrow(a),
+            Ty::Tuple(elems) => elems.iter().any(Self::contains_arrow),
         }
     }
 
@@ -2768,6 +2848,11 @@ impl Monomorphizer {
             .map(|(base, _)| base.clone())
             .unwrap_or_else(|| func.name.clone());
         let multi_clause = func.clauses.len() > 1;
+        // What the pattern matches around the USE that demanded this body
+        // give (`match_ev`) is that use's: a body is walked under what its
+        // own matches give and nothing else. (A copy is generated from
+        // inside the walk of the expression that first needs it.)
+        let outer_match_ev = std::mem::take(&mut self.match_ev);
         // An instance method reports as the instance the user wrote (or the
         // deriving clause that generated it) — never its internal mangled
         // name, which appears nowhere in the source.
@@ -2801,6 +2886,7 @@ impl Monomorphizer {
                 result
             })
             .collect();
+        self.match_ev = outer_match_ev;
         func
     }
 
@@ -3097,9 +3183,14 @@ impl Monomorphizer {
     }
 
     fn mono_expr_node_at(&mut self, expr: TExpr) -> TExpr {
-        let ty = expr.ty.clone();
+        let mut ty = expr.ty.clone();
         let kind = match expr.kind {
             TExprKind::Var(ref name) => {
+                // A use only an equality of an enclosing match decides is
+                // made at the type read back through it.
+                if let Some(folded) = self.use_type_under_match_eqs(name, &ty, &DictEnv::default()) {
+                    ty = folded;
+                }
                 // 1. Typeclass method dispatch, driven by the instantiated
                 // method type the typechecker recorded on this node.
                 // Skip if the name is a locally-bound variable (parameter, let,
@@ -3121,7 +3212,7 @@ impl Monomorphizer {
                 // existential type: no specialization can be compiled for a
                 // skolem, so the use takes dictionary passing with the
                 // captured dictionaries (eta-expanded over its parameters).
-                if self.ex_dict_call_wanted(name, &ty) {
+                if self.ex_dict_call_wanted(name, &ty) || self.match_dict_call_wanted(name, &ty) {
                     let name = name.clone();
                     self.dict_passing_fns.insert(name.clone());
                     return self.dictify_use(&name, Vec::new(), ty);
@@ -3295,8 +3386,13 @@ impl Monomorphizer {
                 // existential type: dictionary passing with the captured
                 // dictionaries (a specialization cannot be compiled for a
                 // skolem — its body would have nothing to dispatch on).
+                // (A use the head's own node will route — one whose
+                // function type is over a skolem with captured
+                // dictionaries — is left to it, as it always was.)
                 if let Some(call_name) = Self::app_head_name(&whole)
-                    && self.ex_dict_call_wanted(&call_name, &ty)
+                    && (self.ex_dict_call_wanted(&call_name, &ty)
+                        || (!self.ex_dict_call_wanted(&call_name, &Self::app_head(&whole).ty)
+                            && self.match_dict_call_wanted(&call_name, &Self::app_head(&whole).ty)))
                 {
                     let n_args = Self::app_chain_len(&whole);
                     if self.dictify_feasible(&call_name, n_args, &ty) {
@@ -3312,10 +3408,14 @@ impl Monomorphizer {
                 // type is the full instantiated method type, which determines
                 // the class-variable binding regardless of where the class
                 // variable sits (argument, result, nested, higher-kinded).
-                TExprKind::App(
-                    Box::new(self.mono_expr(*func)),
-                    Box::new(self.mono_expr(*arg)),
-                )
+                let func = self.mono_expr(*func);
+                let mut arg = self.mono_expr(*arg);
+                // The argument of a use an equality of an enclosing match
+                // moved to another type is cast to it.
+                if self.match_eqs_in_scope() && let Ty::Arrow(param, _, _) = &func.ty {
+                    self.cast_under_match_eqs(&mut arg, param);
+                }
+                TExprKind::App(Box::new(func), Box::new(arg))
             }
             // A constrained-existential constructor used UNSATURATED (`map
             // MkBox xs`, `MkBox . f`): eta-expand over its declared fields so
@@ -3338,6 +3438,9 @@ impl Monomorphizer {
             // itself keeps the node.
             TExprKind::OpFunc(ref op) => {
                 let op = op.clone();
+                if let Some(folded) = self.use_type_under_match_eqs(&op, &ty, &DictEnv::default()) {
+                    ty = folded;
+                }
                 match self.opfunc_value(&op, &ty, &DictEnv::default(), true) {
                     OpFuncValue::Resolved(e) => return e,
                     OpFuncValue::Lowered => TExprKind::OpFunc(op),
@@ -3346,7 +3449,22 @@ impl Monomorphizer {
                     }
                 }
             }
-            TExprKind::InfixApp { op, lhs, rhs } => {
+            TExprKind::InfixApp { op, mut lhs, mut rhs } => {
+                // An operator only an equality of an enclosing match
+                // decides: its operands are cast to the type it is used
+                // at (`use_type_under_match_eqs`), and the result with
+                // them. `f $ x` hands `x` to `f` as an application does.
+                if self.match_eqs_in_scope() {
+                    let op_ty = Ty::fun(&[lhs.ty.clone(), rhs.ty.clone()], ty.clone());
+                    if let Some(folded) = self.use_type_under_match_eqs(&op, &op_ty, &DictEnv::default())
+                        && let Ty::Arrow(l, rest, _) = &folded
+                        && let Ty::Arrow(r, res, _) = rest.as_ref()
+                    {
+                        self.cast_under_match_eqs(&mut lhs, l);
+                        self.cast_under_match_eqs(&mut rhs, r);
+                        ty = (**res).clone();
+                    }
+                }
                 // Typeclass method dispatch on infix operators. The TIR drops
                 // the operator's own instantiated type, but it is exactly
                 // `lhs.ty -> rhs.ty -> result_ty` — reconstruct it and
@@ -3398,11 +3516,12 @@ impl Monomorphizer {
                     };
                     return self.mono_expr(app);
                 }
-                TExprKind::InfixApp {
-                    op,
-                    lhs: Box::new(self.mono_expr(*lhs)),
-                    rhs: Box::new(self.mono_expr(*rhs)),
+                let lhs = self.mono_expr(*lhs);
+                let mut rhs = self.mono_expr(*rhs);
+                if op == "$" && let Ty::Arrow(param, _, _) = &lhs.ty {
+                    self.cast_under_match_eqs(&mut rhs, param);
                 }
+                TExprKind::InfixApp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }
             }
             TExprKind::Negate(inner) => {
                 // Prefix minus is the `negate` method at `t -> t`: Int and
@@ -5661,6 +5780,24 @@ impl Monomorphizer {
         ev: &DictEnv,
     ) -> TExprKind {
         let binding = self.class_var_binding(method, use_ty);
+        if let Some(b) = &binding
+            && let Some(folded) = self.dispatch_type(class_name, b, ev)
+        {
+            let folded_use = self.fold_match_eqs(use_ty);
+            if self.class_var_binding(method, &folded_use) == Some(folded) {
+                return self.dict_method_use(class_name, method, &folded_use, ev);
+            }
+        }
+        // A dictionary a matched constructor captured for exactly the
+        // bound type: the binder's method. Read through DictMethod on the
+        // binder (a lazily-bound pattern variable, forced at the read),
+        // not DictAccess (a raw parameter index).
+        let captured = binding.as_ref().and_then(|b| match b {
+            // The body's own parameter for a variable comes first, as it
+            // always did.
+            Ty::Var(v) if ev.env.contains_key(&(class_name.to_string(), v.name.clone())) => None,
+            _ => self.match_dict_for(class_name, b),
+        });
         // The field read: the method's own, or — at a use that binds one
         // of the method's type variables to a function type where an
         // implementation can tell — the field of that arrow shape.
@@ -5670,6 +5807,11 @@ impl Monomorphizer {
         };
         let method_field = field.as_str();
         let access = match binding {
+            _ if captured.is_some() => TExprKind::DictMethod {
+                dict: Box::new(TExpr::new(TExprKind::Var(captured.unwrap()), Ty::Unit)),
+                method_name: method_field.to_string(),
+                nullary,
+            },
             Some(Ty::Var(v)) => {
                 let param = ev.env
                     .get(&(class_name.to_string(), v.name.clone()))
@@ -5684,18 +5826,9 @@ impl Monomorphizer {
                     None => TExprKind::Var(method.to_string()),
                 }
             }
-            // An existential skolem: the dictionary the enclosing
-            // constructor match bound. Read through DictMethod on the
-            // binder (a lazily-bound pattern variable, forced at the read),
-            // not DictAccess (a raw parameter index).
-            Some(Ty::Skolem(_, id)) => match self.skolem_dict_for(class_name, id) {
-                Some(binder) => TExprKind::DictMethod {
-                    dict: Box::new(TExpr::new(TExprKind::Var(binder), Ty::Unit)),
-                    method_name: method_field.to_string(),
-                    nullary,
-                },
-                None => TExprKind::Var(method.to_string()),
-            },
+            // A rigid type no matched constructor captured this class
+            // for: nothing to read.
+            Some(Ty::Skolem(..)) => TExprKind::Var(method.to_string()),
             Some(bound) => {
                 // A compound binding (`Rep a`) that IS one of this function's
                 // constraints (`GEncode (Rep a)`) takes the dictionary PARAMETER
@@ -6054,23 +6187,30 @@ impl Monomorphizer {
         if let Some(reduced) = self.reduce_families(ty) {
             return self.build_dict_expr(class_name, &reduced, ev);
         }
-        if let Ty::Var(v) = ty {
-            if let Some(p) = ev.env
-                .get(&(class_name.to_string(), v.name.clone()))
-                .or_else(|| ev.class_to_dict.get(class_name))
-            {
+        // A type only an equality of an enclosing match gives evidence
+        // for: the dictionary at the type read back through it
+        // (`dispatch_type`).
+        if let Some(folded) = self.dispatch_type(class_name, ty, ev) {
+            return self.build_dict_expr(class_name, &folded, ev);
+        }
+        if let Ty::Var(v) = ty
+            && let Some(p) = ev.env.get(&(class_name.to_string(), v.name.clone()))
+        {
+            return TExpr::new(TExprKind::Var(p.clone()), Ty::Unit);
+        }
+        // A dictionary a matched constructor captured for exactly this
+        // type — an existential's hidden type, a type variable of this
+        // body, a type over them: the binder IS the dictionary. (Without
+        // one — a rank-2 skolem, or a class the constructor's context
+        // does not guarantee — fall through, as before.)
+        if let Some(binder) = self.match_dict_for(class_name, ty) {
+            return TExpr::new(TExprKind::Var(binder), Ty::Unit);
+        }
+        if let Ty::Var(_) = ty {
+            if let Some(p) = ev.class_to_dict.get(class_name) {
                 return TExpr::new(TExprKind::Var(p.clone()), Ty::Unit);
             }
             return TExpr::new(TExprKind::Lit(TLiteral::Unit), Ty::Unit);
-        }
-        // An existential skolem with a captured dictionary in scope: the
-        // binder IS the dictionary. (Without one — a rank-2 skolem, or a
-        // class the constructor's context does not guarantee — fall
-        // through to the static path, as before.)
-        if let Ty::Skolem(_, id) = ty
-            && let Some(binder) = self.skolem_dict_for(class_name, *id)
-        {
-            return TExpr::new(TExprKind::Var(binder), Ty::Unit);
         }
         // A ground type needs no evidence from this scope, so its
         // dictionary is decided once the fixpoint is final — not here,
@@ -7372,27 +7512,45 @@ impl Monomorphizer {
     }
 }
 
-// ---- Constrained existentials: dictionary capture (see `ExCtor`) ----
+// ---- Constructor contexts: dictionary capture (see `ExCtor`) ----
 impl Monomorphizer {
-    /// Push captured-dictionary bindings for the duration of `f`.
+    /// Push what a pattern match gives for the duration of `f`.
     fn with_ex_scope<T>(
         &mut self,
-        caps: Vec<((String, u32), String)>,
+        caps: Vec<MatchEv>,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let mark = self.skolem_dicts.len();
-        self.skolem_dicts.extend(caps);
+        let mark = self.match_ev.len();
+        self.match_ev.extend(caps);
         let out = f(self);
-        self.skolem_dicts.truncate(mark);
+        self.match_ev.truncate(mark);
         out
     }
 
-    /// The binder holding the captured `class` dictionary for skolem `id`,
-    /// innermost binding first.
-    fn skolem_dict_for(&self, class: &str, id: u32) -> Option<String> {
-        self.skolem_dicts.iter().rev()
-            .find(|((c, i), _)| c == class && *i == id)
-            .map(|(_, b)| b.clone())
+    /// Is there an instance of `class` to read off the closed type `ty`
+    /// — one registered for its head, or the structural one of a list,
+    /// tuple or `Maybe`?
+    fn closed_has_instance(&self, class: &str, ty: &Ty) -> bool {
+        InstHead::of(ty).is_some_and(|h| self.instances.contains_key(&(class.to_string(), h)))
+            || (Self::is_structural_class(class) && Self::structural_shape(ty).is_some())
+    }
+
+    /// The binder holding a captured `class` dictionary at exactly the
+    /// type `ty`, innermost binding first — for a type no instance can be
+    /// read off: a closed type's dictionary is its instance's, whatever a
+    /// match captured for it (the two are the same dictionary in a
+    /// coherent program, and the instance is the one that is specialized).
+    fn match_dict_for(&self, class: &str, ty: &Ty) -> Option<String> {
+        if self.match_ev.is_empty()
+            || (ty.free_vars().is_empty() && !Self::contains_skolem(ty)
+                && self.closed_has_instance(class, ty))
+        {
+            return None;
+        }
+        self.match_ev.iter().rev().find_map(|ev| match ev {
+            MatchEv::Dict { class: c, at, binder } if c == class && at == ty => Some(binder.clone()),
+            _ => None,
+        })
     }
 
     /// Does every skolem in `ty` have SOME captured dictionary in scope?
@@ -7403,7 +7561,8 @@ impl Monomorphizer {
         let mut ids = Vec::new();
         Self::collect_skolem_ids(ty, &mut ids);
         !ids.is_empty()
-            && ids.iter().all(|id| self.skolem_dicts.iter().any(|((_, i), _)| i == id))
+            && ids.iter().all(|id| self.match_ev.iter().any(|ev| matches!(ev,
+                MatchEv::Dict { at: Ty::Skolem(_, i), .. } if i == id)))
     }
 
     fn collect_skolem_ids(ty: &Ty, out: &mut Vec<u32>) {
@@ -7419,64 +7578,202 @@ impl Monomorphizer {
         }
     }
 
+    /// `ty` with every image of an equality in scope replaced by the
+    /// equality's left side (`MatchEv::Eq`), innermost match first: under
+    /// `a ~ (b, b)`, `[(b, b)]` is `[a]`.
+    fn fold_match_eqs(&self, ty: &Ty) -> Ty {
+        fn replace(ty: &Ty, image: &Ty, lhs: &Ty) -> Ty {
+            if ty == image {
+                return lhs.clone();
+            }
+            match ty {
+                Ty::Con(_) | Ty::Var(_) | Ty::Unit | Ty::Promoted(_) | Ty::Skolem(..) => ty.clone(),
+                Ty::Arrow(a, b, m) =>
+                    Ty::Arrow(Box::new(replace(a, image, lhs)), Box::new(replace(b, image, lhs)), *m),
+                Ty::App(a, b) => Ty::app(replace(a, image, lhs), replace(b, image, lhs)),
+                Ty::List(a) => Ty::list(replace(a, image, lhs)),
+                Ty::IO(a) => Ty::io(replace(a, image, lhs)),
+                Ty::LuaIO(st, a) => Ty::lua_io(st.clone(), replace(a, image, lhs)),
+                Ty::Forall(v, a) => Ty::Forall(v.clone(), Box::new(replace(a, image, lhs))),
+                Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| replace(e, image, lhs)).collect()),
+            }
+        }
+        let mut out = ty.clone();
+        for ev in self.match_ev.iter().rev() {
+            if let MatchEv::Eq { image, lhs } = ev {
+                out = replace(&out, image, lhs);
+            }
+        }
+        out
+    }
+
+    /// Is some equality of an enclosing match in scope (`MatchEv::Eq`)?
+    fn match_eqs_in_scope(&self) -> bool {
+        self.match_ev.iter().any(|ev| matches!(ev, MatchEv::Eq { .. }))
+    }
+
+    /// Does a `class` constraint at `ty` need no evidence, or have it?
+    fn evidence_ok(&self, class: &str, ty: &Ty, ev: &DictEnv) -> bool {
+        !self.needs_evidence(class, ty) || self.dict_evidence_at(class, ty, ev)
+    }
+
+    /// The type a `class` constraint at `ty` is DISPATCHED at: `ty`
+    /// itself wherever that decides it — a closed type's instance, a
+    /// dictionary in scope for it — and otherwise `ty` read back through
+    /// the equalities of the enclosing matches, when that does. Inside a
+    /// match that proved `a ~ (b, b)`, a `Show (b, b)` the checker solved
+    /// from the given `Show a` has its evidence where `Show a` has it:
+    /// the instance at `(Int, Int)` in a copy where `a` is that type, the
+    /// dictionary parameter of a dictionary-passing body, a dictionary a
+    /// constructor captured for `a` (GHC casts the given's dictionary
+    /// along the equality; the fold is that cast, done on the type).
+    fn dispatch_type(&self, class: &str, ty: &Ty, ev: &DictEnv) -> Option<Ty> {
+        if !self.match_eqs_in_scope() || self.evidence_ok(class, ty, ev) {
+            return None;
+        }
+        let folded = self.fold_match_eqs(ty);
+        (folded != *ty).then_some(folded)
+    }
+
+    /// The type the use of `name` at `ty` is made at, where that is not
+    /// `ty`: a class method whose binding, or a constrained function
+    /// whose constraints, only an equality of an enclosing match decides
+    /// (`dispatch_type`) is used at the type read back through the
+    /// equalities. The node carries that type from here on, so every
+    /// later decision about it is made at it.
+    fn use_type_under_match_eqs(&self, name: &str, ty: &Ty, ev: &DictEnv) -> Option<Ty> {
+        if !self.match_eqs_in_scope() || self.locals.contains(name) {
+            return None;
+        }
+        let undecided = if let Some(class) = self.method_to_class.get(name) {
+            self.class_var_binding(name, ty)
+                .map(|b| self.reduce_families(&b).unwrap_or(b))
+                .is_some_and(|b| !self.evidence_ok(class, &b, ev))
+        } else if self.fn_constraints.get(name).is_some_and(|c| !c.is_empty()) {
+            self.constraints_at_use(name, ty).iter()
+                .any(|(class, at)| !self.evidence_ok(class, at, ev))
+        } else {
+            false
+        };
+        if !undecided {
+            return None;
+        }
+        let folded = self.fold_match_eqs(ty);
+        (folded != *ty).then_some(folded)
+    }
+
+    /// GHC's cast of an argument along an equality of the enclosing
+    /// matches: `e`, of a type built from an equality's image, is handed
+    /// to something that takes the type read back through the equality
+    /// (`want`) — the operand of a use `use_type_under_match_eqs` moved.
+    /// The value is the same; the node says the type it is used at.
+    fn cast_under_match_eqs(&self, e: &mut TExpr, want: &Ty) {
+        if e.ty != *want && self.fold_match_eqs(&e.ty) == *want {
+            e.ty = want.clone();
+        }
+    }
+
     fn ex_rewrite_patterns(
         &mut self,
         pats: Vec<TPattern>,
-        caps: &mut Vec<((String, u32), String)>,
+        caps: &mut Vec<MatchEv>,
     ) -> Vec<TPattern> {
         pats.into_iter().map(|p| self.ex_rewrite_pattern(p, caps)).collect()
     }
 
-    /// Give every constrained-existential constructor pattern its hidden
-    /// dictionary binders (trailing, one per capture) and record which
-    /// (class, skolem) each binder answers for. The skolem is the one the
-    /// checker minted for THIS pattern's own existential variable, read off
-    /// the pattern node (`TPattern::Constructor::skolems`): a capture
-    /// `(Eq, a)` binds to this constructor's `a`, never to a same-named
-    /// `a` of an existential pattern nested in one of its fields. The
-    /// mapping does not depend on what the fields bind, so a field that
-    /// binds nothing at the hidden type (a wildcard) maps like any other.
+    /// Read what a pattern gives off its constructor nodes
+    /// (`tir::MatchGivens`) into `caps`, for the caller to scope over the
+    /// expressions the pattern guards: the equalities each match proved,
+    /// and — giving every pattern of a constructor with a context its
+    /// hidden dictionary binders (trailing, one per capture) — which
+    /// constraint each binder answers for. The constraint is the capture's
+    /// at the types THIS match gives the constructor's variables, read off
+    /// the pattern node: a capture `(Eq, a)` binds to this constructor's
+    /// `a` — the rigid skolem of an existential variable, the type a
+    /// result-type variable has here — never to a same-named `a` of a
+    /// pattern nested in one of its fields. The mapping does not depend
+    /// on what the fields bind, so a field that binds nothing at the
+    /// type (a wildcard) maps like any other.
     fn ex_rewrite_pattern(
         &mut self,
         pat: TPattern,
-        caps: &mut Vec<((String, u32), String)>,
+        caps: &mut Vec<MatchEv>,
     ) -> TPattern {
         match pat {
-            TPattern::Constructor { name, args, skolems } => {
+            TPattern::Constructor { name, args, givens } => {
+                // The equalities whose image is not a closed type: the
+                // others are fully read into the alternative's types by
+                // the checker, and say nothing more. An image with a
+                // function type in it is left out as well: no class has
+                // an instance at a function type, so no constraint a
+                // program can satisfy is solved through such an
+                // equality, and reading a type back through it would
+                // hide arrows the calling convention counts.
+                // (And an equality whose left side occurs in its own
+                // image is none: a copy of a function at the rigid
+                // variable one of its own patterns mints — `ev x` under
+                // `P x y`, at the `b` of `P` — substitutes that variable
+                // for the index, and the pattern's `b` in such a copy is
+                // another match's.)
+                let occurs = |lhs: &Ty, image: &Ty| match lhs {
+                    Ty::Skolem(_, id) => {
+                        let mut ids = Vec::new();
+                        Self::collect_skolem_ids(image, &mut ids);
+                        ids.contains(id)
+                    }
+                    Ty::Var(v) => image.free_vars().contains(v),
+                    _ => false,
+                };
+                let mut own: Vec<MatchEv> = givens.eqs.iter()
+                    .filter(|(lhs, image)| lhs != image
+                        && (!image.free_vars().is_empty() || Self::contains_skolem(image))
+                        && !Self::contains_arrow(image)
+                        && !occurs(lhs, image))
+                    .map(|(lhs, image)| MatchEv::Eq { image: image.clone(), lhs: lhs.clone() })
+                    .collect();
                 let Some(ex) = self.ex_ctors.get(&name).cloned() else {
-                    let args = args.into_iter().map(|a| self.ex_rewrite_pattern(a, caps)).collect();
-                    return TPattern::Constructor { name, args, skolems };
+                    let args = self.with_ex_scope(own.clone(), |m| {
+                        args.into_iter().map(|a| m.ex_rewrite_pattern(a, caps)).collect()
+                    });
+                    caps.extend(own);
+                    return TPattern::Constructor { name, args, givens };
                 };
                 let n = ex.field_types.len();
-                let own_skolem = |var: &str| skolems.iter().find(|(v, _)| v == var).map(|(_, id)| *id);
+                let bind: HashMap<String, Ty> = givens.vars.iter().cloned().collect();
+                // A capture's constraint at this match; `None` for a
+                // pattern the compiler wrote (it records no types and
+                // reads no dictionary).
+                let at_match = |arg: &Ty| -> Option<Ty> {
+                    arg.free_vars().iter().all(|v| bind.contains_key(&v.name))
+                        .then(|| arg.subst_names(&bind))
+                };
                 // A pattern the main walk already extended (the dictionary
                 // rewrite passes revisit finished TIR) keeps its binders
-                // and hands back the same (class, skolem) -> binder
-                // mapping, so the captured dictionaries are in scope for
-                // the rewrite exactly as they were for the main walk.
+                // and hands back the same constraint -> binder mapping, so
+                // the captured dictionaries are in scope for the rewrite
+                // exactly as they were for the main walk.
                 let mut args = args;
-                let mut own: Vec<((String, u32), String)> = Vec::new();
                 if args.len() == n + ex.captures.len() {
-                    for (i, (cls, var)) in ex.captures.iter().enumerate() {
+                    for (i, (cls, arg)) in ex.captures.iter().enumerate() {
                         if let TPattern::Var(binder, _) = &args[n + i]
-                            && let Some(id) = own_skolem(var)
+                            && let Some(at) = at_match(arg)
                         {
-                            own.push(((cls.clone(), id), binder.clone()));
+                            own.push(MatchEv::Dict { class: cls.clone(), at, binder: binder.clone() });
                         }
                     }
                 } else if args.len() == n {
                     // A pattern at the DECLARED arity gets its binders.
-                    for (i, (cls, var)) in ex.captures.iter().enumerate() {
+                    for (i, (cls, arg)) in ex.captures.iter().enumerate() {
                         let binder = format!("__exd{}_{}", self.ex_binder_counter, i);
-                        if let Some(id) = own_skolem(var) {
-                            own.push(((cls.clone(), id), binder.clone()));
+                        if let Some(at) = at_match(arg) {
+                            own.push(MatchEv::Dict { class: cls.clone(), at, binder: binder.clone() });
                         }
                         args.push(TPattern::Var(binder, Ty::Unit));
                     }
                     self.ex_binder_counter += 1;
                 } else {
                     let args = args.into_iter().map(|a| self.ex_rewrite_pattern(a, caps)).collect();
-                    return TPattern::Constructor { name, args, skolems };
+                    return TPattern::Constructor { name, args, givens };
                 };
                 // The fields are rewritten UNDER this pattern's own captured
                 // dictionaries: a literal pattern in a field at the hidden
@@ -7489,7 +7786,7 @@ impl Monomorphizer {
                     args.into_iter().map(|a| m.ex_rewrite_pattern(a, caps)).collect()
                 });
                 caps.extend(own);
-                TPattern::Constructor { name, args, skolems }
+                TPattern::Constructor { name, args, givens }
             }
             TPattern::Paren(inner) => TPattern::Paren(Box::new(self.ex_rewrite_pattern(*inner, caps))),
             TPattern::As(n, inner) => TPattern::As(n, Box::new(self.ex_rewrite_pattern(*inner, caps))),
@@ -7606,17 +7903,22 @@ impl Monomorphizer {
         (Self::app_chain_len(expr) == n && Self::spine_arrow_count(&head.ty) == n).then(|| name.clone())
     }
 
-    /// The dictionary arguments a pack of `ex_name` needs, from the ARGUMENT
-    /// types: each field type (over the existential variables) is matched
-    /// against the argument's type to bind the variables, then a dictionary
-    /// is built per capture. `None` when some binding is a still-free type
-    /// variable with no dictionary parameter for it (the first pass over a
-    /// body that later goes dictionary-form: that pass packs it) or a
-    /// skolem without a captured dictionary.
+    /// The dictionary arguments an application of `ex_name` needs: the
+    /// constructor's variables are bound by matching each field type
+    /// against the argument's type and the declared result type against
+    /// the application's (a constraint may be about a variable only the
+    /// result mentions — `Ev :: Applicative f => Ev f`), then a
+    /// dictionary is built per capture at its argument under that
+    /// binding. `None` when some constraint is at a type that still needs
+    /// evidence this scope does not hold — a free type variable with no
+    /// dictionary parameter for it (the first pass over a body that later
+    /// goes dictionary-form: that pass packs it), a skolem without a
+    /// captured dictionary.
     fn ex_pack_dicts(
         &mut self,
         ex_name: &str,
         arg_tys: &[Ty],
+        result_ty: &Ty,
         ev: &DictEnv,
     ) -> Option<Vec<TExpr>> {
         let ex = self.ex_ctors.get(ex_name)?.clone();
@@ -7624,9 +7926,13 @@ impl Monomorphizer {
         for (fty, aty) in ex.field_types.iter().zip(arg_tys) {
             self.collect_subst_by_name(fty, aty, &mut bind);
         }
+        self.collect_subst_by_name(&ex.result_type, result_ty, &mut bind);
         let mut dicts = Vec::with_capacity(ex.captures.len());
-        for (cls, var) in &ex.captures {
-            let bound = bind.get(var).cloned()?;
+        for (cls, arg) in &ex.captures {
+            if !arg.free_vars().iter().all(|v| bind.contains_key(&v.name)) {
+                return None;
+            }
+            let bound = arg.subst_names(&bind);
             if !self.dict_evidence_for(cls, &bound, ev) {
                 return None;
             }
@@ -7672,7 +7978,7 @@ impl Monomorphizer {
             tys.reverse();
             tys
         };
-        let dicts = self.ex_pack_dicts(&ex_name, &arg_tys, ev)?;
+        let dicts = self.ex_pack_dicts(&ex_name, &arg_tys, &ty, ev)?;
         let (head, args) = Self::split_app_chain(whole);
         let args: Vec<TExpr> = if mono_args {
             args.into_iter().map(|a| self.mono_expr(a)).collect()
@@ -7708,6 +8014,12 @@ impl Monomorphizer {
         if Self::spine_arrow_count(&ty) != n {
             return None;
         }
+        // A constructor without fields is its own saturated application:
+        // the value is the constructor applied to its dictionaries.
+        if n == 0 {
+            let whole = TExpr::new(TExprKind::Con(name.to_string()), ty);
+            return self.ex_pack_saturated(name.to_string(), whole, false, ev).map(|e| e.kind);
+        }
         let mut params: Vec<(String, Ty)> = Vec::with_capacity(n);
         let mut t = &ty;
         for i in 0..n {
@@ -7734,12 +8046,46 @@ impl Monomorphizer {
     /// dictionaries? Such a use cannot be specialized (nothing inside a
     /// copy at a skolem could dispatch) and takes dictionary passing.
     fn ex_dict_call_wanted(&self, name: &str, use_ty: &Ty) -> bool {
-        !self.skolem_dicts.is_empty()
+        !self.match_ev.is_empty()
             && !self.locals.contains(name)
             && self.poly_fns.contains_key(name)
             && self.fn_constraints.get(name).is_some_and(|c| !c.is_empty())
             && Self::contains_skolem(use_ty)
             && self.has_skolem_dicts(use_ty)
+    }
+
+    /// The constraints of the constrained function `name` at a use whose
+    /// instantiated function type is `fn_use_ty`: each (class, argument)
+    /// under the use's binding of the signature's variables.
+    fn constraints_at_use(&self, name: &str, fn_use_ty: &Ty) -> Vec<(String, Ty)> {
+        let Some(f) = self.poly_fns.get(name) else { return Vec::new() };
+        let Some(args) = self.fn_constraint_args.get(name) else { return Vec::new() };
+        let mut bind: HashMap<String, Ty> = HashMap::new();
+        let decl = self.blank_family_apps(&f.ty);
+        self.collect_subst_by_name(&decl, fn_use_ty, &mut bind);
+        args.iter().map(|(class, arg)| (class.clone(), arg.subst_names(&bind))).collect()
+    }
+
+    /// Is this a use of a constrained polymorphic function whose
+    /// constraints, at the use, are answered by what the enclosing
+    /// pattern matches give and by nothing else — a constraint at a type
+    /// variable or a rigid type that a matched constructor captured a
+    /// dictionary for (`go :: Ev f -> f Int; go Ev = twice (pure 1)` in
+    /// the shared form of `go`, `twice :: Applicative f => …`)? No copy
+    /// of the function can be compiled for such a type; the use takes
+    /// dictionary passing, with the captured dictionaries.
+    fn match_dict_call_wanted(&self, name: &str, fn_use_ty: &Ty) -> bool {
+        if !self.match_ev.iter().any(|ev| matches!(ev, MatchEv::Dict { .. }))
+            || self.locals.contains(name)
+            || !self.poly_fns.contains_key(name)
+            || !self.fn_constraints.get(name).is_some_and(|c| !c.is_empty())
+        {
+            return false;
+        }
+        let none = DictEnv::default();
+        let at_use = self.constraints_at_use(name, fn_use_ty);
+        at_use.iter().any(|(class, at)| self.needs_evidence(class, at))
+            && at_use.iter().all(|(class, at)| self.evidence_ok(class, at, &none))
     }
 
 }

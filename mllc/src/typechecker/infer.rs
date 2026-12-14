@@ -331,6 +331,10 @@ impl Checker {
         self.wanted.clear();
         self.wanted_eqs = std::rc::Rc::new(Vec::new());
         self.eq_givens.clear();
+        self.class_givens.clear();
+        self.pat_givens.clear();
+        self.region = None;
+        self.refined_in_fn = false;
         self.eq_site = None;
         self.expr_at = None;
         self.empty_cases.clear();
@@ -691,6 +695,13 @@ impl Checker {
         let tclauses: Vec<TClause> = tclauses.into_iter()
             .map(|c| {
                 let mut c = c.apply_subst(&overall_subst);
+                // Every type a GADT match guards reads through the
+                // match's equalities, whenever it was determined
+                // (`TClause::read_through_match_eqs`) — while the refined
+                // variables are still the skolems the equalities name.
+                if self.refined_in_fn {
+                    c.read_through_match_eqs();
+                }
                 if !demote.is_empty() { c.demote_skolems(&demote); }
                 // The typed tree leaves the checker in type-family normal
                 // form: see `TClause::normalize_types`.
@@ -894,8 +905,11 @@ impl Checker {
                 );
             }
         }
-        for (class, cty, use_span) in std::mem::take(&mut self.wanted) {
-            let rty = cty.apply_subst(&overall_subst).demote_skolems(&demote);
+        for Wanted { class, ty: cty, span: use_span, givens } in std::mem::take(&mut self.wanted) {
+            // The constraint at its final type, as the matches it stands
+            // in read it, with what they give it in force for the
+            // judgement below (`judge_under`).
+            let rty = self.judge_under(&cty, givens.as_deref(), overall_subst, demote, renames);
             // The statement the constraint arose in, when one is known; the
             // binding's own span otherwise (a clause head, a signature).
             let span = use_span.unwrap_or(span);
@@ -909,6 +923,8 @@ impl Checker {
                 // hides that the real gap is 'Show Blob'.
                 let ctx_note = self.context_failure_note(&class, &rty);
                 let fail_note = monad_fail_note(&class);
+                let from_match = self.match_given_note(
+                    &class, &format!("{} {}", class, paren_ty(&rty)));
                 self.push_error_span(
                     DiagnosticKind::NoInstance { class, ty: rty },
                     self.def_context(name),
@@ -917,6 +933,7 @@ impl Checker {
                 if let Some(diag) = self.errors.last_mut() {
                     diag.notes.extend(ctx_note);
                     diag.notes.extend(fail_note);
+                    diag.notes.extend(from_match);
                 }
             } else if {
                 // The variables the constraint still asks something of once
@@ -1013,11 +1030,13 @@ impl Checker {
                         self.def_context(name),
                         span,
                     );
-                    let from_context = self.given_context_note(
-                        &lc_shown.0, &format!("{} {}", lc_shown.0, paren_ty(&lc_shown.1)));
+                    let wanted_shown = format!("{} {}", lc_shown.0, paren_ty(&lc_shown.1));
+                    let from_context = self.given_context_note(&lc_shown.0, &wanted_shown);
+                    let from_match = self.match_given_note(&lc_shown.0, &wanted_shown);
                     if let Some(diag) = self.errors.last_mut() {
                         diag.notes.push(why);
                         diag.notes.extend(from_context);
+                        diag.notes.extend(from_match);
                         diag.notes.extend(remedy);
                     }
                 }
@@ -1076,6 +1095,8 @@ impl Checker {
                         }
                         let from_context = self.given_context_note(
                             &rc, &format!("{} {}", rc, shown.name));
+                        let from_match = self.match_given_note(
+                            &rc, &format!("{} {}", rc, shown.name));
                         self.push_error_span(
                             DiagnosticKind::MissingContextConstraint { class: rc, ty: Ty::Var(shown) },
                             self.def_context(name),
@@ -1085,11 +1106,14 @@ impl Checker {
                             diag.notes.extend(fail_note);
                             diag.notes.extend(lit_pat_note);
                             diag.notes.extend(from_context);
+                            diag.notes.extend(from_match);
                         }
                     }
                 }
             }
         }
+        self.local_givens.clear();
+        self.local_givens_shown.clear();
     }
 
     /// Haskell 2010 / GHC numeric defaulting for this binding.
@@ -1133,7 +1157,7 @@ impl Checker {
         }
         let mut mentioned: HashSet<TyVar> = HashSet::new();
         let mut kept: HashSet<TyVar> = HashSet::new();
-        for (class, cty, _) in &self.wanted {
+        for Wanted { class, ty: cty, .. } in &self.wanted {
             let rty = cty.apply_subst(subst);
             let fvs = rty.free_vars();
             if fvs.is_empty() { continue; }
@@ -1174,7 +1198,7 @@ impl Checker {
             full: Vec<(String, Ty)>,
         }
         let mut groups: HashMap<TyVar, VarInfo> = HashMap::new();
-        for (class, cty, _) in &self.wanted {
+        for Wanted { class, ty: cty, .. } in &self.wanted {
             let rty = cty.apply_subst(subst);
             let fvs = rty.free_vars();
             if fvs.is_empty() { continue; }
@@ -1307,6 +1331,7 @@ impl Checker {
         // GI` binds `x` at `a`, which the body then reads as Int through
         // the refined environment).
         let mut givens = SkolemMap::new();
+        let pat_mark = self.pat_givens.len();
 
         for pattern in &clause.patterns {
             match &remaining_ty {
@@ -1343,15 +1368,13 @@ impl Checker {
             local_env = local_env.refined(&givens);
         }
         let expected_ret = remaining_ty.apply_subst(&subst).demote_skolems(&givens);
-        // The refinements hold for everything the clause's right-hand side
-        // contains — its where-bindings, guards and body — and so for
-        // every equality that is deferred there (`WantedEq::givens`).
-        let outer_givens = self.eq_givens.clone();
-        Self::extend_givens(&mut self.eq_givens, givens.clone());
-        let r = self.check_clause_rhs(
-            clause, fun_ty, ctx, local_env, subst, expected_ret, tpatterns, skolems_before);
-        self.eq_givens = outer_givens;
-        r
+        // What the patterns give — the refinements, and the contexts of
+        // the constructors they match — holds for everything the clause's
+        // right-hand side contains, its where-bindings, guards and body:
+        // every class constraint raised there and every equality deferred
+        // there carries it (`Wanted::givens`, `WantedEq::givens`).
+        self.in_region(&givens, pat_mark, |ck| ck.check_clause_rhs(
+            clause, fun_ty, ctx, local_env, subst, expected_ret, tpatterns, skolems_before))
     }
 
     /// The right-hand side of one equation — where-bindings, guards, body
@@ -1615,11 +1638,14 @@ impl Checker {
         // skolems must not survive into the function's own type (checked
         // below, once that type is assembled).
         let where_skolems_before = self.pattern_skolems.len();
+        let pat_mark = self.pat_givens.len();
         for pat in &ld.patterns {
             let param_ty = self.fresh_var("_w");
             // On failure, record the error and continue with a wildcard
             // placeholder (see the recovery note in the doc comment).
-            // (No givens: a fresh parameter variable has no skolem to refine.)
+            // (No equalities: a fresh parameter variable has no skolem to
+            // refine. The contexts of the constructors matched are given
+            // to the body below.)
             let (tp, ps, _) = self.check_pattern(pat, &param_ty, env.to_mut()).unwrap_or_else(|e| {
                 let at = self.error_at(binding_span);
                 self.push_error_span(
@@ -1641,7 +1667,8 @@ impl Checker {
         // scheme).
         let errors_before = self.errors.len();
         let mark = self.pending_mark();
-        let (texpr, body_ty, bs) = match self.infer_expr(&ld.body, &env) {
+        let inferred = self.in_region(&SkolemMap::new(), pat_mark, |ck| ck.infer_expr(&ld.body, &env));
+        let (texpr, body_ty, bs) = match inferred {
             Ok(inferred) => inferred,
             Err(e) => {
                 let ty = self.recover(e, mark, Some(binding_span));
@@ -2042,16 +2069,21 @@ impl Checker {
         let mut params: Vec<(Ty, Mult)> = Vec::with_capacity(bind.patterns.len());
         let mut tpatterns = Vec::with_capacity(bind.patterns.len());
         let skolems_before = self.pattern_skolems.len();
+        let pat_mark = self.pat_givens.len();
         for pat in &bind.patterns {
             let param_ty = self.fresh_var("_lp");
-            // (No givens: a fresh parameter variable has no skolem to refine.)
+            // (No equalities: a fresh parameter variable has no skolem to
+            // refine. The contexts of the constructors matched are given
+            // to the body.)
             let (tp, ps, _) = self.check_pattern(pat, &param_ty, &mut local_env)?;
             s = s.compose(&ps);
             params.push((param_ty, self.fresh_mult()));
             tpatterns.push(tp);
         }
         let body_env = local_env.applied(&s);
-        let (te, body_ty, bs) = self.infer_expr(&bind.body, &body_env)?;
+        let (te, body_ty, bs) = self.in_region(&SkolemMap::new(), pat_mark, |ck| {
+            ck.infer_expr(&bind.body, &body_env)
+        })?;
         s = s.compose(&bs);
         let fn_ty = params.iter().rev().fold(body_ty.apply_subst(&s), |acc, (pt, m)| {
             Ty::arrow_m(pt.apply_subst(&s), acc, *m)
@@ -2212,7 +2244,7 @@ impl Checker {
                 name, sig.declared, var, name, name
             )));
         }
-        for (class, cty, _) in &self.wanted {
+        for Wanted { class, ty: cty, .. } in &self.wanted {
             let t = cty.apply_subst(&probe);
             if let Some(var) = local_skolem(&t) {
                 let id = ids.iter().copied().find(|i| t.contains_skolem(&var, *i)).unwrap_or(0);
@@ -2306,8 +2338,8 @@ impl Checker {
                     // the literal"); the recorded type lets the missing-`Eq`
                     // diagnostic name the pattern as the reason.
                     Literal::Integer(_) | Literal::BigInteger(_) => {
-                        self.wanted.push(("Num".to_string(), expected.clone(), self.arising_at));
-                        self.wanted.push(("Eq".to_string(), expected.clone(), self.arising_at));
+                        self.want("Num".to_string(), expected.clone());
+                        self.want("Eq".to_string(), expected.clone());
                         self.lit_pat_eq_wanted.push(expected.clone());
                         // The carried type is the EXPECTED type, resolved by
                         // whatever substitution closes over it later
@@ -2345,7 +2377,15 @@ impl Checker {
                         tv_map.insert(tv.clone(), Ty::Var(fresh));
                     }
                 }
-                let mut skolems = Vec::with_capacity(con_info.existential_vars.len());
+                // The classes the constructor's context states for one of
+                // its variables as such (`Show a`): what is known of the
+                // rigid constant that stands for the variable in a match.
+                let classes_of = |var: &str| -> Vec<String> {
+                    con_info.context.iter()
+                        .filter(|(_, arg)| matches!(arg, Ty::Var(v) if v.name == var))
+                        .map(|(class, _)| class.clone())
+                        .collect()
+                };
                 // Existential type variables become fresh RIGID skolem
                 // constants, scoped to this pattern-match branch: the
                 // concrete type was erased when the value was packed, so the
@@ -2357,33 +2397,116 @@ impl Checker {
                 // `check_clause` / `Expr::Case` know which skolems this
                 // pattern introduced, (c) diagnostics can say where the
                 // hidden type came from, and (d) the pattern node itself
-                // carries its (variable, id) pairs for the monomorphizer,
-                // which binds the constructor's captured dictionaries to
-                // THESE skolems — the name alone is ambiguous once another
-                // existential pattern over a same-named variable is nested
-                // inside (see `TPattern::Constructor::skolems`).
+                // carries the type each context variable has here for the
+                // monomorphizer, which binds the constructor's captured
+                // dictionaries to THESE types — the name alone is ambiguous
+                // once another existential pattern over a same-named
+                // variable is nested inside (see `tir::MatchGivens`).
                 for tv in &con_info.existential_vars {
                     let sk_id = self.next_var;
                     self.next_var += 1;
                     tv_map.insert(tv.clone(), Ty::Skolem(tv.name.clone(), sk_id));
                     self.pattern_skolems.push((tv.name.clone(), sk_id));
-                    skolems.push((tv.name.clone(), sk_id));
-                    let givens = con_info.existential_constraints.iter()
-                        .filter(|c| c.type_var == tv.name)
-                        .map(|c| c.class_name.clone())
-                        .collect();
                     self.existential_skolems.insert(sk_id, ExSkolemInfo {
                         var: tv.name.clone(),
                         con: name.clone(),
-                        givens,
+                        givens: classes_of(&tv.name),
                         origin: SkolemOrigin::Existential,
                     });
                 }
+                let own_vars: Vec<TyVar> = tv_map.values()
+                    .filter_map(|t| match t { Ty::Var(v) => Some(v.clone()), _ => None })
+                    .collect();
                 let tv_subst = Subst::from_map(tv_map);
                 let result_ty = con_info.result_type.apply_subst(&tv_subst);
                 // The refining unifier: a GADT constructor's result type may
                 // pin a rigid index of the scrutinee type for this branch.
                 let (mut subst, mut givens) = self.unify_refining(expected, &result_ty)?;
+
+                // A variable of the constructor's own type that the match
+                // leaves in the image of a refinement is RIGID from here
+                // on: `P :: E b -> E b -> E (b, b)` matched at `E a` proves
+                // `a ~ (b, b)` for some `b` the value was built at, which
+                // the alternative knows as little about as about an
+                // existential's hidden type (GHC: "'b' is a rigid type
+                // variable bound by a pattern with constructor"). Left
+                // flexible, the alternative could bind it — `ev x + 1` made
+                // it `Int`, and the function then ran on a pair. (A
+                // variable some type outside the pattern was unified with
+                // stays as it was: it is that type's, not the match's.)
+                let mut rigid: HashMap<TyVar, Ty> = HashMap::new();
+                if !givens.is_empty() {
+                    self.refined_in_fn = true;
+                    let mut image_vars: Vec<TyVar> = Vec::new();
+                    let mut ids: Vec<&u32> = givens.keys().collect();
+                    ids.sort();
+                    for id in ids {
+                        for v in givens[id].free_vars() {
+                            if !image_vars.contains(&v) { image_vars.push(v); }
+                        }
+                    }
+                    for tv in &con_info.type_vars {
+                        let Ty::Var(fresh) = Ty::Var(tv.clone()).apply_subst(&tv_subst) else { continue };
+                        if !image_vars.contains(&fresh) || subst.binds_outside_to(&fresh, &own_vars) {
+                            continue;
+                        }
+                        let sk_id = self.next_var;
+                        self.next_var += 1;
+                        rigid.insert(fresh, Ty::Skolem(tv.name.clone(), sk_id));
+                        self.pattern_skolems.push((tv.name.clone(), sk_id));
+                        self.existential_skolems.insert(sk_id, ExSkolemInfo {
+                            var: tv.name.clone(),
+                            con: name.clone(),
+                            givens: classes_of(&tv.name),
+                            origin: SkolemOrigin::Refinement,
+                        });
+                    }
+                }
+                if !rigid.is_empty() {
+                    let rigid = Subst::from_map(rigid);
+                    subst = subst.compose(&rigid);
+                    for img in givens.values_mut() {
+                        *img = img.apply_subst(&rigid);
+                    }
+                }
+
+                // What the match gives, for the passes after the checker:
+                // the equalities it proved, and the type each variable of
+                // the constructor's context stands for here.
+                let mut sk_names: Vec<(String, u32)> = Vec::new();
+                expected.collect_skolems(&mut sk_names);
+                let mut eqs: Vec<(Ty, Ty)> = givens.iter()
+                    .filter_map(|(id, img)| sk_names.iter().find(|(_, i)| i == id)
+                        .map(|(n, _)| (Ty::Skolem(n.clone(), *id), img.clone())))
+                    .collect();
+                eqs.sort_by_key(|(lhs, _)| match lhs { Ty::Skolem(_, id) => *id, _ => 0 });
+                let at_match = |t: &Ty, subst: &Subst| t.apply_subst(&tv_subst).apply_subst(subst);
+                let mut ctx_vars: Vec<TyVar> = Vec::new();
+                for (_, arg) in &con_info.context {
+                    for v in arg.free_vars() {
+                        if !ctx_vars.contains(&v) { ctx_vars.push(v); }
+                    }
+                }
+                let match_givens = MatchGivens {
+                    vars: ctx_vars.iter()
+                        .map(|v| (v.name.clone(), at_match(&Ty::Var(v.clone()), &subst)))
+                        .collect(),
+                    eqs,
+                };
+                // And for the checker: the constructor's context, at the
+                // types of this match, is given to the alternative the
+                // pattern guards (the owner of the alternative takes it
+                // from `pat_givens`) — and to the patterns of the fields,
+                // whose own demands (a literal pattern's `Eq` and `Num`)
+                // stand under this match.
+                let own_classes: Vec<ClassGiven> = con_info.context.iter()
+                    .map(|(class, arg)| ClassGiven {
+                        class: class.clone(),
+                        ty: at_match(arg, &subst),
+                        con: name.clone(),
+                    })
+                    .collect();
+                self.pat_givens.extend(own_classes.iter().cloned());
 
                 let mut targs = Vec::new();
                 for (arg_pat, field_ty) in args.iter().zip(&con_info.field_types) {
@@ -2391,13 +2514,15 @@ impl Checker {
                         .apply_subst(&tv_subst)
                         .apply_subst(&subst)
                         .demote_skolems(&givens);
-                    let (tp, s, g) = self.check_pattern(arg_pat, &expected_field, env)?;
+                    let (tp, s, g) = self.with_givens(&givens, own_classes.clone(), |ck| {
+                        ck.check_pattern(arg_pat, &expected_field, env)
+                    })?;
                     subst = subst.compose(&s);
                     Self::extend_givens(&mut givens, g);
                     targs.push(tp);
                 }
 
-                Ok((TPattern::Constructor { name: con_key, args: targs, skolems }, subst, givens))
+                Ok((TPattern::Constructor { name: con_key, args: targs, givens: match_givens }, subst, givens))
             }
             // Only a record pattern without a positional form arrives
             // here (`lower_record_patterns` has replaced every other one):
@@ -2451,6 +2576,57 @@ impl Checker {
                 Ok((TPattern::Tuple(tpats), subst, givens))
             }
         }
+    }
+
+    /// Raise the wanted `class ty` where inference stands: at the
+    /// expression being inferred (`arising_at`), under what the enclosing
+    /// pattern matches give (`region`).
+    pub(super) fn want(&mut self, class: String, ty: Ty) {
+        self.wanted.push(Wanted { class, ty, span: self.arising_at, givens: self.region.clone() });
+    }
+
+    /// Run `f` under the givens of one more pattern match: the equalities
+    /// `eqs` it proved and the class constraints `classes` its
+    /// constructors' contexts state. Everything `f` raises — a class
+    /// constraint (`want`), an equality that waits — carries them.
+    pub(super) fn with_givens<T>(
+        &mut self,
+        eqs: &SkolemMap,
+        classes: Vec<ClassGiven>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if eqs.is_empty() && classes.is_empty() {
+            return f(self);
+        }
+        let outer_eqs = self.eq_givens.clone();
+        let outer_classes = self.class_givens.len();
+        let outer_region = self.region.take();
+        Self::extend_givens(&mut self.eq_givens, eqs.clone());
+        self.class_givens.extend(classes);
+        self.region = Some(std::rc::Rc::new(Givens {
+            eqs: self.eq_givens.clone(),
+            classes: self.class_givens.clone(),
+        }));
+        let out = f(self);
+        self.eq_givens = outer_eqs;
+        self.class_givens.truncate(outer_classes);
+        self.region = outer_region;
+        out
+    }
+
+    /// Run `f` as the right-hand side the patterns checked since
+    /// `pat_mark` guard (a clause's body, guards and where-bindings; a
+    /// case alternative; a local equation's body): under the equalities
+    /// `eqs` those patterns proved and the class constraints their
+    /// constructors' contexts give (`pat_givens` from `pat_mark` on).
+    pub(super) fn in_region<T>(
+        &mut self,
+        eqs: &SkolemMap,
+        pat_mark: usize,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let classes = self.pat_givens.split_off(pat_mark.min(self.pat_givens.len()));
+        self.with_givens(eqs, classes, f)
     }
 
     /// Add the givens of a nested pattern to its enclosing match's. The
@@ -2601,20 +2777,23 @@ impl Checker {
                 if let Some(scheme) = env.lookup(&con_key) {
                     let scheme = scheme.clone();
                     let (ty, inst_map) = self.instantiate_with_map(&scheme);
-                    // Packing a value into a constrained existential
-                    // constructor (`forall a. Show a => Showable a`) must
-                    // prove the declared context for the packed type HERE:
-                    // construction is the only moment the concrete type is
-                    // still known — after it, only the constraint's evidence
-                    // survives. Emit each declared constraint as a wanted on
-                    // the instantiation of its existential variable.
-                    if let Some(ci) = self.constructors.get(&con_key) {
-                        for c in &ci.existential_constraints {
-                            if let Some(t) = inst_map.iter()
-                                .find(|(v, _)| v.name == c.type_var)
-                                .map(|(_, t)| t.clone()) {
-                                self.wanted.push((c.class_name.clone(), t, self.arising_at));
-                            }
+                    // Applying a constructor OWES its context at the
+                    // types of this use (`Ev :: Ev Maybe` needs
+                    // `Applicative Maybe`; packing into `forall a. Show a
+                    // => Showable a` needs `Show` of the packed type):
+                    // construction is where the evidence the value carries
+                    // is taken, and for an existential variable the only
+                    // moment its type is known at all. Each constraint is
+                    // a wanted at the instantiation of its argument.
+                    if let Some(ci) = self.constructors.get(&con_key)
+                        && !ci.context.is_empty()
+                    {
+                        let inst = Subst::from_map(inst_map.clone());
+                        let owed: Vec<(String, Ty)> = ci.context.iter()
+                            .map(|(class, arg)| (class.clone(), arg.apply_subst(&inst)))
+                            .collect();
+                        for (class, at) in owed {
+                            self.want(class, at);
                         }
                     }
                     Ok((TExpr::new(TExprKind::Con(con_key), ty.clone()), ty, Subst::empty()))
@@ -2637,14 +2816,14 @@ impl Checker {
                     Literal::Integer(_) | Literal::BigInteger(_) => {
                         let ty = self.fresh_var("_lit");
                         if let Ty::Var(v) = &ty {
-                            self.wanted.push(("Num".to_string(), Ty::Var(v.clone()), self.arising_at));
+                            self.want("Num".to_string(), Ty::Var(v.clone()));
                         }
                         Ok((TExpr::new(TExprKind::Lit(Self::convert_literal(lit)), ty.clone()), ty, Subst::empty()))
                     }
                     Literal::Number(_) => {
                         let ty = self.fresh_var("_lit");
                         if let Ty::Var(v) = &ty {
-                            self.wanted.push(("Fractional".to_string(), Ty::Var(v.clone()), self.arising_at));
+                            self.want("Fractional".to_string(), Ty::Var(v.clone()));
                         }
                         Ok((TExpr::new(TExprKind::Lit(Self::convert_literal(lit)), ty.clone()), ty, Subst::empty()))
                     }
@@ -2751,7 +2930,7 @@ impl Checker {
                 // `Num Bool`), not crash in the emitted Lua arithmetic.
                 // Same wanted the numeric-literal arms push; an unresolved
                 // inner type flows into numeric defaulting like theirs.
-                self.wanted.push(("Num".to_string(), ty.clone(), self.arising_at));
+                self.want("Num".to_string(), ty.clone());
                 Ok((TExpr::new(TExprKind::Negate(Box::new(te)), ty.clone()), ty, s))
             }
             Expr::Lambda { params, body } => {
@@ -3233,6 +3412,7 @@ impl Checker {
             // Any existential skolem this branch's pattern mints must
             // stay inside the branch; snapshot to check that below.
             let skolems_before = self.pattern_skolems.len();
+            let pat_mark = self.pat_givens.len();
             let (tp, pat_subst, givens) =
                 self.check_pattern(&branch.pattern, &scrut_ty, branch_env.to_mut())?;
             subst = subst.compose(&pat_subst);
@@ -3250,24 +3430,21 @@ impl Checker {
                 branch.guards.len(),
                 if branch.body.is_some() { "Some" } else { "None" },
             );
-            // The branch's refinements hold for its guards and its body,
-            // and for every equality deferred there (`WantedEq::givens`).
-            let outer_givens = (!givens.is_empty()).then(|| {
-                let outer = self.eq_givens.clone();
-                Self::extend_givens(&mut self.eq_givens, givens.clone());
-                outer
-            });
-            let rhs = (|| -> Result<(Vec<TGuard>, Option<TExpr>), DiagnosticKind> {
+            // What the pattern gives — its refinements, its constructors'
+            // contexts — holds for the branch's guards and its body: for
+            // every class constraint raised there and every equality
+            // deferred there (`Wanted::givens`, `WantedEq::givens`).
+            let rhs = self.in_region(&givens, pat_mark, |ck| -> Result<(Vec<TGuard>, Option<TExpr>), DiagnosticKind> {
                 let mut tguards = Vec::new();
                 for guard in &branch.guards {
                     let genv = Self::branch_env(&branch_env, &subst, &givens);
-                    let (tcond, cond_ty, gs1) = self.infer_expr(&guard.condition, &genv)?;
-                    let gs2 = self.unify_at(
+                    let (tcond, cond_ty, gs1) = ck.infer_expr(&guard.condition, &genv)?;
+                    let gs2 = ck.unify_at(
                         &cond_ty.apply_subst(&gs1), &Ty::Con("Bool".into()), guard.condition.fault())?;
                     subst = subst.compose(&gs1).compose(&gs2);
                     let genv2 = Self::branch_env(&branch_env, &subst, &givens);
                     let ret = result_ty.apply_subst(&subst).demote_skolems(&givens);
-                    let (tgbody, gbs) = self.check_branch_body(&guard.body, &ret, &genv2, checking, refined)?;
+                    let (tgbody, gbs) = ck.check_branch_body(&guard.body, &ret, &genv2, checking, refined)?;
                     subst = subst.compose(&gbs);
                     tguards.push(TGuard { condition: tcond, body: tgbody });
                 }
@@ -3276,7 +3453,7 @@ impl Checker {
                     Some(body) => {
                         let benv = Self::branch_env(&branch_env, &subst, &givens);
                         let ret = result_ty.apply_subst(&subst).demote_skolems(&givens);
-                        let (tb, body_subst) = self.check_branch_body(body, &ret, &benv, checking, refined)?;
+                        let (tb, body_subst) = ck.check_branch_body(body, &ret, &benv, checking, refined)?;
                         subst = subst.compose(&body_subst);
                         Some(tb)
                     }
@@ -3285,10 +3462,7 @@ impl Checker {
                     None => None,
                 };
                 Ok((tguards, tb))
-            })();
-            if let Some(outer) = outer_givens {
-                self.eq_givens = outer;
-            }
+            });
             let (tguards, tb) = rhs?;
             // The case's result outlives the branch, so an unpacked
             // existential's skolem must not appear in it (e.g.

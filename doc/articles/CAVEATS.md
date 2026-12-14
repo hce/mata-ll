@@ -776,9 +776,9 @@ SPEC.md). Two consequences to be aware of:
 - **A class at a family application goes into the signature.** `show y`
   with `y :: F a` needs `Show (F a) =>` in the enclosing function's
   context (GHC's rule too: "No instance for 'Show (F a)'"); the caller
-  then provides it at its own type. An instance context and an
-  existential constructor's context cannot hold such a constraint
-  (HASKDIFF, "Closed type families").
+  then provides it at its own type. A constructor's context can hold
+  such a constraint; an instance context cannot (HASKDIFF, "Closed type
+  families").
 - **An equality with a family application needs the argument fixed
   somewhere.** `T True :: T Int` with `data T a = T (F a)` is fine in
   any order — the equality `F a ~ Bool` waits for `a`. Where nothing in

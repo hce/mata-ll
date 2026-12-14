@@ -914,6 +914,11 @@ impl Subst {
     /// True when this substitution binds no type variables (multiplicity-only
     /// substitutions still count as empty here; callers use it to skip a no-op
     /// merge of type bindings).
+    /// Is some variable outside `own` bound to a type that mentions `v`?
+    pub fn binds_outside_to(&self, v: &TyVar, own: &[TyVar]) -> bool {
+        self.map.iter().any(|(k, t)| !own.contains(k) && t.free_vars().contains(v))
+    }
+
     pub fn is_type_empty(&self) -> bool {
         self.map.is_empty()
     }

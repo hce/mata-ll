@@ -2620,6 +2620,31 @@ eval (Add x y)    = eval x + eval y
 eval (If c t e)   = if eval c then eval t else eval e
 \end{lstlisting}
 
+A constructor may carry a context, on any of its type variables.
+Applying the constructor needs the instance; a match on it makes the
+constraint available in the branch, with nothing in the function's
+signature:
+
+\begin{lstlisting}
+data Ev f where
+    Ev :: Applicative f => Ev f
+
+pureWith :: Ev f -> a -> f a
+pureWith Ev x = pure x           -- Applicative f: from the match
+
+main = print (pureWith (Ev :: Ev Maybe) 3)   -- Just 3
+\end{lstlisting}
+
+A class constraint anywhere in a branch is solved with what the match
+on the branch's constructor gives: its context, and the type equality
+of its result type.  A constraint the signature states for a refined
+variable holds at the refined type --- with
+\texttt{P :: Expr b -> Expr b -> Expr (b, b)}, a branch of
+\texttt{showE :: Show a => Expr a -> String} that matches
+\texttt{P x y} may \texttt{show} a pair of type \texttt{(b, b)}, but
+not a \texttt{b} alone: a given constraint is used at exactly the type
+it is stated at.
+
 \subsection{Existential Types}
 
 Hide a type behind an interface:

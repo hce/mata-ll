@@ -815,6 +815,30 @@ equalities via unification.  The coverage check asks only for the constructors
 that can build a value of the scrutinee's type, also below a constructor, and
 trusts a matched constructor of an index-refined type for what it heads.
 
+A match gives the alternative it guards the equalities
+(\texttt{unify\_refining}) and the constructor's context
+(\texttt{ConInfo::context}, constraints at any type over the
+constructor's variables) at the types of the match.  The owner of the
+alternative checks it inside \texttt{in\_region}; every class constraint
+raised there carries the givens in force (\texttt{Wanted::givens}, as a
+deferred equality does) and is judged under them at the function
+boundary (\texttt{judge\_under}: the wanted and the givens at their
+final types, read through the equalities; \texttt{entail\_step} looks a
+constraint up in \texttt{local\_givens} before any instance, and what
+is known of a refined rigid variable is given at its image).  A
+variable of the constructor's type left in a refinement's image is a
+rigid skolem of the match.  The typed tree's alternatives are read
+through their equalities once the final substitution is applied
+(\texttt{TClause::read\_through\_match\_eqs}), and a constructor
+pattern node records what its match gives (\texttt{tir::MatchGivens}).
+The monomorphizer stores a dictionary per constraint of a
+constructor's context in the value (\texttt{ExCtor}, hidden trailing
+fields), binds them at a match to the constraints at the match's types
+(\texttt{match\_ev}), and reads a method from one wherever no instance
+can be read off the type; a constraint solved through an equality is
+dispatched at the type read back through it
+(\texttt{dispatch\_type}).
+
 \subsection{Rank-2 Types}
 
 Rank-2 function arguments work in general: a parameter of type
