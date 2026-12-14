@@ -775,13 +775,15 @@ fn gadt_case_with_inferred_result_is_rejected_with_note() {
 // one (the accept side is cases/local_signatures.mll, GHC-goldened).
 // Rejected shapes: a body less general than its signature; a body that
 // ties the signature's own variable to the enclosing definition (a local
-// signature's variables are its own, as under GHC without
-// ScopedTypeVariables — the same-spelled `a` of the enclosing signature is
-// a different variable, which the message says); a class use the
-// signature does not provide; a class-constrained local signature
-// (mata-ll deviation: local bindings stay monomorphic in class-constrained
-// variables — rejected with the note); and the two GHC parse errors, a
-// signature with no binding and a duplicate signature.
+// signature's variables are its own unless the enclosing signature binds
+// them with a written `forall` — the same-spelled `a` of an enclosing
+// signature without one is a different variable, which the message
+// says); a class use the signature does not provide, with and without a
+// context of its own; a use that cannot pay the signature's context; a
+// context on a variable the type does not mention (GHC: ambiguous); and
+// the two GHC parse errors, a signature with no binding and a duplicate
+// signature. (A class context on a local signature is accepted, as in
+// GHC: cases/local_class_polymorphism.mll.)
 #[test]
 fn local_signature_rejections() {
     expect_compile_error(
@@ -808,20 +810,39 @@ fn local_signature_rejections() {
         &[],
         &["No instance for 'Num a'", "rigid type variable from the signature of 'h'"],
     );
+    // GHC: "Could not deduce 'Num b' arising from a use of '+' from the
+    // context: Show b".
     expect_compile_error(
-        "f :: Show a => a -> String\nf x = show x <> h True\n  where\n    h :: Show b => b -> String\n    h y = show y\n\nmain :: IO ()\nmain = putStrLn (f (1 :: Int))\n",
+        "f :: Int -> String\nf n = go n\n  where\n    go :: Show b => b -> String\n    go y = show (y + 1)\n\nmain :: IO ()\nmain = putStrLn (f 1)\n",
         &[],
         &[
-            "The type signature for the local binding 'h' has a class context ('Show b => b -> String')",
-            "one Lua closure",
-            "note:",
-            "GHC accepts a class-constrained signature",
+            "No instance for 'Num b'",
+            "at 5:5",
+            "the only thing the body may assume about it is the declared context (Show)",
         ],
     );
+    // GHC: "No instance for 'Show (Int -> Int)' arising from a use of 'h'".
     expect_compile_error(
-        "main :: IO ()\nmain = do\n    let h :: Show a => a -> String\n        h y = show y\n    putStrLn (h True)\n",
+        "main :: IO ()\nmain = do\n    let h :: Show a => a -> String\n        h y = show y\n    putStrLn (h (\\k -> k + (1 :: Int)))\n",
         &[],
-        &["The type signature for the local binding 'h' has a class context"],
+        &["No instance for 'Show (Int -> Int)'", "at 5:15"],
+    );
+    // GHC: "Could not deduce 'Show b0' … The type variable 'b0' is
+    // ambiguous", at the signature.
+    expect_compile_error(
+        "f :: Int -> String\nf n = go n\n  where\n    go :: Show b => Int -> String\n    go = show\n\nmain :: IO ()\nmain = putStrLn (f 2)\n",
+        &[],
+        &[
+            "the type signature for 'go' has 'Show b' in its context",
+            "the type variable 'b' does not occur in the type",
+            "at 4:5",
+        ],
+    );
+    // GHC: "Not in scope: type constructor or class 'Shw'".
+    expect_compile_error(
+        "f :: Int -> String\nf n = go n\n  where\n    go :: Shw b => b -> String\n    go = show\n\nmain :: IO ()\nmain = putStrLn (f 2)\n",
+        &[],
+        &["names the class 'Shw' in its context", "at 4:5"],
     );
     expect_compile_error(
         "f :: Int -> Int\nf n = n\n  where\n    h :: Int -> Int\n\nmain :: IO ()\nmain = print (f 1)\n",
@@ -838,6 +859,120 @@ fn local_signature_rejections() {
         &[],
         &["a type signature names the binding alone", "note:"],
     );
+}
+
+// Q23: which local groups are generalized is GHC's rule with
+// MonoLocalBinds (GADTs and TypeFamilies switch it on): a group is
+// generalized only if it is closed. Each program is rejected by GHC with
+// the golden pragmas (GHC-83865 "Couldn't match type 'Int' with 'Bool'" /
+// GHC-39999 "No instance for 'Num Bool'") at the position asserted; the
+// accepted neighbours are cases/local_dependency_groups.mll
+// (`closedGroups`).
+#[test]
+fn local_groups_follow_mono_local_binds() {
+    // The group mentions a parameter of the enclosing function.
+    expect_compile_error(
+        "f :: Int -> ((Int, Int), (Int, Bool))\nf x = (g 1, g True)\n  where g y = (x, y)\n\nmain :: IO ()\nmain = print (f 3)\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:15"],
+    );
+    expect_compile_error(
+        "h :: Int -> ((Int, Int), (Int, Bool))\nh x = let g y = (x, y) in (g 1, g True)\n\nmain :: IO ()\nmain = print (h 2)\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:35"],
+    );
+    // …with a class constraint: one `sh` for both uses.
+    expect_compile_error(
+        "f :: Int -> String\nf x = sh 1 <> sh True\n  where\n    sh y = show y <> show x\n\nmain :: IO ()\nmain = putStrLn (f 3)\n",
+        &[],
+        &["No instance for 'Num Bool'", "at 2:10"],
+    );
+    // A local binding whose type is still open (`n :: Num a => a`, under
+    // the monomorphism restriction) is not closed.
+    expect_compile_error(
+        "f :: Int -> ((Integer, Int), (Integer, Bool))\nf x = (g 1, g True)\n  where\n    n = 5\n    g y = (n, y)\n\nmain :: IO ()\nmain = print (f 3)\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:15"],
+    );
+    // A local binding without a signature that mentions the parameter.
+    expect_compile_error(
+        "f :: Int -> ((Int, Int), (Int, Bool))\nf x = (g 1, g True)\n  where\n    n = x\n    g y = (n, y)\n\nmain :: IO ()\nmain = print (f 3)\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:15"],
+    );
+    // A local binding whose signature names a variable of the enclosing
+    // signature: its type is not closed.
+    expect_compile_error(
+        "f :: forall a. a -> ((a, Int), (a, Bool))\nf x = (g 1, g True)\n  where\n    n :: a\n    n = x\n    g y = (n, y)\n\nmain :: IO ()\nmain = print (f ())\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:15"],
+    );
+    // A cycle is closed or open as a whole.
+    expect_compile_error(
+        "f :: Int -> ((Int, Int), (Int, Bool))\nf x = (g 1, g True)\n  where\n    g y = (snd (k y), y)\n    k z = (j, 2)\n    j = if x > 0 then 1 else fst (k x)\n\nmain :: IO ()\nmain = print (f 3)\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:15"],
+    );
+    // The variables of a pattern binding that mentions the parameter.
+    expect_compile_error(
+        "f :: Int -> (Int, Bool)\nf x = let (a, b) = (\\y -> y, x) in (a b, a True)\n\nmain :: IO ()\nmain = print (f 3)\n",
+        &[],
+        &["Cannot unify 'Int' with 'Bool'", "at 2:44"],
+    );
+    // The monomorphism restriction: a simple binding keeps a constrained
+    // variable (GHC-83865 at 2:13, "Couldn't match expected type 'Bool'
+    // with actual type 'Int'").
+    expect_compile_error(
+        "k :: Int -> (Int, Bool)\nk n = (one, one)\n  where one = 1\n\nmain :: IO ()\nmain = print (k 3)\n",
+        &[],
+        &["at 2:13"],
+    );
+    // A helper under runST that mentions the parameter has one `s` (GHC-46956
+    // "Couldn't match type 's0' with 's' because type variable 's' would
+    // escape its scope"); with the signature it is accepted
+    // (cases/local_signature_applied_types.mll).
+    expect_compile_error(
+        "f :: Int -> Int\nf n = runST (go 0)\n  where\n    go acc = do\n      arr <- newSTArray 1 (acc + n)\n      readSTArray arr 0\n\nmain :: IO ()\nmain = print (f 3)\n",
+        &[],
+        &["Rigid type variable 's' of a higher-rank parameter type would escape into the type of 'go'", "at 2:7"],
+    );
+    // No class at the use: the constraint of a generalized helper is owed
+    // by the use (GHC-39999 "No instance for 'Show a' arising from a use of
+    // 'go'", at 2:7).
+    expect_compile_error(
+        "f :: a -> String\nf x = go x\n  where go y = show y\n\nmain :: IO ()\nmain = putStrLn (f 1)\n",
+        &[],
+        &["No instance for 'Show a'", "at 2:7"],
+    );
+}
+
+// A class-polymorphic local binding is compiled once per type it is used
+// at; the two uses no finite set of copies serves are compile errors
+// (HASKDIFF, "Class-polymorphic local bindings: one copy per type"). GHC
+// accepts both programs (it prints "[[2]]" and "3").
+#[test]
+fn class_polymorphic_local_binding_limits() {
+    let diags = expect_compile_error(
+        "f :: Int -> String\nf n = go n n\n  where\n    go :: Show a => Int -> a -> String\n    go k x = if k == 0 then show x else go (k - 1) [x]\n\nmain :: IO ()\nmain = putStrLn (f 2)\n",
+        &[],
+        &[
+            "the local binding 'go' is used at more than 17 distinct types",
+            "polymorphic recursion",
+            "at 5:41",
+            "note: GHC passes the dictionary to the local binding as an argument",
+        ],
+    );
+    assert_eq!(diags.matches("Type error").count(), 1, "reported once:\n{diags}");
+    let diags = expect_compile_error(
+        "data Box = forall a. Show a => MkBox a\n\nf :: Box -> String\nf b = case b of MkBox x -> go x\n  where go y = show y\n\nmain :: IO ()\nmain = putStrLn (f (MkBox 3))\n",
+        &[],
+        &[
+            "the local binding 'go' is used at a type that is hidden inside a pattern match ('a')",
+            "at 4:28",
+            "note: GHC passes the dictionary to the local binding as an argument",
+        ],
+    );
+    assert_eq!(diags.matches("Type error").count(), 1, "reported once:\n{diags}");
 }
 
 // The hiding list accepts operator items too, and a hidden operator is
@@ -14171,8 +14306,8 @@ fn backtick_type_operators_are_resolved_and_grouped() {
 /// at two kinds it is the kind error it is without the binder, at the
 /// conflicting use. GHC-83865 "Expecting one more argument to 'f'" at 1:27.
 /// The context behind a quantifier is the signature's context wherever one
-/// is read: on a local binding it is the documented restriction, as without
-/// the quantifier.
+/// is read: on a local binding it is what a use owes, as without the
+/// quantifier.
 #[test]
 fn a_forall_binder_does_not_fix_its_variables_kind() {
     let diags = expect_compile_error(
@@ -14181,11 +14316,15 @@ fn a_forall_binder_does_not_fix_its_variables_kind() {
         &["Kind error: 'f' has kind Type -> Type", "at 1:27"],
     );
     assert_eq!(diags.matches("Kind error").count(), 1, "one kind error, at the conflicting use:\n{diags}");
-    expect_compile_error(
-        "f :: Int -> String\nf n = go n\n  where\n    go :: forall a. Show a => a -> String\n    go x = show x\n\nmain :: IO ()\nmain = putStrLn (f 1)\n",
+    // The body may use `show` (the context is read) and a use at a type
+    // without the class is refused where it stands. GHC-39999 "No instance
+    // for 'Show (Int -> Int)' arising from a use of 'go'" at 2:10.
+    let diags = expect_compile_error(
+        "f :: Int -> String\nf n = go n <> go (\\y -> y + n)\n  where\n    go :: forall a. Show a => a -> String\n    go x = show x\n\nmain :: IO ()\nmain = putStrLn (f 1)\n",
         &[],
-        &["The type signature for the local binding 'go' has a class context ('Show a => a -> String')", "at 4:5"],
+        &["No instance for 'Show (Int -> Int)'", "at 2:15"],
     );
+    assert_eq!(diags.matches("Type error").count(), 1, "the one error, at the use:\n{diags}");
     // An export's context was found behind a quantifier already; the body
     // was then checked without it and a second, false error followed.
     let diags = expect_compile_error(

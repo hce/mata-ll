@@ -1279,6 +1279,13 @@ mll_lib_test!(nan_map_keys, "nan_map_keys.mll");
 mll_lib_test!(map_set_eq_ord, "map_set_eq_ord.mll");
 // C6: type signatures on where/let/do-let bindings.
 mll_test!(local_signatures, "local_signatures.mll");
+// Q23 / Q138 / Q122: a local declaration group is checked in dependency
+// order and generalized as GHC does with MonoLocalBinds; a local binding
+// may be class-polymorphic (inferred, or by a signature with a context);
+// a local signature's constraints are reduced through the instances.
+mll_test!(local_dependency_groups, "local_dependency_groups.mll");
+mll_test!(local_class_polymorphism, "local_class_polymorphism.mll");
+mll_test!(local_signature_applied_types, "local_signature_applied_types.mll");
 // Fixes found by the differential program corpus (tests/programs).
 mll_test!(program_corpus_regressions, "program_corpus_regressions.mll");
 

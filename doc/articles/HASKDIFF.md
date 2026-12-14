@@ -278,34 +278,104 @@ An instance body takes no type signatures (GHC accepts them under
 `InstanceSigs`, which its default language enables): a method's type is
 declared in its class.
 
-## The monomorphism restriction also covers let-bound functions
+## Local bindings are generalized as GHC does with MonoLocalBinds
 
-GHC's monomorphism restriction exempts bindings with argument patterns:
-in GHC, `let f x = x + 1` generalizes with its `Num` constraint and can
-be used at `Int` and `Double` in one expression. mata-ll keeps such a
-binding monomorphic, exactly like `let n = 1`:
+A `let`, `where` or do-`let` group is a declaration group of Haskell
+2010 §4.5: its bindings are checked in dependency order, a binding is
+generalized before the bindings that use it are checked — wherever the
+two stand in the group, so `let { h = (g 1, g True); g = \x -> x }` is
+accepted — and a binding with a type signature is polymorphic for the
+others even inside its own cycle. The monomorphism restriction is the
+report's: a simple binding `x = e` or a pattern binding keeps the
+variables a class constraint is on (`let n = 1`), a function binding is
+generalized with its constraints. `let f x = x + 1` is `Num a => a ->
+a` and serves at `Int` and `Number` in one expression, `where g x =
+show x` at every `Show` type, `let k x = return x` at every monad.
 
-    -- GHC: compiles (f is Num a => a -> a)
-    -- mata-ll: the second use is a type error (f was pinned to Int)
-    let f x = x + 1
-    print (f (1 :: Int))
-    print (f 1.5)
+WHICH groups are generalized is GHC's rule with `MonoLocalBinds` — the
+extension `GADTs` and `TypeFamilies` switch on, and mata-ll has both
+always on. It differs from Haskell 2010, and from GHC2021 without those
+extensions, in one way: a local group without signatures is generalized
+only when it is *closed* — when everything its right-hand sides mention
+is a top-level name, a closed local binding, or a local binding whose
+type is closed. A group that mentions a parameter of the enclosing
+function, a variable a pattern or a `<-` binds, or a local binding
+whose type is still open, keeps ONE type:
 
-The reason is representational: a mata-ll `let` binding is one Lua
-closure, and a class-polymorphic local would need one specialization
-per use — which monomorphization performs only for top-level
-functions. Bind at the top level (with a signature) when you need
-class-polymorphic reuse; parametric locals without class constraints
-(`let g y = [y]`) generalize fine.
+    f :: Int -> ((Int, Int), (Int, Bool))
+    f x = (g 1, g True)        -- rejected, as GHC rejects it with GADTs on:
+      where g y = (x, y)       -- g mentions x, so g is not generalized
 
-The monad hierarchy counts like every other class: `let k x = return x`
-is pinned to the first monad it is used at, so a second use at another
-monad is a type error (GHC generalizes `k` to `Monad m => a -> m a`).
-What pins a variable is a constraint that still *needs* it once reduced
-through the instances: `Monad m` on a bare `m` pins `m`; the `Monad (ST
-s)` a where-bound helper's do-block emits needs nothing of `s`, so the
-helper generalizes over `s` exactly as GHC's does and serves under
-`runST`.
+    f x = (g 1, g True)
+      where g :: b -> (Int, b) -- a signature generalizes whatever it mentions
+            g y = (x, y)
+
+A binding with a signature is always as polymorphic as its signature
+says, and a group that mentions `n` with `n :: Int; n = x` is closed as
+far as `n` goes (its type is). Give the helper a signature, or pass the
+enclosing value as an argument, where a non-closed helper must serve at
+two types. The same rule decides a helper under `runST`: `runST (go 0)`
+with `go acc = …` mentioning a parameter of the enclosing function has
+one `s` for the whole body and is rejected ("would escape"), as in GHC
+with these extensions; `go :: Int -> ST s Int` is the remedy there too.
+
+A local signature is a signature like any other. Its variables are
+quantified where it stands — `where tag :: a -> String` under `f ::
+Show a => a -> String` declares a NEW `a` — unless the enclosing
+signature binds them with a written `forall`, or they are the variables
+of the enclosing instance head, or the class variable in a default
+method: those scope over the definition's body
+(GHC's ScopedTypeVariables, in its default language), so under `f ::
+forall a. …` a local `go :: a -> String`, and a type ascription `(y ::
+a)`, are about the function's own `a`; a local signature's own written
+`forall` scopes over that binding's body in the same way. Its context
+is owed by each use and assumed by the body (`go :: Show b => b ->
+String`).
+
+### Class-polymorphic local bindings: one copy per type
+
+A top-level function with a class constraint is compiled once per type
+it is used at. So is a local binding: `where g x = show x` used at `Int`
+and at `Bool` is two local functions in the generated code, and a
+binding used at one type is the one function it always was. Two uses
+have no finite set of copies and no dictionary to fall back on — a
+local binding has no dictionary-passing form — and are compile errors
+where GHC accepts them:
+
+- *Polymorphic recursion in a local binding with a class context*: `go
+  :: Show a => Int -> a -> String; go n x = … go (n - 1) [x]` under a
+  `where` is "used at more than 17 distinct types". At the top level it
+  compiles (with dictionary passing).
+- *A use at a type hidden inside a pattern match, by a binding outside
+  that match*: with `data Box = forall a. Show a => MkBox a`,
+
+      f b = case b of MkBox x -> go x
+        where go y = show y
+
+  has `go` generalized to `Show c => c -> String` and used at the hidden
+  type, whose `Show` is the dictionary the matched constructor carries;
+  `go` stands outside the `case` and is "used at a type that is hidden
+  inside a pattern match". A binding INSIDE the match is served — `f
+  (MkBox x) = go x <> go [x] where go y = show y` compiles, the `where`
+  of an equation being under the equation's patterns. Otherwise bind
+  `go` at the top level, or use `show x` where the match is. (Before
+  local bindings were generalized this program compiled and printed the
+  hidden value through the type-erased `show`: a constructor as a
+  tuple.)
+
+And one group of bindings stays monomorphic where GHC generalizes: a
+variable a class constraint is on that cannot be written `C a` — one
+stuck on a type no instance decides yet (`Show (f a)`, an unreduced
+family application), which GHC would put into the binding's context as
+it stands — and a variable of a constraint the binding's body raised
+under the givens of a GADT or existential match of its own (see "What a
+GADT match gives"). Such a binding has the one type its uses give it.
+
+A local signature whose patterns refine a GADT index is not yet checked
+as a top-level one is: `ev :: E a -> a; ev (I k) = k; ev (B b) = b`
+under a `where` is "Type signature for the local binding 'ev' doesn't
+match" (the equations are inferred first and then held against the
+signature). Bind it at the top level.
 
 ## A qualified import requires `as`
 
@@ -1929,40 +1999,15 @@ and their class dictionaries are captured in the constructor (so `show
 x` on the unpacked value prints as GHC does), and record fields with
 existential types have no selector and no record update.
 
-`where`-bindings generalize like `let`-bindings: an unconstrained
-polymorphic helper used at two types works (`go y = [y]` at `Int` and
-`String`), and the definition-vs-use type errors are reported at the
-use, as GHC's are. What does NOT generalize, in `where` and `let`
-alike, is a variable an unresolved CLASS constraint still needs — a local
-binding is one Lua closure, and a class-polymorphic local would need
-the per-use specialization monomorphization performs only for
-top-level functions (generalizing it typechecks and then miscompiles;
-confirmed by repro). `inc x = x + 1` used at `Int` and `Number` is
-therefore rejected where GHC accepts it: bind at the top level for
-class-polymorphic reuse.
-
-A `where`, `let` or do-`let` binding may carry a type signature
-(`h :: Bool -> String`, `twice, thrice :: Int -> Int`), before or after
-its equations, as in Haskell. The body is checked against it with the
-signature's variables rigid, exactly like a top-level binding: a body
-less general than its signature is a mismatch, a class use the
-signature does not provide is "No instance for 'Num a'", and a
-signature that names a binding the block does not define, or two
-signatures for one name, are the parse errors GHC reports. The
-variables of a local signature are the binding's own — GHC's reading
-without ScopedTypeVariables — so `where tag :: a -> String` under `f ::
-Show a => a -> String` declares a NEW `a`, `tag` is polymorphic and
-serves at every type, and a body that ties the local `a` to the
-enclosing one (`h :: a -> a; h _ = x` with `x :: a` from the enclosing
-signature) is rejected, as GHC rejects it. An unconstrained polymorphic
-local signature generalizes like an unannotated one. The deviation is
-the class-constrained local signature (`h :: Show b => b -> String`):
-GHC accepts and generalizes it; mata-ll rejects it with a note, for the
-reason above — the polymorphism such a signature declares cannot be
-honored by one Lua closure, so it is refused up front rather than
-accepted at one type and failing at a second. Drop the context (the
-binding is then inferred at the one type it is used at) or bind at the
-top level.
+`where`-bindings generalize exactly like `let`-bindings — see "Local
+bindings are generalized as GHC does with MonoLocalBinds" for the rule
+(dependency order, closed groups, the monomorphism restriction, class
+constraints, signatures and their scoped variables) and for the two
+uses of a class-polymorphic local binding that are compile errors here.
+The definition-vs-use type errors of a local binding are reported at
+the use, as GHC's are. A signature that names a binding the block does
+not define, or two signatures for one name, are the parse errors GHC
+reports.
 
 ## Higher-rank arguments: direct application and `$`, no Quick Look
 
@@ -2046,9 +2091,10 @@ generalizes a closed local binding even when its body matches a GADT
 constructor; so `viaLet e = let k = \Ev -> pure 9 in k e` (with `viaLet
 :: Ev f -> f Int`) is rejected there — `k` is generalized to `Ev f1 ->
 f Int`, and its `Applicative f1` says nothing of `f`. mata-ll keeps a
-local binding monomorphic in every variable a pending class constraint
-or a given of its pattern matches mentions, so `k e` connects the two
-and the program is accepted. The other direction of the same rule is
+local binding monomorphic in every variable of a class constraint that
+was raised under the givens of a pattern match, and in the variables
+those givens mention, so `k e` connects the two and the program is
+accepted. The other direction of the same rule is
 the deviation of the next paragraph.
 
 *An ordinary equality inside an alternative is decided where it is

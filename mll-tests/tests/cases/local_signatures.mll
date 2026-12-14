@@ -4,11 +4,11 @@
 -- guarded local function carries one like any other. The binding is
 -- checked against the declared type with its variables rigid, as a
 -- top-level one is. A local signature's variables are the binding's own
--- (GHC without ScopedTypeVariables): `tag :: a -> String` under `label
--- :: Show a => a -> String` names a NEW `a`, so `tag` is polymorphic and
--- serves at Bool and String. An unconstrained polymorphic local
--- signature generalizes; a class-constrained one is rejected (HASKDIFF:
--- local bindings stay monomorphic in class-constrained variables).
+-- where the enclosing signature has no written `forall` for them: `tag
+-- :: a -> String` under `label :: Show a => a -> String` names a NEW
+-- `a`, so `tag` is polymorphic and serves at Bool and String. (Scoped
+-- variables and class contexts on local signatures:
+-- local_class_polymorphism.mll.)
 
 wrap :: Int -> String
 wrap n = h n <> "/" <> k

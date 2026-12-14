@@ -5,6 +5,58 @@
 use super::*;
 use crate::ffi::compile_ffi_module;
 
+/// Typing a local group in dependency order must not change what the
+/// group compiles to (Q23). A helper is generalized before the sibling
+/// that uses it is checked, so the sibling's use is an instance of the
+/// helper's scheme where it used to be a unification with the helper's
+/// one type; where every use of the helper agrees — the group's own
+/// included — the helper is typed at that use (the checker's
+/// `settle_local_generality` for a variable without a class constraint,
+/// `specialize_locals` for one with), and the emitted Lua is the Lua of
+/// the same program with the helper's monomorphic signature written out.
+/// Left polymorphic, the helper's body would call a copy of `bump` at a
+/// type variable instead of the specialized one.
+#[test]
+fn a_helper_its_group_uses_at_one_type_compiles_at_that_type() {
+    let program = |signature: &str| format!(
+        r#"
+bump :: Ord k => k -> [(k, v)] -> v -> [(k, v)]
+bump k kvs v = (k, v) : filter (\p -> fst p /= k) kvs
+
+step :: Int -> [(Int, Int)] -> ([(Int, Int)], String)
+step n edges = go ([], "tag") edges
+  where
+    go acc es = case es of
+      [] -> acc
+      (e : rest) -> go (relax n acc e) rest
+{signature}    relax d (acc, tag) (w, weight) = (bump w acc (d + weight), tag)
+
+lazyChain :: Bool -> Int
+lazyChain x = let y = error "boom"
+                  z = y + 1
+              in if x then z else 0
+
+main :: IO ()
+main = do
+  print (step 1 [(2, 3), (4, 5), (2, 7)])
+  print (lazyChain False)
+"#
+    );
+    let dir = Path::new("tests/cases");
+    let inferred = compile(&program(""), dir, &[]).expect("compiles without the signature").lua_code;
+    let declared = compile(
+        &program("    relax :: Int -> ([(Int, Int)], String) -> (Int, Int) -> ([(Int, Int)], String)\n"),
+        dir,
+        &[],
+    )
+    .expect("compiles with the signature")
+    .lua_code;
+    assert!(
+        inferred == declared,
+        "the helper without a signature compiles to other Lua than with its monomorphic signature"
+    );
+}
+
 /// Code generation must be deterministic: the same source compiled repeatedly
 /// must produce byte-identical Lua. (Regression guard for HashMap iteration
 /// order leaking into emission — record accessors, FFI functions, and

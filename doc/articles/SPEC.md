@@ -1360,7 +1360,8 @@ bidirectional type checking.
 
 All top-level definitions must have explicit type signatures. All
 sub-expressions (let bindings, where clauses, lambda arguments, local
-definitions) are inferred and do not require annotations.
+definitions) are inferred and do not require annotations; a local
+binding may have one (see "let/in and where").
 
     -- required: top-level signature
     mapTree :: (a -> b) -> Tree a -> Tree b
@@ -1878,6 +1879,32 @@ addition:
 # let/in and where
 
 where and let semantics should be just as in haskell.
+
+A `let`, `where` or do-`let` group is a declaration group (Haskell 2010
+§4.5): mutually recursive, lazy, and typed in dependency order — a
+binding is generalized before the bindings that use it are checked,
+wherever it stands in the group, and a binding with a type signature is
+polymorphic for the others even inside its own cycle. The monomorphism
+restriction is the report's (§4.5.5): a function binding is generalized
+with the class constraints its body raises (`g x = show x` is `Show a =>
+a -> String`), a simple or pattern binding keeps a constrained
+variable. Which groups are generalized at all is GHC's rule with
+`MonoLocalBinds`, the setting `GADTs` and `TypeFamilies` imply: a group
+without signatures that mentions a parameter of the enclosing function,
+a pattern-bound variable, or a local binding whose type is still open,
+has one type; give the binding a signature where it must serve at two.
+
+A local binding may carry a type signature, before or after its
+equations (`h :: Bool -> String`, `twice, thrice :: Int -> Int`), with a
+class context if it needs one (`go :: Show b => b -> String`). The
+signature's variables are quantified where it stands, except those the
+enclosing signature binds with a written `forall`, those of the
+enclosing instance head and the class variable in a default method,
+which scope over the definition's body
+(`ScopedTypeVariables`). The differences that remain from GHC — a
+class-polymorphic local binding is compiled once per type it is used
+at — are in HASKDIFF.md, "Local bindings are generalized as GHC does
+with MonoLocalBinds".
 
 Inside a do block, `let decls` alone is the let statement: its names are
 in scope for the statements after it, and it has no `in`. `let decls in

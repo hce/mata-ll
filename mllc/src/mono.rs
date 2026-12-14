@@ -2985,7 +2985,7 @@ impl Monomorphizer {
                         let params: Vec<String> =
                             patterns.iter().flat_map(TPattern::bound_vars).collect();
                         let body = m.with_ex_scope(caps, |m| m.with_locals(params, |m| f(m, ld.body)));
-                        TLocalDef { name: ld.name, patterns, body }
+                        TLocalDef { name: ld.name, patterns, body, scheme: ld.scheme }
                     }).collect();
                     let body = f(m, *body);
                     TExprKind::Let { binds, body: Box::new(body) }
@@ -3021,7 +3021,7 @@ impl Monomorphizer {
         let patterns = self.ex_rewrite_patterns(ld.patterns, &mut caps);
         let params: Vec<String> = patterns.iter().flat_map(TPattern::bound_vars).collect();
         let body = self.with_ex_scope(caps, |m| m.with_locals(params, |m| m.mono_expr(ld.body)));
-        TLocalDef { name: ld.name, patterns, body }
+        TLocalDef { name: ld.name, patterns, body, scheme: ld.scheme }
     }
 
     fn mono_clause(&mut self, mut clause: TClause) -> TClause {

@@ -44,6 +44,97 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **A local binding group is typed the way the report says** (Q23,
+  Q138, Q122). A `let`, `where` or do-`let` group was inferred as one
+  recursive group in source order and generalized at its end, with every
+  variable a class constraint was on kept monomorphic. Four things
+  followed, each a program GHC accepts that was rejected or — worse —
+  compiled to a different answer. *Use before definition* (Q23): `let {
+  h = (g 1, g True); g = \x -> x }` was "Cannot unify 'Int' with
+  'Bool'", because `g` was still its monomorphic placeholder while `h`
+  was checked; reordering the two lines made it compile. A group is now
+  a declaration group of Haskell 2010 §4.5: its bindings are split into
+  the strongly connected components of the "uses" relation — by the
+  dependency walk the top level already used for type declarations —
+  and checked in dependency order, each component generalized before
+  the components that use it; a use of a binding that has a signature
+  is not a dependency, so such a binding is polymorphic for the others
+  even inside its own cycle. The order is an order of typing only: the
+  bindings are emitted where the program wrote them, lazy and recursive
+  as before. *Class constraints* (Q23): a function binding is
+  generalized WITH the constraints its body raises, as the report's
+  monomorphism restriction says — `where g x = show x` is `Show a => a
+  -> String` and serves at `Int`, `Bool` and `String` in one group, `let
+  inc x = x + 1` at `Int` and `Number`, `let k x = return x` at `IO` and
+  `Maybe` — and each use is its own instance, so `go k = k + 1` used as
+  `go 9223372036854775807` next to `go n` at `Int` is at `Integer` for
+  the literal, as in GHC; the shared monomorphic `go` computed it at
+  `Int` and printed `-9223372036854775808` where GHC prints
+  `9223372036854775808`. A simple binding `x = e` and a pattern binding
+  keep a constrained variable, as before and as in GHC. *A context on a
+  local signature* was refused ("a where- or let-bound binding cannot
+  carry" one — the deviation HASKDIFF documented): `go :: Show b => b ->
+  String` is now a signature like any other, its context owed by each
+  use and assumed by its body. A class-polymorphic local binding is
+  compiled the way a top-level one is, once per type it is used at: the
+  typed binding carries its scheme to the end of its definition's
+  check, where it is replaced by one copy per distinct use type and each
+  use is rewritten to its copy; a binding used at one type is the single
+  local function it always was. Nor does generalizing a binding before
+  its siblings are checked change the code of a group that compiled
+  before: a variable every use of the binding gives the same type, the
+  group's own uses among them, is bound to that type when the
+  definition's check ends, which is the type the binding had when the
+  group was typed as one. Across the test corpus, the benchmarks and the
+  examples the emitted Lua is unchanged except where the typing is
+  meant to differ: a local function applied to a bare literal beside a
+  use at `Int` now has an `Integer` copy for the literal, and a helper
+  that mentions a parameter of the enclosing function is no longer
+  generalized over a variable without a constraint, so the library
+  functions it calls are called at its one type and not at a type
+  variable (`forever`'s `a'`, `replicateM_`'s `loop`). *A local signature at an applied type*
+  (Q138): `viaWhere x = go x where { go :: Int -> ST s Int; go k = pure
+  (k + 1) }` was "No instance for 'Applicative s'" — every class
+  constraint of the body that so much as mentioned a variable of the
+  signature was held against the signature's context, `Applicative (ST
+  s)` included, which asks nothing of `s`. The body's constraints are
+  now reduced through the instances first; what they come down to at a
+  signature variable is given by the context or is the missing-context
+  error, and the rest is the enclosing definition's. A variable the
+  enclosing signature binds with a written `forall`, a variable of the
+  enclosing instance head and the class variable in a default method
+  scope over the local signatures and the type ascriptions of the body, as with GHC's ScopedTypeVariables (they
+  were always fresh variables: `f :: forall a. Show a => …` with a local
+  `go :: a -> String` using `show` was "No instance for 'Show a'").
+
+  WHICH groups are generalized is now GHC's rule under `MonoLocalBinds`
+  — in force whenever `GADTs` or `TypeFamilies` are on, as they always
+  are in mata-ll and in the oracle's pragmas: a group without signatures
+  is generalized only if it is closed, that is if everything it
+  mentions is top-level, a closed local binding, or a local binding with
+  a closed type. **This rejects programs that compiled before**, the
+  ones GHC rejects with those extensions: a helper that mentions a
+  parameter of the enclosing function and is used at two types (`f x =
+  (g 1, g True) where g y = (x, y)`: "Cannot unify 'Int' with 'Bool'"),
+  and such a helper in `ST` used under `runST` ("would escape": it has
+  one `s`). A type signature on the helper is the remedy in both, as in
+  GHC. Three differences from GHC remain and are documented (HASKDIFF,
+  "Local bindings are generalized as GHC does with MonoLocalBinds"):
+  polymorphic recursion in a local binding with a class context and a
+  use of a class-polymorphic local binding at a type hidden inside a
+  pattern match it stands outside of are compile errors (a local binding
+  has no dictionary-passing form; the second compiled before and printed
+  the hidden value through the type-erased `show`, a constructor as a
+  tuple), and a variable whose constraint is stuck (`Show (f a)`) or was
+  raised under the givens of a match inside the binding stays
+  monomorphic. `fmap` over `newtype Rd r a = Rd (r -> a)` with `instance
+  Functor (Rd r)` (Q122, "Ambiguous type … '(Rd a)'") no longer
+  reproduced at the commit this work started from — it printed 2, as in
+  GHC — and is pinned by the new case. Cases `local_dependency_groups`, `local_class_polymorphism`,
+  `local_signature_applied_types` (GHC-goldened); rejections in
+  `compile_errors::local_groups_follow_mono_local_binds`,
+  `class_polymorphic_local_binding_limits`, `local_signature_rejections`.
+
 - **What a GADT match brings into scope is given to every class
   constraint raised under it** (Q123, Q159, Q30, Q164). Four rejections
   of programs GHC accepts, and one acceptance of programs it rejects,
@@ -4445,6 +4536,19 @@ API of the `mllc` library crate.)
 
 ### Changed
 
+- **A local binding group that is not closed is not generalized**
+  (breaking for a program that used such a binding at two types; Q23).
+  `f x = (g 1, g True) where g y = (x, y)` compiled; GHC rejects it
+  whenever `GADTs` or `TypeFamilies` are on (`MonoLocalBinds`), which
+  they always are here and in the oracle's pragmas, and mata-ll now
+  follows it: a `let`/`where` group without signatures that mentions a
+  parameter of the enclosing function, a pattern- or `<-`-bound
+  variable, or a local binding whose type is still open keeps one type.
+  The same rule gives a helper in `ST` that mentions such a variable one
+  `s`, so `runST (go 0)` over it is refused ("would escape"), as in GHC.
+  A type signature on the binding generalizes it in both cases. See the
+  entry under Fixed, "A local binding group is typed the way the report
+  says", for the whole rule.
 - **A field list in record braces cannot end in a comma** (breaking for
   a program that wrote one; Q95). `data P = P { px :: Int, py :: Int,
   }`, `P { px = 1, py = 2, }` and `r { px = 1, }` compiled; a record

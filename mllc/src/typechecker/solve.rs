@@ -841,7 +841,17 @@ impl Checker {
     /// boundary as a constraint on a variable nothing determines (an
     /// "ambiguous" `s` the where-bound helper quantified). A wanted that
     /// mentions no quantified variable is left exactly as it is.
-    pub(super) fn reduce_wanted_over(&mut self, quantified: &HashSet<TyVar>, subst: &Subst) {
+    ///
+    /// `absorbed` are the quantified variables whose constraints went into
+    /// the bindings' schemes (`local_constraints`): a residual `C a` at
+    /// one of them is the scheme's context now — owed by each use of the
+    /// binding, at the use's type — and is no longer wanted here.
+    pub(super) fn reduce_wanted_over(
+        &mut self,
+        quantified: &HashSet<TyVar>,
+        absorbed: &HashSet<TyVar>,
+        subst: &Subst,
+    ) {
         if quantified.is_empty() { return; }
         let wanted = std::mem::take(&mut self.wanted);
         for w in wanted {
@@ -850,7 +860,88 @@ impl Checker {
                 self.wanted.push(w);
                 continue;
             }
-            self.residual_wanted(&w.class, &rty, &w);
+            self.residual_wanted(&w.class, &rty, &w, absorbed);
+        }
+    }
+
+    /// What the pending wanted constraints say about the variables a
+    /// local binding group could quantify (`candidates`), for a group
+    /// that is generalized WITH its constraints (a closed group of
+    /// function bindings — the monomorphism restriction does not apply):
+    ///
+    ///   * `simple`: the constraints that come down to a class at a bare
+    ///     candidate variable (`Show a`; `Show [a]` through the list
+    ///     instance) — the context of the generalized scheme, GHC's
+    ///     inferred context;
+    ///   * `pinned`: the variables that must stay monomorphic all the
+    ///     same, because a constraint on them cannot be put in that form
+    ///     here — one stuck on a shape no instance decides (`Show (f a)`,
+    ///     an unreduced family application; GHC would quantify over the
+    ///     constraint as it stands), or one raised under the givens of a
+    ///     pattern match inside the binding, which may be what solves it
+    ///     (the rule `constraint_bound_vars` states).
+    ///
+    /// `outer` is what the matches AROUND the group give
+    /// (`Checker::region` where the group stands). A constraint raised
+    /// under exactly those givens was raised by the group's own code
+    /// outside any match of its own, and they cannot be what solves it at
+    /// a variable the group quantifies — they are about the types of the
+    /// enclosing definition; only the givens of a match inside a binding
+    /// pin.
+    pub(super) fn local_constraints(
+        &self,
+        subst: &Subst,
+        candidates: &HashSet<TyVar>,
+        outer: Option<&std::rc::Rc<Givens>>,
+    ) -> (Vec<(String, TyVar)>, HashSet<TyVar>) {
+        let mut simple: Vec<(String, TyVar)> = Vec::new();
+        let mut pinned: HashSet<TyVar> = HashSet::new();
+        for Wanted { class, ty: cty, givens, .. } in &self.wanted {
+            let rty = cty.apply_subst(subst);
+            if !rty.free_vars().iter().any(|v| candidates.contains(v)) { continue; }
+            let own_givens = givens.as_ref()
+                .filter(|g| !outer.is_some_and(|o| std::rc::Rc::ptr_eq(o, g)));
+            if let Some(g) = own_givens {
+                let before = pinned.len();
+                self.collect_constraint_bound_vars(class, &rty, &mut pinned);
+                if pinned.len() > before {
+                    for cg in &g.classes {
+                        pinned.extend(cg.ty.apply_subst(subst).free_vars());
+                    }
+                }
+                continue;
+            }
+            let mut leaves: Vec<(String, Ty)> = Vec::new();
+            self.residual_leaves(class, &rty, &mut leaves);
+            for (lc, lty) in leaves {
+                match lty {
+                    Ty::Var(v) => {
+                        if !simple.iter().any(|(c, sv)| *c == lc && *sv == v) {
+                            simple.push((lc, v));
+                        }
+                    }
+                    other => pinned.extend(other.free_vars()),
+                }
+            }
+        }
+        (simple, pinned)
+    }
+
+    /// What `class ty` comes down to once reduced through the givens and
+    /// the instances: every constraint of the reduction that is not
+    /// satisfied outright — at a variable, at a shape nothing decides
+    /// here, or at a type with no instance.
+    pub(super) fn residual_leaves(&self, class: &str, ty: &Ty, out: &mut Vec<(String, Ty)>) {
+        match self.entail_step(class, ty) {
+            Entailment::Satisfied => {}
+            Entailment::Demands { subs, .. } => {
+                for (c, t) in &subs {
+                    self.residual_leaves(c, t, out);
+                }
+            }
+            Entailment::Deferred | Entailment::Stuck | Entailment::Failed => {
+                out.push((class.to_string(), ty.clone()));
+            }
         }
     }
 
@@ -858,7 +949,10 @@ impl Checker {
     /// where it cannot be decided here (a variable, an undecided shape) or
     /// never holds (the boundary reports it), its demands' residuals where
     /// an instance reduces it, nothing where it is satisfied outright.
-    fn residual_wanted(&mut self, class: &str, ty: &Ty, of: &Wanted) {
+    fn residual_wanted(&mut self, class: &str, ty: &Ty, of: &Wanted, absorbed: &HashSet<TyVar>) {
+        if let Ty::Var(v) = ty && absorbed.contains(v) {
+            return;
+        }
         let step = match self.entail_step(class, ty) {
             Entailment::Deferred | Entailment::Stuck | Entailment::Failed => None,
             Entailment::Satisfied => Some(Vec::new()),
@@ -873,7 +967,7 @@ impl Checker {
             }),
             Some(subs) => {
                 for (c, t) in subs {
-                    self.residual_wanted(&c, &t, of);
+                    self.residual_wanted(&c, &t, of, absorbed);
                 }
             }
         }
@@ -950,6 +1044,20 @@ impl Checker {
                 }
             };
             self.want(class_name, wanted);
+        }
+    }
+
+    /// A use of a local binding owes the context of its scheme
+    /// (`Scheme::context`) at the use's instantiation — exactly what a use
+    /// of a top-level function owes its declared context
+    /// (`emit_use_constraints`).
+    pub(super) fn emit_scheme_context(&mut self, scheme: &Scheme, inst_map: &HashMap<TyVar, Ty>) {
+        if scheme.context.is_empty() {
+            return;
+        }
+        let inst = Subst::from_map(inst_map.clone());
+        for (class, arg) in &scheme.context {
+            self.want(class.clone(), arg.apply_subst(&inst));
         }
     }
 
@@ -1037,11 +1145,7 @@ impl Checker {
             // use — and each instance — instantiates them independently.
             let mut qmults = Vec::new();
             ty.collect_rigid_mults(&mut qmults);
-            self.env.insert(method.name.clone(), Scheme {
-                vars: qvars,
-                mult_vars: qmults,
-                ty: ty.clone(),
-            });
+            self.env.insert(method.name.clone(), Scheme::poly(qvars, qmults, ty.clone()));
 
             // Synthesize the class constraint carried by this method, exactly
             // as the builtin classes register it by hand (method_constraints
@@ -2183,6 +2287,9 @@ impl Checker {
                     self.fn_contexts.insert(mangled_name.clone(),
                         FnContext { declared, ..FnContext::default() });
                 }
+                // The class variable scopes over the default method's body
+                // (`scoped_tyvars`); here it is the instance's type.
+                self.class_scoped = Some((class_info.type_var.clone(), fresh_target_ty.clone()));
                 if let Some(tfun) = self.check_function(&mangled_name, default_clauses, &specialized_ty) {
                     result_fns.push(tfun);
                 }

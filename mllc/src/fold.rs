@@ -396,6 +396,7 @@ fn subst_literals(expr: TExpr, env: &HashMap<&str, &TLiteral>) -> TExpr {
                         name: b.name,
                         patterns: b.patterns,
                         body: subst_literals(b.body, &own),
+                        scheme: b.scheme,
                     }
                 })
                 .collect();

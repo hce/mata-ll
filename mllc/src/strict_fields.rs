@@ -169,7 +169,7 @@ impl Cx {
         }
         let name = self.fresh("a");
         let var = TExpr::new(TExprKind::Var(name.clone()), e.ty.clone());
-        binds.push(TLocalDef { name, patterns: Vec::new(), body: e });
+        binds.push(TLocalDef { name, patterns: Vec::new(), body: e, scheme: None });
         var
     }
 

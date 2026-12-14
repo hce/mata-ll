@@ -834,11 +834,55 @@ pub struct Scheme {
     /// never held to.
     pub mult_vars: Vec<u32>,
     pub ty: Ty,
+    /// The class constraints of a LOCAL binding's scheme (`forall a. Show
+    /// a => a -> String`), each over the scheme's quantified variables: a
+    /// `where`/`let` binding generalized with the constraints its body
+    /// left on the variables it quantifies, or one whose signature has a
+    /// context. A use owes each at its instantiation. Empty for every
+    /// other scheme: a top-level function's context lives in
+    /// `Checker::fn_contexts`, a class method's in its class.
+    pub context: Vec<(String, Ty)>,
+    /// What kind of binder the scheme belongs to (`Binder`).
+    pub binder: Binder,
+}
+
+/// What binds a name of the type environment, as far as the rule for
+/// generalizing a local binding asks (GHC's MonoLocalBinds, which GADTs
+/// and TypeFamilies switch on: a local binding group is generalized only
+/// when it is CLOSED). The rule is GHC's `isClosedBndrGroup`:
+///
+///   * a top-level or imported name is closed (`Global`);
+///   * a lambda-, case-, pattern- or do-bound variable is not (`Lambda`);
+///   * a `let`/`where`-bound name is closed (`Let { closed: true, .. }`)
+///     when its group was generalized, its own right-hand side mentions no
+///     open variable and its type has no free type variable; otherwise it
+///     is open, and `type_closed` says whether its TYPE is closed all the
+///     same — which is what a group that mentions it needs to be
+///     generalized (a binding with a signature that names no enclosing
+///     type variable, `n :: Int; n = x`, is such a name: nothing a group
+///     could quantify can occur in its type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binder {
+    Global,
+    Lambda,
+    /// `group` names the declaration group the binding belongs to
+    /// (`Checker::open_groups`).
+    Let { closed: bool, type_closed: bool, group: u32 },
 }
 
 impl Scheme {
     pub fn mono(ty: Ty) -> Scheme {
-        Scheme { vars: vec![], mult_vars: vec![], ty }
+        Scheme { vars: vec![], mult_vars: vec![], ty, context: vec![], binder: Binder::Global }
+    }
+
+    /// The scheme of a variable a lambda, a pattern or a `<-` binds.
+    pub fn lambda(ty: Ty) -> Scheme {
+        Scheme { vars: vec![], mult_vars: vec![], ty, context: vec![], binder: Binder::Lambda }
+    }
+
+    /// A quantified scheme without a context, of a global name.
+    pub fn poly(vars: Vec<TyVar>, mult_vars: Vec<u32>, ty: Ty) -> Scheme {
+        Scheme { vars, mult_vars, ty, context: vec![], binder: Binder::Global }
     }
 
     pub fn apply_subst(&self, subst: &Subst) -> Scheme {
@@ -848,22 +892,26 @@ impl Scheme {
         // actually binds one of this scheme's bound variables.
         let needs_restrict = self.vars.iter().any(|v| subst.map.contains_key(v))
             || self.mult_vars.iter().any(|id| subst.mults.contains_key(id));
-        let ty = if needs_restrict {
-            let mut restricted = subst.clone();
+        let restricted;
+        let subst = if needs_restrict {
+            let mut r = subst.clone();
             for v in &self.vars {
-                restricted.remove(v);
+                r.remove(v);
             }
             for id in &self.mult_vars {
-                restricted.remove_mult(*id);
+                r.remove_mult(*id);
             }
-            self.ty.apply_subst(&restricted)
+            restricted = r;
+            &restricted
         } else {
-            self.ty.apply_subst(subst)
+            subst
         };
         Scheme {
             vars: self.vars.clone(),
             mult_vars: self.mult_vars.clone(),
-            ty,
+            ty: self.ty.apply_subst(subst),
+            context: self.context.iter().map(|(c, t)| (c.clone(), t.apply_subst(subst))).collect(),
+            binder: self.binder,
         }
     }
 
@@ -2847,14 +2895,6 @@ pub enum DiagnosticKind {
     PatternArgCount { constructor: String, expected: usize, got: usize },
     NonExhaustive(String),
     TypeSigMismatch { name: String, declared: Ty, inferred: Ty },
-    /// A `where`/`let` binding's signature carries a class context
-    /// (`h :: Show a => a -> String`). mata-ll keeps local bindings
-    /// monomorphic in their class-constrained variables (one Lua closure,
-    /// no per-use specialization below the top level — see HASKDIFF), so
-    /// the polymorphism such a signature declares cannot be honored;
-    /// rejected up front rather than accepted at one type and failing
-    /// confusingly at a second. `sig` is the signature as written.
-    LocalSigConstrained { name: String, sig: String },
     /// A `where`/`let` binding's body does not have its declared type.
     /// `declared` is the signature as written (source variable names);
     /// `shadowed` names a signature variable that spells the same as a rigid
@@ -3121,13 +3161,9 @@ impl Diagnostic {
                 write!(f, "Type signature for the local binding '{}' doesn't match: declared {}, inferred {}",
                     name, declared, inferred)?;
                 if let Some(v) = shadowed {
-                    write!(f, " — the '{}' of this local signature is a new type variable, not the '{}' of the enclosing signature: a local signature's variables are its own (as in Haskell without ScopedTypeVariables)",
+                    write!(f, " — the '{}' of this local signature is a new type variable, not the '{}' of the enclosing signature: a local signature's variables are its own unless the enclosing signature binds them with a written 'forall' (GHC's ScopedTypeVariables)",
                         v, v)?;
                 }
-            }
-            DiagnosticKind::LocalSigConstrained { name, sig } => {
-                write!(f, "The type signature for the local binding '{}' has a class context ('{}'), which a where- or let-bound binding cannot carry: a local binding is one Lua closure, and a class-polymorphic local would need the per-use specialization that only top-level functions get. Bind '{}' at the top level with this signature, or drop the context and let the binding be inferred at the one type it is used at",
-                    name, sig, name)?
             }
             DiagnosticKind::NoInstance { class, ty } => {
                 write!(f, "No instance for '{} {}'", class, paren_ty(&ty))?

@@ -758,6 +758,56 @@ skolem/rigid variable is a node of its own, \texttt{Ty::Skolem}.  Substitutions 
 applied iteratively (not recursively) to avoid stack overflow on deeply nested
 bind chains.
 
+\subsection{Local Declaration Groups}
+
+A \texttt{where} group and a \texttt{let} group are checked by one
+procedure (\texttt{open\_local\_group}, \texttt{enter\_local\_unit},
+\texttt{close\_local\_unit} in \texttt{typechecker/infer.rs}).  Every
+name is registered first --- a binding with a signature at its declared
+scheme, context included; the others at a monomorphic type --- and the
+bindings are then checked in dependency order
+(\texttt{typechecker/groups.rs}: the free variables of each binding, and
+\texttt{dependency\_groups}, the Tarjan walk of the kind prepass, over
+them).  The components of the full ``uses'' relation decide whether a
+component is generalized at all: GHC's rule under
+\texttt{MonoLocalBinds}, which \texttt{GADTs} and \texttt{TypeFamilies}
+imply --- every free variable outside the component must be global, a
+closed \texttt{let} binder, or a \texttt{let} binder with a closed type
+(\texttt{types::Binder}, kept on each scheme of the environment).  Inside
+a component the relation without the uses of bindings that have
+signatures gives the units inferred and generalized together.  A unit
+under the monomorphism restriction keeps the variables a pending class
+constraint needs; a unit of function bindings is generalized with its
+constraints, which become the context of its schemes
+(\texttt{Scheme::context}, \texttt{local\_constraints}) and are owed by
+each use (\texttt{emit\_scheme\_context}).  The typed bindings keep
+their source order: the dependency order is an order of typing only.
+Nor do the tree's types depend on it: a variable a binding was
+generalized over without a constraint, which every use instantiates at
+one type and which the group's own code uses, is bound to that type at
+the end of \texttt{check\_function}
+(\texttt{settle\_local\_generality}) --- the type the binding had when
+the group was typed as one.
+
+A binding with a signature is checked with the signature's own variables
+rigid; the constraints its body raises are reduced through the instances
+and solved by the signature's context where they come down to one of
+those variables (\texttt{check\_local\_sig}).  The variables an
+enclosing signature binds with a written \texttt{forall}, the variables
+of an instance head and the class variable in a default method scope
+over the definition (\texttt{Checker::scoped\_tyvars}).
+
+A local binding whose scheme has a class context does not leave the
+checker.  \texttt{specialize\_locals}
+(\texttt{typechecker/localspec.rs}), at the end of
+\texttt{check\_function}, replaces it by one copy per type it is used
+at --- the key of a use is what the use binds the constrained variables
+to --- and rewrites each use to its copy; a binding with one key keeps
+its name, one with several has copies \texttt{name\textperiodcentered 1},
+\texttt{name\textperiodcentered 2}, \ldots, an unused one is dropped.  Polymorphic
+recursion (more than 17 keys) and a use at a hidden type of a pattern
+match are compile errors, documented in \texttt{HASKDIFF.md}.
+
 \subsection{Kinds}
 
 Kinds live in \texttt{types.rs} (\texttt{Kind}: \texttt{Type},

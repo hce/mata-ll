@@ -5,10 +5,9 @@
 -- helper used at two types works; the widened-instantiation arity hole
 -- this opened for locals is closed by the local_fn_arity split machinery
 -- (a generalized `helper k = k` used at a function type is called through
--- the same over-application split as a top-level callee). What stays
--- monomorphic, deliberately (Q37, documented in HASKDIFF): variables
--- carrying an unresolved CLASS constraint — one Lua closure cannot be
--- class-polymorphic.
+-- the same over-application split as a top-level callee). (Helpers with
+-- class constraints, and which groups are generalized at all:
+-- local_class_polymorphism.mll, local_dependency_groups.mll.)
 
 pair :: ([Int], [String])
 pair = (go 1, go "s")

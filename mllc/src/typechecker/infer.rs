@@ -29,6 +29,19 @@ pub(super) struct LocalSig {
     declared: Ty,
     /// Fresh name → source name, so a diagnostic prints what was written.
     source_names: HashMap<String, String>,
+    /// The signature's class context, over the variables of `ty`: what a
+    /// use of the binding owes at its instantiation and what the binding's
+    /// body may assume.
+    context: Vec<(String, Ty)>,
+    /// The variables of `ty` the signature quantifies — all of them
+    /// except those an enclosing signature's written `forall` brings into
+    /// scope (`Checker::scoped_tyvars`), which are the enclosing
+    /// definition's.
+    own_vars: Vec<TyVar>,
+    /// The variables the signature binds with a written `forall`, by
+    /// source name: they scope over the binding's body, for the local
+    /// signatures and ascriptions inside it (`Checker::scoped_tyvars`).
+    scoped: Vec<(String, Ty)>,
 }
 
 /// The types of the first `width` arguments of the function type `ty`,
@@ -177,6 +190,50 @@ fn pattern_binding_spans(binds: &[LocalDef]) -> Vec<Span> {
     binds.iter().filter(|ld| is_pattern_binding(ld)).filter_map(|ld| ld.span).collect()
 }
 
+/// The bindings of a local group as NAMES, in source order of their first
+/// equation (a function of several equations is one binding): the index
+/// of each name's first `LocalDef`, and each name's position in that
+/// list — its slot.
+fn local_slots(binds: &[LocalDef]) -> (Vec<usize>, HashMap<&str, usize>) {
+    let mut first_of: Vec<usize> = Vec::new();
+    let mut slot_of: HashMap<&str, usize> = HashMap::new();
+    for (idx, ld) in binds.iter().enumerate() {
+        if !slot_of.contains_key(ld.name.as_str()) {
+            slot_of.insert(ld.name.as_str(), first_of.len());
+            first_of.push(idx);
+        }
+    }
+    (first_of, slot_of)
+}
+
+/// A local declaration group while it is checked (`open_local_group`):
+/// everything per binding is indexed by the binding's slot
+/// (`local_slots`).
+struct GroupState {
+    /// The units the group is checked in, and what each binding mentions.
+    groups: groups::Groups,
+    /// The signature of each binding that has one.
+    sigs: Vec<Option<LocalSig>>,
+    /// The type each binding is registered at.
+    reg_tys: Vec<Ty>,
+    /// The outer scheme each binding shadows, if any.
+    shadowed: Vec<Option<Scheme>>,
+    /// The bindings whose signature or definition failed.
+    failed: Vec<bool>,
+    /// The bindings with an equation that takes no arguments (a simple
+    /// binding or a pattern binding): the monomorphism restriction.
+    value: Vec<bool>,
+    /// For each component of the full dependency relation, once its first
+    /// unit is entered: may it be generalized (`enter_local_unit`)?
+    outer_closed: Vec<Option<bool>>,
+    /// What the pattern matches around the group give (`Checker::region`
+    /// where the group stands).
+    region: Option<std::rc::Rc<Givens>>,
+    /// The group's number, on its bindings' schemes (`Binder::Let`) and in
+    /// `Checker::open_groups` while its bindings are checked.
+    uid: u32,
+}
+
 /// The two kinds of local binding group (`local_binding_frame`).
 #[derive(Clone, Copy)]
 enum LocalGroup {
@@ -321,13 +378,22 @@ impl Checker {
     /// not contradict each other either.
     fn marker_scheme(&mut self) -> Scheme {
         let a = self.fresh_tyvar("_err");
-        Scheme { vars: vec![a.clone()], mult_vars: vec![], ty: Ty::Var(a) }
+        Scheme::poly(vec![a.clone()], vec![], Ty::Var(a))
     }
 
     // --- Function checking ---
 
     pub(super) fn check_function(&mut self, name: &str, clauses: &[Clause], declared_ty: &Ty) -> Option<TFunction> {
         self.current_fn = Some(name.to_string());
+        // (Taken here, so that no return below leaves it for the next
+        // definition.)
+        let class_scoped = self.class_scoped.take();
+        self.local_schemes = false;
+        self.local_insts.clear();
+        self.local_quantified.clear();
+        self.local_unconstrained.clear();
+        self.open_groups.clear();
+        self.group_parents.clear();
         self.wanted.clear();
         self.wanted_eqs = std::rc::Rc::new(Vec::new());
         self.eq_givens.clear();
@@ -452,6 +518,38 @@ impl Checker {
         // pre-freshened names.
         let name_to_var: HashMap<String, TyVar> = fresh_ty.free_vars()
             .into_iter().map(|v| (v.name.clone(), v)).collect();
+        // The variables that scope over the body (GHC's
+        // ScopedTypeVariables): those the signature binds with a written
+        // `forall`; for an instance method, the variables of the instance
+        // head; for a class's default method, the class variable — which
+        // is the instance's type where the default is checked. A local
+        // signature that names one means this definition's variable,
+        // rigid as it is here (`read_local_sig`).
+        self.scoped_tyvars.clear();
+        if let Some((class_var, at)) = class_scoped {
+            let at = at.apply_subst(&Subst::from_map(sig_skolems.clone()));
+            self.scoped_tyvars.push((class_var, at));
+        }
+        {
+            let mut t = declared_ty;
+            while let Ty::Forall(v, inner) = t {
+                if let Some(sk) = renames.get(&v.name)
+                    .and_then(|fresh| name_to_var.get(fresh))
+                    .and_then(|tv| sig_skolems.get(tv))
+                {
+                    self.scoped_tyvars.push((v.name.clone(), sk.clone()));
+                }
+                t = inner;
+            }
+            for (fresh, tv) in &name_to_var {
+                if let Some(src) = self.instance_var_spelling.get(fresh)
+                    && let Some(sk) = sig_skolems.get(tv)
+                    && !self.scoped_tyvars.iter().any(|(n, _)| n == src)
+                {
+                    self.scoped_tyvars.push((src.clone(), sk.clone()));
+                }
+            }
+        }
         // Alongside `at_use`, collect the declared context as (class,
         // freshened variable) pairs: the actual freshened signature TyVar
         // (with its id), so it can be resolved through the clause substitution
@@ -691,6 +789,16 @@ impl Checker {
                 overall_subst = overall_subst.merge(&default_subst);
             }
         }
+        // ---- What a local binding was generalized over and every use
+        // gives the same type, the group's own code included, is that
+        // type (`settle_local_generality`). After the defaults, which
+        // decide what the uses' types finally are. ----
+        {
+            let settled = self.settle_local_generality(&overall_subst, &demote);
+            if !settled.is_type_empty() {
+                overall_subst = overall_subst.merge(&settled);
+            }
+        }
         let final_ty = fresh_ty.apply_subst(&overall_subst).demote_skolems(&demote);
         let tclauses: Vec<TClause> = tclauses.into_iter()
             .map(|c| {
@@ -767,6 +875,7 @@ impl Checker {
         }
 
         self.current_fn = None;
+        self.scoped_tyvars.clear();
 
         if tclauses.is_empty() && !clauses.is_empty() {
             return None;
@@ -792,6 +901,13 @@ impl Checker {
         // The usage check is the last reader of the cases as written; every
         // later stage gets an alternative to evaluate.
         let mut tfun = tfun;
+        // And of the local bindings as written: a class-polymorphic one
+        // becomes one copy per type it is used at (`localspec.rs`), so
+        // that nothing after the checker meets a local scheme.
+        if self.local_schemes {
+            self.specialize_locals(name, &mut tfun.clauses);
+            self.local_schemes = false;
+        }
         if let Some(given) = unusable {
             let arity = tfun.clauses.first().map_or(0, |c| c.patterns.len());
             let mut result = &tfun.ty;
@@ -1392,19 +1508,26 @@ impl Checker {
         skolems_before: usize,
     ) -> Result<(TClause, Subst), DiagnosticKind> {
 
-        // Pre-register where-bound names so the group is mutually recursive
-        // (a binding sees itself and its siblings at the shared monomorphic
-        // variable while the group is inferred). Shadowed outer schemes are
-        // saved: generalization below is over the OUTER environment.
-        let mut where_reg_tys: Vec<Ty> = Vec::with_capacity(clause.where_binds.len());
-        let mut where_shadowed: Vec<Option<Scheme>> = Vec::with_capacity(clause.where_binds.len());
-        let mut where_sigs: Vec<Option<LocalSig>> = Vec::with_capacity(clause.where_binds.len());
-        let mut unsigned: Vec<&str> = Vec::new();
-        for ld in &clause.where_binds {
-            // A binding with a signature (C6) is registered at its DECLARED
-            // type, generalized over the signature's own variables, so a
-            // sibling checked earlier already uses it polymorphically — the
-            // rigid check against the body comes in check_where_binding.
+        // The where group, checked as a declaration group is (Haskell 2010
+        // §4.5): every name is registered first — a binding with a
+        // signature (C6) at its DECLARED scheme, the others at a fresh
+        // monomorphic type, so the group is mutually recursive — and the
+        // bindings are then checked in dependency order, each unit
+        // generalized before the units that use it are checked
+        // (`open_local_group`, `close_local_unit`; the same procedure as a
+        // `let` group's, `infer_let_group`). Shadowed outer schemes are
+        // saved: generalization is over the OUTER environment.
+        let where_patterns = pattern_binding_spans(&clause.where_binds);
+        let (first_of, slot_of) = local_slots(&clause.where_binds);
+        let mut where_sigs: Vec<Option<LocalSig>> = Vec::with_capacity(first_of.len());
+        let mut where_reg_tys: Vec<Ty> = Vec::with_capacity(first_of.len());
+        // The bindings whose definition failed: each is the marker at its
+        // uses (`recover`), so nothing that uses one is reported for it. A
+        // binding whose signature could not be read has no type to be
+        // used at: it is the marker, like one whose body failed.
+        let mut where_failed: Vec<bool> = Vec::with_capacity(first_of.len());
+        for &first in &first_of {
+            let ld = &clause.where_binds[first];
             let sig_errors = self.errors.len();
             let sig = match self.local_sig(ld) {
                 Ok(sig) => sig,
@@ -1415,11 +1538,7 @@ impl Checker {
                     None
                 }
             };
-            // A binding whose signature could not be read has no type to
-            // be used at: it is the marker, like one whose body failed.
-            if self.errors.len() > sig_errors {
-                unsigned.push(ld.name.as_str());
-            }
+            where_failed.push(self.errors.len() > sig_errors);
             let reg_ty = if let Some(sig) = &sig {
                 sig.ty.clone()
             } else if ld.patterns.is_empty() {
@@ -1433,84 +1552,56 @@ impl Checker {
                 }
                 fn_ty
             };
-            // The binder's type is determined by its body/uses; record it so
-            // constraints over its variables are not flagged as ambiguous.
-            self.binder_types.push(reg_ty.clone());
-            where_shadowed.push(local_env.remove(&ld.name));
-            let scheme = if sig.is_some() {
-                self.generalize(&local_env, &reg_ty)
-            } else {
-                Scheme::mono(reg_ty.clone())
-            };
-            local_env.insert(ld.name.clone(), scheme);
             where_reg_tys.push(reg_ty);
             where_sigs.push(sig);
         }
-        let where_group: Vec<String> = clause.where_binds.iter().map(|ld| ld.name.clone()).collect();
+        let mut group = self.open_local_group(
+            &clause.where_binds, &mut local_env, where_sigs, where_reg_tys, where_failed);
+        let where_group: Vec<String> = group.groups.names.clone();
 
         // A19: the where-bindings are checked BEFORE the clause body — they
         // used to be checked after it, so the body's uses drove their types
         // through the shared monomorphic variable and a polymorphic helper
-        // used at two types could not exist. Checking the definitions first
-        // lets each binding be GENERALIZED like a `let` group.
-        let mut twhere = Vec::new();
-        // The bindings whose definition failed: each is the marker at its
-        // uses (`recover`), so nothing that uses one is reported for it.
-        let mut where_failed: HashSet<&str> = unsigned.into_iter().collect();
-        let where_patterns = pattern_binding_spans(&clause.where_binds);
-        for (ld, sig) in clause.where_binds.iter().zip(&where_sigs) {
-            let errors_before = self.errors.len();
-            let tdef = self.in_binding(local_binding_frame(ld, LocalGroup::Where, &where_patterns), |ck| {
-                ck.check_where_binding(
-                    ld, sig.as_ref(), fun_ty, &where_group, clause.span, ctx, &local_env, &mut subst,
-                )
-            })?;
-            if self.errors.len() > errors_before {
-                where_failed.insert(ld.name.as_str());
+        // used at two types could not exist. The typed bindings are kept
+        // in the order the program wrote them: the dependency order is the
+        // order of TYPING only, and what is emitted, and when a binding is
+        // evaluated, does not depend on it.
+        let mut twhere: Vec<Option<TLocalDef>> = clause.where_binds.iter().map(|_| None).collect();
+        for unit in 0..group.groups.units.len() {
+            self.enter_local_unit(&mut group, unit, &mut local_env, &subst);
+            let slots = group.groups.units[unit].slots.clone();
+            for (idx, ld) in clause.where_binds.iter().enumerate() {
+                let slot = slot_of[ld.name.as_str()];
+                if !slots.contains(&slot) {
+                    continue;
+                }
+                let errors_before = self.errors.len();
+                let sig = group.sigs[slot].as_ref();
+                let tdef = self.in_binding(local_binding_frame(ld, LocalGroup::Where, &where_patterns), |ck| {
+                    ck.check_where_binding(
+                        ld, sig, fun_ty, &where_group, clause.span, ctx, &local_env, &mut subst,
+                    )
+                })?;
+                if self.errors.len() > errors_before {
+                    group.failed[slot] = true;
+                }
+                twhere[idx] = Some(tdef);
             }
-            twhere.push(tdef);
+            // Generalize the unit over the outer environment
+            // (`close_local_unit`).
+            for (slot, scheme) in self.close_local_unit(&mut group, unit, &mut local_env, &subst) {
+                for (idx, ld) in clause.where_binds.iter().enumerate() {
+                    if slot_of[ld.name.as_str()] == slot && let Some(tdef) = &mut twhere[idx] {
+                        tdef.scheme = scheme.clone();
+                    }
+                }
+            }
         }
+        self.end_local_group(&group);
+        let twhere: Vec<TLocalDef> = twhere.into_iter().flatten().collect();
         self.local_function_coverage(&clause.where_binds, LocalGroup::Where, &where_patterns, |last| {
-            where_reg_tys[last].apply_subst(&subst)
+            group.reg_tys[slot_of[clause.where_binds[last].name.as_str()]].apply_subst(&subst)
         });
-
-        // Generalize each where-binding over the outer environment, exactly
-        // infer_let_group's step: the group's own registrations come out
-        // (restoring any shadowed outer scheme), each binding's resolved
-        // type is generalized, and — the monomorphism restriction, plus the
-        // deliberate Q37 deviation documented there and in HASKDIFF.md — a
-        // variable still carrying an unresolved class constraint stays
-        // monomorphic: a where-binding is ONE Lua closure, and a
-        // class-polymorphic local would need the per-use specialization
-        // monomorphization performs only for top-level functions.
-        for (ld, old) in clause.where_binds.iter().zip(where_shadowed) {
-            local_env.remove(&ld.name);
-            if let Some(old_scheme) = old {
-                local_env.insert(ld.name.clone(), old_scheme.apply_subst(&subst));
-            }
-        }
-        let mut constraint_bound = self.constraint_bound_vars(&subst);
-        // Nor is a variable generalized that an equality still waiting
-        // mentions (`equality_bound_vars`).
-        constraint_bound.extend(self.equality_bound_vars(&subst));
-        let mut where_schemes: Vec<Scheme> = Vec::with_capacity(clause.where_binds.len());
-        let mut quantified: HashSet<TyVar> = HashSet::new();
-        for (ld, reg_ty) in clause.where_binds.iter().zip(&where_reg_tys) {
-            if where_failed.contains(ld.name.as_str()) {
-                where_schemes.push(self.marker_scheme());
-                continue;
-            }
-            let bind_ty = reg_ty.apply_subst(&subst);
-            let genv = local_env.applied(&subst);
-            let mut scheme = self.generalize(&genv, &bind_ty);
-            scheme.vars.retain(|v| !constraint_bound.contains(v));
-            quantified.extend(scheme.vars.iter().cloned());
-            where_schemes.push(scheme);
-        }
-        self.reduce_wanted_over(&quantified, &subst);
-        for (ld, scheme) in clause.where_binds.iter().zip(where_schemes) {
-            local_env.insert(ld.name.clone(), scheme);
-        }
 
         let mut tguards = Vec::new();
         let tbody;
@@ -1667,7 +1758,15 @@ impl Checker {
         // scheme).
         let errors_before = self.errors.len();
         let mark = self.pending_mark();
+        // Where the constraints the body raises begin (`check_local_sig`
+        // solves those about the signature's variables).
+        let wanted_mark = self.wanted.len();
+        // (The variables the binding's signature binds with a written
+        // `forall` scope over its body.)
+        let scoped_mark = self.scoped_tyvars.len();
+        self.scoped_tyvars.extend(sig.iter().flat_map(|s| s.scoped.iter().cloned()));
         let inferred = self.in_region(&SkolemMap::new(), pat_mark, |ck| ck.infer_expr(&ld.body, &env));
+        self.scoped_tyvars.truncate(scoped_mark);
         let (texpr, body_ty, bs) = match inferred {
             Ok(inferred) => inferred,
             Err(e) => {
@@ -1707,7 +1806,7 @@ impl Checker {
         if let Some(sig) = sig
             && !binding_errored
         {
-            match self.check_local_sig(&ld.name, sig, &inferred_ty, subst, local_env, group, Some(fun_ty)) {
+            match self.check_local_sig(&ld.name, sig, &inferred_ty, subst, local_env, group, Some(fun_ty), wanted_mark) {
                 Ok(us) => {
                     *subst = subst.compose(&us);
                     where_subst = where_subst.compose(&us);
@@ -1762,18 +1861,22 @@ impl Checker {
             name: ld.name.clone(),
             patterns: tpatterns.into_iter().map(|p| p.apply_subst(&where_subst)).collect(),
             body: if is_function { texpr.apply_subst(&where_subst) } else { texpr },
+            scheme: None,
         })
     }
 
-    /// Infer a `let` / do-`let` binding group as **mutually recursive**, then
-    /// generalize each binding over the outer environment (let-polymorphism).
+    /// Infer a `let` / do-`let` binding group: a declaration group
+    /// (Haskell 2010 §4.5), mutually recursive, checked in dependency
+    /// order and generalized one unit at a time.
     ///
-    /// Every name is pre-registered with a fresh monomorphic type variable
-    /// before any body is inferred, so a binding may reference itself and its
-    /// siblings (e.g. `fib = [1,1] ++ zipWith (+) fib (drop 1 fib)`). This
-    /// mirrors the recursive `where`/top-level handling; the difference is the
-    /// final generalization step, which `where` omits but `let` needs to keep
-    /// `let i = \x -> x in (i 1, i True)` working.
+    /// Every name is registered before any body is inferred, so a binding
+    /// may reference itself and its siblings (e.g. `fib = [1,1] ++ zipWith
+    /// (+) fib (drop 1 fib)`), and a binding is polymorphic for the
+    /// bindings that depend on it wherever it stands in the group (`let {
+    /// h = (g 1, g True); g = \x -> x }`). The procedure — registration,
+    /// the units, their generalization — is the one a `where` group goes
+    /// through (`check_clause_rhs`): `open_local_group`,
+    /// `enter_local_unit`, `close_local_unit`.
     ///
     /// Returns the typed bindings, the environment extended with the
     /// generalized schemes (for the body / subsequent statements), and the
@@ -1797,33 +1900,30 @@ impl Checker {
         mut env: TypeEnv,
         mut subst: AccSubst,
     ) -> Result<(Vec<TLocalDef>, TypeEnv, AccSubst), DiagnosticKind> {
-        // Pre-register fresh monomorphic vars for the whole group so bindings
-        // can see themselves and each other during inference. ONE
-        // registration per NAME: a multi-equation local function is several
-        // adjacent LocalDefs of one name (the binding-group representation
-        // shared with where blocks; the parser has grouped and checked
-        // them), and every equation is typed at the name's one shared
-        // variable. A shadowed outer scheme is saved so it can come back
-        // for the generalization step — generalization is over the OUTER
-        // environment, which still contains it.
-        let mut names: Vec<String> = Vec::new();
-        let mut slot_of: HashMap<&str, usize> = HashMap::new();
-        let mut fresh_tys: Vec<Ty> = Vec::new();
-        let mut shadowed: Vec<Option<Scheme>> = Vec::new();
-        let mut sigs: Vec<Option<LocalSig>> = Vec::new();
-        let mut unsigned: Vec<bool> = Vec::new();
+        // Register every name of the group first, so bindings can see
+        // themselves and each other during inference: a binding with a
+        // signature (C6) at its declared scheme (a sibling uses it
+        // polymorphically from the start; its body is checked rigidly
+        // against the signature below), the others at a fresh monomorphic
+        // variable. ONE registration per NAME: a multi-equation local
+        // function is several adjacent LocalDefs of one name (the
+        // binding-group representation shared with where blocks; the
+        // parser has grouped and checked them), every equation is typed
+        // at the name's one shared variable, and its signature, carried on
+        // each equation, is read once. A shadowed outer scheme is saved so
+        // it can come back for the generalization step — generalization is
+        // over the OUTER environment, which still contains it.
         let let_patterns = pattern_binding_spans(binds);
-        for bind in binds {
-            if slot_of.contains_key(bind.name.as_str()) {
-                continue;
-            }
-            slot_of.insert(bind.name.as_str(), names.len());
-            names.push(bind.name.clone());
-            // A binding with a signature (C6) is registered at its declared
-            // type, generalized over the signature's own variables (a sibling
-            // uses it polymorphically from the start); its body is checked
-            // rigidly against the signature below. A multi-equation function
-            // carries the signature on each equation; it is read once.
+        let (first_of, slot_of) = local_slots(binds);
+        let mut sigs: Vec<Option<LocalSig>> = Vec::with_capacity(first_of.len());
+        let mut fresh_tys: Vec<Ty> = Vec::with_capacity(first_of.len());
+        // The bindings whose definition failed (by slot): each is the
+        // marker at its uses, as a failed where-binding is (`recover`).
+        // A mistake in one binding is reported in that binding and the
+        // group goes on, so the next binding's mistake is found too.
+        let mut unsigned: Vec<bool> = Vec::with_capacity(first_of.len());
+        for &first in &first_of {
+            let bind = &binds[first];
             // A signature that cannot be read is reported where it stands.
             let sig_errors = self.errors.len();
             let sig = self.in_binding(local_binding_frame(bind, LocalGroup::Let, &let_patterns), |ck| {
@@ -1831,161 +1931,417 @@ impl Checker {
             })?;
             // (As for a where binding: no readable signature, no type.)
             unsigned.push(self.errors.len() > sig_errors);
-            let fv = match &sig {
+            fresh_tys.push(match &sig {
                 Some(sig) => sig.ty.clone(),
                 None => self.fresh_var("_let"),
-            };
-            fresh_tys.push(fv.clone());
-            // A let binder's type is determined by its body/uses; record it so a
-            // class constraint over its variable is not flagged as ambiguous.
-            self.binder_types.push(fv.clone());
-            shadowed.push(env.remove(&bind.name));
-            let scheme = if sig.is_some() { self.generalize(&env, &fv) } else { Scheme::mono(fv) };
-            env.insert(bind.name.clone(), scheme);
+            });
             sigs.push(sig);
         }
-        let group: Vec<String> = names.clone();
+        let mut group = self.open_local_group(binds, &mut env, sigs, fresh_tys, unsigned);
+        let names: Vec<String> = group.groups.names.clone();
 
-        // Infer each equation in the recursive environment and unify its type
-        // with its name's pre-registered variable, keeping the environment
-        // substituted as bindings resolve (`apply_subst_mut` touches only
-        // affected schemes). A function equation's parameter patterns bind
-        // over its body alone (`infer_local_equation`).
-        let mut tbinds = Vec::new();
-        // The bindings whose definition failed (by slot): each is the
-        // marker at its uses, as a failed where-binding is (`recover`).
-        // A mistake in one binding is reported in that binding and the
-        // group goes on, so the next binding's mistake is found too.
-        let mut failed: Vec<bool> = unsigned;
-        for bind in binds {
-            let slot = slot_of[bind.name.as_str()];
-            let errors_before = self.errors.len();
-            let mark = self.pending_mark();
-            let checked = self.in_binding(local_binding_frame(bind, LocalGroup::Let, &let_patterns), |ck| {
-                let inferred = if bind.patterns.is_empty() {
-                    ck.infer_expr(&bind.body, &env).map(|(te, ty, s)| (te, Vec::new(), ty, s))
-                } else {
-                    ck.infer_local_equation(bind, &env)
-                };
-                // An error inside the binding that no expression or pattern of
-                // it locates is at the binding.
-                let (te, tpatterns, bind_ty, s) = inferred.inspect_err(|_| ck.blame(bind.span))?;
-                subst.compose_with(&s);
-                env.apply_subst_mut(&s);
-                // A binding with a mistake inside has no type of its own
-                // to hold against its signature or its uses.
-                if ck.errors.len() > errors_before {
-                    return Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te });
+        // The bindings are checked in DEPENDENCY ORDER (Haskell 2010
+        // §4.5.1; `groups.rs`): one unit at a time — each equation inferred
+        // in the recursive environment and unified with its name's
+        // registered type, the environment kept substituted as bindings
+        // resolve (`apply_subst_mut` touches only affected schemes) — and
+        // the unit is generalized before the units that use it are checked
+        // (`close_local_unit`). A function equation's parameter patterns
+        // bind over its body alone (`infer_local_equation`). The typed
+        // bindings stay in the order the program wrote them.
+        let mut tbinds: Vec<Option<TLocalDef>> = binds.iter().map(|_| None).collect();
+        for unit in 0..group.groups.units.len() {
+            self.enter_local_unit(&mut group, unit, &mut env, &subst);
+            let slots = group.groups.units[unit].slots.clone();
+            for (idx, bind) in binds.iter().enumerate() {
+                let slot = slot_of[bind.name.as_str()];
+                if !slots.contains(&slot) {
+                    continue;
                 }
-                if let Some(sig) = &sigs[slot] {
-                    // Rigid check against the declared type (see
-                    // check_local_sig); the unifier comes back demoted, so the
-                    // pre-registered unification below is then the identity.
-                    let us = ck.check_local_sig(&bind.name, sig, &bind_ty, &subst, &env, &group, None)
-                        .inspect_err(|_| ck.blame(bind.span))?;
+                let errors_before = self.errors.len();
+                let mark = self.pending_mark();
+                let wanted_mark = self.wanted.len();
+                let checked = self.in_binding(local_binding_frame(bind, LocalGroup::Let, &let_patterns), |ck| {
+                    // (The variables the binding's signature binds with a
+                    // written `forall` scope over its body.)
+                    let scoped_mark = ck.scoped_tyvars.len();
+                    ck.scoped_tyvars.extend(group.sigs[slot].iter().flat_map(|s| s.scoped.iter().cloned()));
+                    let inferred = if bind.patterns.is_empty() {
+                        ck.infer_expr(&bind.body, &env).map(|(te, ty, s)| (te, Vec::new(), ty, s))
+                    } else {
+                        ck.infer_local_equation(bind, &env)
+                    };
+                    ck.scoped_tyvars.truncate(scoped_mark);
+                    // An error inside the binding that no expression or pattern of
+                    // it locates is at the binding.
+                    let (te, tpatterns, bind_ty, s) = inferred.inspect_err(|_| ck.blame(bind.span))?;
+                    subst.compose_with(&s);
+                    env.apply_subst_mut(&s);
+                    // A binding with a mistake inside has no type of its own
+                    // to hold against its signature or its uses.
+                    if ck.errors.len() > errors_before {
+                        return Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te, scheme: None });
+                    }
+                    if let Some(sig) = &group.sigs[slot] {
+                        // Rigid check against the declared type (see
+                        // check_local_sig); the unifier comes back demoted, so the
+                        // registered unification below is then the identity.
+                        let us = ck.check_local_sig(&bind.name, sig, &bind_ty, &subst, &env, &names, None, wanted_mark)
+                            .inspect_err(|_| ck.blame(bind.span))?;
+                        subst.compose_with(&us);
+                        env.apply_subst_mut(&us);
+                    }
+                    // The definition against its uses in the group: at the binding.
+                    let us = ck.unify_at(&group.reg_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst), bind.span)?;
                     subst.compose_with(&us);
                     env.apply_subst_mut(&us);
-                }
-                // The definition against its uses in the group: at the binding.
-                let us = ck.unify_at(&fresh_tys[slot].apply_subst(&subst), &bind_ty.apply_subst(&subst), bind.span)?;
-                subst.compose_with(&us);
-                env.apply_subst_mut(&us);
-                Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te })
-            });
-            let tdef = match checked {
-                Ok(tdef) => tdef,
-                // Outside the check of a definition there is nobody to go
-                // on for: the error is the caller's to report.
-                Err(e) if self.ctx_stack.is_empty() => return Err(e),
-                Err(e) => {
-                    let ty = self.recover(e, mark, bind.span);
-                    TLocalDef {
-                        name: bind.name.clone(),
-                        patterns: Vec::new(),
-                        body: TExpr::new(TExprKind::Var("error".into()), ty),
+                    Ok(TLocalDef { name: bind.name.clone(), patterns: tpatterns, body: te, scheme: None })
+                });
+                let tdef = match checked {
+                    Ok(tdef) => tdef,
+                    // Outside the check of a definition there is nobody to go
+                    // on for: the error is the caller's to report.
+                    Err(e) if self.ctx_stack.is_empty() => return Err(e),
+                    Err(e) => {
+                        let ty = self.recover(e, mark, bind.span);
+                        TLocalDef {
+                            name: bind.name.clone(),
+                            patterns: Vec::new(),
+                            body: TExpr::new(TExprKind::Var("error".into()), ty),
+                            scheme: None,
+                        }
+                    }
+                };
+                group.failed[slot] |= self.errors.len() > errors_before;
+                tbinds[idx] = Some(tdef);
+            }
+            for (slot, scheme) in self.close_local_unit(&mut group, unit, &mut env, &subst) {
+                for (idx, bind) in binds.iter().enumerate() {
+                    if slot_of[bind.name.as_str()] == slot && let Some(tdef) = &mut tbinds[idx] {
+                        tdef.scheme = scheme.clone();
                     }
                 }
-            };
-            failed[slot] |= self.errors.len() > errors_before;
-            tbinds.push(tdef);
+            }
         }
+        self.end_local_group(&group);
+        let tbinds: Vec<TLocalDef> = tbinds.into_iter().flatten().collect();
         self.local_function_coverage(binds, LocalGroup::Let, &let_patterns, |last| {
-            fresh_tys[slot_of[binds[last].name.as_str()]].apply_subst(&subst)
+            group.reg_tys[slot_of[binds[last].name.as_str()]].apply_subst(&subst)
         });
 
-        // Take the group's monomorphic pre-registrations back out, restoring
-        // any shadowed outer schemes: generalization must see exactly the
-        // outer environment. A restored scheme sat outside the environment
-        // while the group was inferred, so it catches up on the accumulated
-        // substitution here (applying the already-seen prefix again is a
-        // no-op: applications resolve variables fully, so they are
-        // idempotent).
-        for (name, old) in names.iter().zip(shadowed) {
-            env.remove(name);
-            if let Some(old_scheme) = old {
-                env.insert(name.clone(), old_scheme.apply_subst(&subst));
-            }
-        }
+        Ok((tbinds, env, subst))
+    }
 
-        // Generalize each binding over the outer environment (excluding the
-        // group's own monomorphic vars), then extend the environment.
-        //
-        // Monomorphism restriction: a type variable still carrying an unresolved
-        // class constraint is NOT generalized — it stays a shared monomorphic
-        // variable so its constraints remain connected to how the binding is
-        // used. This matters for numeric literals: `let t = Leaf 1` has type
-        // `Tree a` with a pending `Num a`; generalizing `a` would sever that
-        // `Num a` from the `Eq (Tree a)` a later `t == …` emits, and neither
-        // fragment could then be defaulted. Keeping `a` monomorphic lets the two
-        // constraints meet at the enclosing binding's defaulting step. This also
-        // brings `let` into line with mata-ll's already-monomorphic `where`
-        // bindings, and matches GHC's monomorphism restriction.
-        //
-        // The constraint-bound variables are the RESIDUAL ones — what the
-        // wanteds still need once reduced through the instances (see
-        // `constraint_bound_vars`): `Monad (ST s)` from a do-block's `>>=`
-        // pins nothing, `Num a` from a literal pins `a`. Computed once per
-        // group over every pending wanted.
-        let mut constraint_bound = self.constraint_bound_vars(&subst);
-        // The same for a variable an equality still waiting mentions
-        // (`equality_bound_vars`): GHC would quantify the binding over
-        // the equality itself; here the variable stays the enclosing
-        // definition's, and the equality is decided by how the binding is
-        // used.
-        constraint_bound.extend(self.equality_bound_vars(&subst));
-        // Generalize ALL binds against the outer environment BEFORE inserting
-        // any of the new schemes: a sibling's scheme is not part of the outer
-        // environment and must not influence what a binding may quantify.
-        let mut schemes: Vec<Scheme> = Vec::with_capacity(names.len());
-        let mut quantified: HashSet<TyVar> = HashSet::new();
-        for (slot, fresh) in fresh_tys.iter().enumerate() {
-            if failed[slot] {
-                schemes.push(self.marker_scheme());
-                continue;
+    /// Register the names of a local declaration group (`where`, `let`,
+    /// do-`let`) in `env` and split the group into the units it is
+    /// checked in (`groups::Groups`). Per binding — a NAME, in source
+    /// order of its first equation (`local_slots`) — the caller hands in
+    /// the signature it read, the type the binding is registered at (the
+    /// signature's, or fresh variables) and whether reading the signature
+    /// failed.
+    ///
+    /// A binding with a signature is registered at its declared scheme,
+    /// context included, so every other binding uses it polymorphically
+    /// from the start; one without at its monomorphic type, which is what
+    /// the bindings of its own unit see of it until the unit is
+    /// generalized (`close_local_unit`). A shadowed outer scheme of the
+    /// same name is kept: generalization is over the OUTER environment.
+    fn open_local_group(
+        &mut self,
+        binds: &[LocalDef],
+        env: &mut TypeEnv,
+        sigs: Vec<Option<LocalSig>>,
+        reg_tys: Vec<Ty>,
+        failed: Vec<bool>,
+    ) -> GroupState {
+        let (first_of, slot_of) = local_slots(binds);
+        let group = self.next_group;
+        self.next_group += 1;
+        self.group_parents.insert(group, self.open_groups.clone());
+        self.open_groups.push(group);
+        let mut shadowed: Vec<Option<Scheme>> = Vec::with_capacity(first_of.len());
+        let mut value: Vec<bool> = vec![false; first_of.len()];
+        for ld in binds {
+            if ld.patterns.is_empty() {
+                value[slot_of[ld.name.as_str()]] = true;
             }
-            let bind_ty = fresh.apply_subst(&subst);
-            let mut scheme = self.generalize(&env, &bind_ty);
-            // DELIBERATE DEVIATION (documented in HASKDIFF.md): the
-            // restriction applies to let-bound FUNCTIONS too, where GHC
-            // exempts bindings with argument patterns (`let f x = x + 1`
-            // generalizes there, usable at Int AND Number). A mata-ll
-            // let-local is ONE Lua closure — a class-polymorphic local
-            // would need per-use specialization, which monomorphization
-            // performs only for top-level functions; generalizing here
-            // typechecks and then MISCOMPILES (the shared closure's class
-            // method resolves for one instantiation and crashes on the
-            // other — confirmed by repro during round-3 Q37). Bind at the
-            // top level for class-polymorphic reuse.
-            scheme.vars.retain(|v| !constraint_bound.contains(v));
-            quantified.extend(scheme.vars.iter().cloned());
-            schemes.push(scheme);
         }
-        self.reduce_wanted_over(&quantified, &subst);
-        for (name, scheme) in names.iter().zip(schemes) {
+        for (slot, &first) in first_of.iter().enumerate() {
+            let name = &binds[first].name;
+            // The binder's type is determined by its body/uses; record it so
+            // constraints over its variables are not flagged as ambiguous.
+            self.binder_types.push(reg_tys[slot].clone());
+            shadowed.push(env.remove(name));
+            let mut scheme = match &sigs[slot] {
+                Some(sig) => self.local_sig_scheme(env, sig, group),
+                None => Scheme::mono(reg_tys[slot].clone()),
+            };
+            // (What kind of `let` binder it is, is decided when its unit
+            // is entered and closed; no binding outside the unit's own
+            // component reads it before.)
+            scheme.binder = Binder::Let { closed: false, type_closed: false, group };
             env.insert(name.clone(), scheme);
         }
+        let groups = groups::Groups::of(binds, |name| {
+            slot_of.get(name).is_some_and(|slot| sigs[*slot].is_some())
+        });
+        let outer_closed = vec![None; groups.outer.len()];
+        GroupState {
+            groups, sigs, reg_tys, shadowed, failed, value, outer_closed,
+            region: self.region.clone(),
+            uid: group,
+        }
+    }
 
-        Ok((tbinds, env, subst))
+    /// Before the bindings of a unit are checked: decide, once per
+    /// component of the full dependency relation, whether the component
+    /// may be generalized, and say what kind of binder each of its
+    /// bindings with a signature is.
+    ///
+    /// The rule is GHC's under MonoLocalBinds — which GADTs and
+    /// TypeFamilies, both part of this language, switch on
+    /// (`isClosedBndrGroup`, `decideGeneralisationPlan`): a local binding
+    /// group without signatures is generalized only if every variable its
+    /// right-hand sides mention free, other than the group's own, is
+    /// closed or has a closed type (`types::Binder`). A group that
+    /// mentions a parameter of the enclosing function, or a local binding
+    /// whose type is still open, stays monomorphic — `g y = (x, y)` under
+    /// `f x` is one `g` for the whole body — and what it is used at is
+    /// decided by its uses, with nothing left "untouchable" inside it. A
+    /// binding with a signature is generalized as its signature says,
+    /// whatever it mentions.
+    fn enter_local_unit(&mut self, st: &mut GroupState, unit: usize, env: &mut TypeEnv, subst: &Subst) {
+        let outer = st.groups.units[unit].outer;
+        if st.outer_closed[outer].is_some() {
+            return;
+        }
+        let members = st.groups.outer[outer].clone();
+        let mut type_closed = true;
+        for &slot in &members {
+            for v in &st.groups.fvs[slot] {
+                if members.iter().any(|m| st.groups.names[*m] == *v) {
+                    continue;
+                }
+                match env.lookup(v).map(|s| s.binder) {
+                    None | Some(Binder::Global) | Some(Binder::Let { closed: true, .. }) => {}
+                    Some(Binder::Let { type_closed: true, .. }) => {}
+                    Some(Binder::Lambda) | Some(Binder::Let { .. }) => type_closed = false,
+                }
+            }
+        }
+        st.outer_closed[outer] = Some(type_closed);
+        for &slot in &members {
+            if st.sigs[slot].is_none() {
+                continue;
+            }
+            let name = st.groups.names[slot].clone();
+            let Some(mut scheme) = env.remove(&name) else { continue };
+            scheme.binder = self.let_binder(st, slot, &scheme, env, subst, true);
+            env.insert(name, scheme);
+        }
+    }
+
+    /// What kind of `let` binder the binding `slot` is, with `scheme`
+    /// (`types::Binder`, GHC's `mk_tct_info`): its type is closed when no
+    /// type variable is free in it — none the enclosing definition could
+    /// still decide, and no rigid one of an enclosing signature or match
+    /// — and its group was generalized or it has a signature; the binding
+    /// is closed when, besides, its own right-hand side mentions nothing
+    /// open outside its component.
+    fn let_binder(
+        &self,
+        st: &GroupState,
+        slot: usize,
+        scheme: &Scheme,
+        env: &TypeEnv,
+        subst: &Subst,
+        generalized: bool,
+    ) -> Binder {
+        let ty = scheme.ty.apply_subst(subst);
+        let type_closed = generalized
+            && !ty.mentions_skolem()
+            && ty.free_vars().iter().all(|v| scheme.vars.contains(v));
+        let outer = st.groups.units.iter()
+            .find(|u| u.slots.contains(&slot))
+            .map(|u| u.outer)
+            .unwrap_or(0);
+        let members = &st.groups.outer[outer];
+        let closed = type_closed && st.groups.fvs[slot].iter().all(|v| {
+            members.iter().any(|m| st.groups.names[*m] == *v)
+                || matches!(
+                    env.lookup(v).map(|s| s.binder),
+                    None | Some(Binder::Global) | Some(Binder::Let { closed: true, .. })
+                )
+        });
+        Binder::Let { closed, type_closed, group: st.uid }
+    }
+
+    /// The bindings of a unit have been checked: generalize them over the
+    /// outer environment and put their schemes in `env`, for the units
+    /// that depend on this one and for the group's scope. Returns, for
+    /// each binding of the unit whose scheme has a class context, the
+    /// scheme the typed binding carries (`tir::LocalScheme`).
+    ///
+    /// * A binding with a signature has its scheme already.
+    /// * A unit of a component that is not closed (`enter_local_unit`) is
+    ///   not generalized: each binding keeps the one type it was inferred
+    ///   at, and the constraints its body raised stay the enclosing
+    ///   definition's.
+    /// * Otherwise each binding is generalized over the variables of its
+    ///   type that are not free in the outer environment (the unit's own
+    ///   registrations come out for this, and a shadowed outer scheme
+    ///   comes back), subject to the monomorphism restriction (Haskell
+    ///   2010 §4.5.5): a unit with a binding that takes no arguments — a
+    ///   simple binding `x = e`, a pattern binding — keeps every variable
+    ///   monomorphic that a class constraint still needs something of
+    ///   (`constraint_bound_vars`: `Num a` from a literal pins `a`,
+    ///   `Monad (ST s)` from a do-block's `>>=` pins nothing), so its
+    ///   constraints stay connected to how the binding is used and meet at
+    ///   the enclosing definition's defaulting step (`let t = Leaf 1`,
+    ///   then `t == …`). A unit of function bindings is generalized with
+    ///   its constraints (`local_constraints`): `g x = show x` is `Show a
+    ///   => a -> String`, each use owes `Show` at its own type, and the
+    ///   typed binding says so for `specialize_locals`, which makes the
+    ///   copy each use needs.
+    /// * A variable an equality still waiting mentions is not generalized
+    ///   either (`equality_bound_vars`): GHC would quantify the binding
+    ///   over the equality itself; here the variable stays the enclosing
+    ///   definition's, and the equality is decided by how the binding is
+    ///   used.
+    ///
+    /// A binding whose definition failed is the marker at its uses.
+    fn close_local_unit(
+        &mut self,
+        st: &mut GroupState,
+        unit: usize,
+        env: &mut TypeEnv,
+        subst: &Subst,
+    ) -> Vec<(usize, Option<Box<LocalScheme>>)> {
+        let slots = st.groups.units[unit].slots.clone();
+        let outer = st.groups.units[unit].outer;
+        let mut out: Vec<(usize, Option<Box<LocalScheme>>)> = Vec::with_capacity(slots.len());
+        if let [slot] = slots.as_slice()
+            && let Some(sig) = &st.sigs[*slot]
+        {
+            let name = &st.groups.names[*slot];
+            if st.failed[*slot] {
+                env.remove(name);
+                let marker = self.marker_scheme();
+                env.insert(name.clone(), marker);
+                out.push((*slot, None));
+            } else {
+                let vars: Vec<TyVar> = sig.own_vars.iter()
+                    .filter(|v| sig.context.iter().any(|(_, arg)| arg.free_vars().contains(v)))
+                    .cloned()
+                    .collect();
+                self.local_schemes |= !vars.is_empty();
+                out.push((*slot, (!vars.is_empty()).then(|| {
+                    Box::new(LocalScheme { ty: sig.ty.clone(), vars })
+                })));
+            }
+            return out;
+        }
+        // The unit's own registrations come out, and a shadowed outer
+        // scheme comes back: generalization must see exactly the outer
+        // environment. A restored scheme sat outside the environment
+        // while the unit was inferred, so it catches up on the
+        // accumulated substitution here (applying the already-seen prefix
+        // again is a no-op: applications resolve variables fully, so they
+        // are idempotent).
+        for &slot in &slots {
+            let name = &st.groups.names[slot];
+            env.remove(name);
+            if let Some(old) = &st.shadowed[slot] {
+                env.insert(name.clone(), old.apply_subst(subst));
+            }
+        }
+        let closed = st.outer_closed[outer].unwrap_or(false);
+        let restricted = slots.iter().any(|s| st.value[*s]);
+        let mut schemes: Vec<Scheme> = Vec::with_capacity(slots.len());
+        {
+            let genv = env.applied(subst);
+            let tys: Vec<Ty> = slots.iter().map(|s| st.reg_tys[*s].apply_subst(subst)).collect();
+            // Generalize ALL bindings of the unit against the outer
+            // environment BEFORE inserting any of the new schemes: a
+            // sibling's scheme is not part of the outer environment and
+            // must not influence what a binding may quantify.
+            let mut quantified: HashSet<TyVar> = HashSet::new();
+            let mut simple: Vec<(String, TyVar)> = Vec::new();
+            if closed {
+                // The outer environment also holds the schemes the
+                // group's OTHER names shadow (they are out of `env` while
+                // the group is checked, and live on outside it): a
+                // variable free in one is not the unit's to quantify.
+                let shadowed_free: HashSet<TyVar> = st.shadowed.iter().flatten()
+                    .flat_map(|old| old.apply_subst(subst).free_vars())
+                    .collect();
+                let candidates: HashSet<TyVar> = tys.iter()
+                    .flat_map(|t| t.free_vars())
+                    .filter(|v| !genv.is_free_var(v) && !shadowed_free.contains(v))
+                    .collect();
+                let mut pinned = self.equality_bound_vars(subst);
+                // A variable an enclosing LOCAL signature's written
+                // `forall` scopes over this group is that binding's (it is
+                // flexible until the binding's body is held against its
+                // signature): not this unit's to quantify.
+                pinned.extend(self.scoped_flexible_vars());
+                if restricted {
+                    pinned.extend(self.constraint_bound_vars(subst));
+                } else {
+                    let (cs, more) = self.local_constraints(subst, &candidates, st.region.as_ref());
+                    pinned.extend(more);
+                    simple = cs;
+                }
+                quantified = candidates.into_iter().filter(|v| !pinned.contains(v)).collect();
+                simple.retain(|(_, v)| quantified.contains(v));
+            }
+            for (&slot, ty) in slots.iter().zip(&tys) {
+                if st.failed[slot] {
+                    schemes.push(self.marker_scheme());
+                    out.push((slot, None));
+                    continue;
+                }
+                let mut scheme = if closed {
+                    self.generalize(&genv, ty)
+                } else {
+                    Scheme::mono(ty.clone())
+                };
+                scheme.vars.retain(|v| quantified.contains(v));
+                if !closed {
+                    scheme.mult_vars.clear();
+                }
+                scheme.context = simple.iter()
+                    .filter(|(_, v)| scheme.vars.contains(v))
+                    .map(|(class, v)| (class.clone(), Ty::Var(v.clone())))
+                    .collect();
+                let constrained: Vec<TyVar> = scheme.vars.iter()
+                    .filter(|v| simple.iter().any(|(_, sv)| sv == *v))
+                    .cloned()
+                    .collect();
+                // What the unit quantified, for `settle_local_generality`:
+                // every variable, and apart the ones without a constraint.
+                for v in &scheme.vars {
+                    self.local_quantified.insert(v.clone(), st.uid);
+                    if !constrained.contains(v) {
+                        self.local_unconstrained.insert(v.clone());
+                    }
+                }
+                self.local_schemes |= !constrained.is_empty();
+                out.push((slot, (!constrained.is_empty()).then(|| {
+                    Box::new(LocalScheme { ty: ty.clone(), vars: constrained })
+                })));
+                scheme.binder = self.let_binder(st, slot, &scheme, &genv, subst, closed);
+                schemes.push(scheme);
+            }
+            let absorbed: HashSet<TyVar> = simple.iter().map(|(_, v)| v.clone()).collect();
+            self.reduce_wanted_over(&quantified, &absorbed, subst);
+        }
+        for (&slot, scheme) in slots.iter().zip(schemes) {
+            let name = &st.groups.names[slot];
+            env.remove(name);
+            env.insert(name.clone(), scheme);
+        }
+        out
     }
 
     /// Coverage of the local functions of one binding group — `where`,
@@ -2095,15 +2451,17 @@ impl Checker {
     /// A `where`/`let` binding's declared type (C6), converted and
     /// freshened — or `None` when the binding has no signature line.
     ///
-    /// The signature's variables become the binding's OWN fresh variables:
-    /// a local signature is read as GHC reads it without
-    /// ScopedTypeVariables, so `where h :: a -> a` under `f :: a -> String`
-    /// names a new `a`, never the enclosing one (a body that ties the two
-    /// together is rejected by `check_local_sig`'s escape check, as GHC
-    /// rejects it). A class context is rejected here: mata-ll keeps
-    /// class-constrained local bindings monomorphic (one Lua closure; see
-    /// HASKDIFF), so the polymorphism such a signature declares could not
-    /// be honored. A foreign (Lua) declaration is top-level only.
+    /// A local signature is a signature like any other (Haskell 2010
+    /// §4.4.1). Its variables are quantified where it stands, so `where h
+    /// :: a -> a` under `f :: a -> String` names a new `a` (a body that
+    /// ties the two together is rejected by `check_local_sig`'s escape
+    /// check, as GHC rejects it) — except a variable an enclosing
+    /// signature binds with a WRITTEN `forall`, which scopes over that
+    /// definition's body and is the enclosing variable here too (GHC's
+    /// ScopedTypeVariables, part of its default language): `scoped_tyvars`.
+    /// Its class context is what a use owes and what the body may assume
+    /// (`LocalSig::context`). A foreign (Lua) declaration is top-level
+    /// only.
     ///
     /// What reading the signature's type reports directly (an unknown type
     /// name, a kind error) is located at the signature line: a type
@@ -2137,36 +2495,248 @@ impl Checker {
                 ld.name, ld.name
             )));
         }
-        let (constraints, ty) = sig.signature_context();
-        if !constraints.is_empty() {
-            let ctx: Vec<String> = constraints
-                .iter()
-                .map(|c| format!("{} {}", c.class_name, paren_ty(&self.ast_type_to_ty(&c.type_arg))))
-                .collect();
-            let ctx = if ctx.len() == 1 { ctx[0].clone() } else { format!("({})", ctx.join(", ")) };
-            let rendered = format!("{} => {}", ctx, self.ast_type_to_ty(ty));
-            return Err(DiagnosticKind::LocalSigConstrained { name: ld.name.clone(), sig: rendered });
+        let (constraints, _) = sig.signature_context();
+        let written: Vec<(String, Ty)> = constraints.iter()
+            .map(|c| (c.class_name.clone(), self.ast_type_to_ty(&c.type_arg)))
+            .collect();
+        for (class, _) in &written {
+            if !self.classes.contains_key(class) {
+                return Err(DiagnosticKind::Other(format!(
+                    "the type signature for '{}' names the class '{}' in its context, and no \
+                     class of that name is in scope",
+                    ld.name, class
+                )));
+            }
         }
         let declared = self.ast_type_to_ty(sig);
-        let (ty, renames) = self.freshen_sig_type_mapped(&declared);
+        // The enclosing definitions' scoped variables, except the names
+        // this signature's own written quantifier binds anew.
+        let (scoped, rebound) = self.scoped_subst(&declared);
+        let (ty, renames) = self.freshen_sig_type_mapped(&declared.apply_subst(&scoped));
+        // (The context reads the scoped variables as the type does; a
+        // name the signature's own quantifier binds is not among them.)
+        let written: Vec<(String, Ty)> = written.into_iter()
+            .map(|(class, arg)| (class, arg.apply_subst(&scoped)))
+            .collect();
+        let context = Self::context_at_use(&written, &ty, &renames);
+        let own_vars: Vec<TyVar> = ty.free_vars().into_iter()
+            .filter(|v| renames.values().any(|fresh| *fresh == v.name))
+            .collect();
+        // Every constraint must be about a variable of the type — one
+        // that is not can be decided by no use (GHC: the signature is
+        // ambiguous).
+        for (class, arg) in &context {
+            let vars = arg.free_vars();
+            if let Some(v) = vars.iter().find(|v| v.id == u32::MAX) {
+                return Err(DiagnosticKind::Other(format!(
+                    "the type signature for '{}' has '{} {}' in its context, and the type \
+                     variable '{}' does not occur in the type: no use of '{}' could ever \
+                     decide it, so the constraint is ambiguous",
+                    ld.name, class, paren_ty(arg), v.name, ld.name
+                )));
+            }
+        }
+        let scoped_here: Vec<(String, Ty)> = rebound.iter()
+            .filter_map(|name| {
+                let fresh = renames.get(name)?;
+                let tv = own_vars.iter().find(|v| v.name == *fresh)?;
+                Some((name.clone(), Ty::Var(tv.clone())))
+            })
+            .collect();
         let source_names = renames.into_iter().map(|(src, fresh)| (fresh, src)).collect();
-        Ok(Some(LocalSig { ty, declared, source_names }))
+        Ok(Some(LocalSig { ty, declared, source_names, context, own_vars, scoped: scoped_here }))
+    }
+
+    /// The scoped variables that are still flexible: those of an
+    /// enclosing local signature (a top-level signature's are rigid
+    /// skolems while its body is checked).
+    fn scoped_flexible_vars(&self) -> Vec<TyVar> {
+        self.scoped_tyvars.iter()
+            .filter_map(|(_, t)| match t {
+                Ty::Var(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The scoped type variables (`scoped_tyvars`) as a substitution for
+    /// a type the program wrote inside the definition — a local
+    /// signature, a type ascription — and the names that type's own
+    /// written quantifier binds, which are new variables there and not
+    /// the enclosing ones.
+    fn scoped_subst(&self, written: &Ty) -> (Subst, Vec<String>) {
+        let mut rebound: Vec<String> = Vec::new();
+        let mut t = written;
+        while let Ty::Forall(v, inner) = t {
+            rebound.push(v.name.clone());
+            t = inner;
+        }
+        // The innermost binder of a name is the one in scope.
+        let mut map: HashMap<TyVar, Ty> = HashMap::new();
+        for (name, ty) in self.scoped_tyvars.iter().rev() {
+            if !rebound.contains(name) {
+                map.entry(TyVar { name: name.clone(), id: u32::MAX }).or_insert_with(|| ty.clone());
+            }
+        }
+        (Subst::from_map(map), rebound)
+    }
+
+    /// The scheme a local binding with a signature is used at: its
+    /// declared type over its own variables, with its context.
+    fn local_sig_scheme(&mut self, env: &TypeEnv, sig: &LocalSig, group: u32) -> Scheme {
+        let mut scheme = self.generalize(env, &sig.ty);
+        scheme.vars.retain(|v| sig.own_vars.contains(v));
+        scheme.context = sig.context.clone();
+        for v in &scheme.vars {
+            self.local_quantified.insert(v.clone(), group);
+        }
+        scheme
+    }
+
+    /// The bindings of a group have all been checked and generalized: what
+    /// follows is the group's scope.
+    fn end_local_group(&mut self, st: &GroupState) {
+        self.open_groups.retain(|g| *g != st.uid);
+    }
+
+    /// A use of a local binding has instantiated its scheme: note, for
+    /// each variable the binding was generalized over without a
+    /// constraint, the type the use gave it and whether the use stands in
+    /// the binding's own group (`settle_local_generality`).
+    fn note_local_instance(&mut self, scheme: &Scheme, inst_map: &HashMap<TyVar, Ty>) {
+        let Binder::Let { group, .. } = scheme.binder else { return };
+        if scheme.vars.is_empty() || self.local_unconstrained.is_empty() {
+            return;
+        }
+        let in_group = self.open_groups.contains(&group);
+        for v in &scheme.vars {
+            if self.local_unconstrained.contains(v) && let Some(at) = inst_map.get(v) {
+                self.local_insts.push((v.clone(), at.clone(), in_group));
+            }
+        }
+    }
+
+    /// Generalizing a binding before the rest of its group is checked
+    /// must not change what the group compiles to. When a group was typed
+    /// as one, a binding the group's OWN code used had the type of that
+    /// use — the use unified with the binding's monomorphic type, and
+    /// only what was still open at the end of the group was quantified.
+    /// Typed in dependency order the binding is generalized first and the
+    /// sibling's use is an instance of it; where every use of the binding
+    /// — in the group and in its scope — gives a quantified variable the
+    /// same type, and one of those uses is in the group, the two typings
+    /// describe the same program, and the binding is given the type it
+    /// had: the variable is bound to that type in the definition's final
+    /// substitution. The typed tree then carries the concrete type (a
+    /// call inside the binding is to the specialized callee, the
+    /// enclosing function stays as inlinable as it was) instead of a type
+    /// variable nothing will ever instantiate differently. A variable the
+    /// uses disagree on stays quantified — that is the polymorphism the
+    /// program needs — and so does one only the group's scope uses, as it
+    /// always was.
+    ///
+    /// The image must be a type that is in scope where the binding
+    /// stands: it may mention a variable another local binding still
+    /// quantifies only if the binding's group stands INSIDE that binding
+    /// (`group_parents`) — otherwise the binding would be typed with a
+    /// variable that is not in scope there; such a variable is settled
+    /// first if it can be, hence the iteration — and no rigid variable
+    /// other than the definition's own signature variables (`demote`). Only variables without a class
+    /// constraint are settled here; a constrained one is
+    /// `specialize_locals`' to decide.
+    fn settle_local_generality(&mut self, subst: &Subst, demote: &HashMap<u32, Ty>) -> Subst {
+        let insts = std::mem::take(&mut self.local_insts);
+        if insts.is_empty() {
+            return Subst::empty();
+        }
+        // Per variable, in order of first use: the types of its uses, and
+        // whether one of them is in the binding's own group.
+        let mut order: Vec<TyVar> = Vec::new();
+        let mut uses: HashMap<TyVar, (Vec<Ty>, bool)> = HashMap::new();
+        for (v, at, in_group) in insts {
+            let entry = uses.entry(v.clone()).or_insert_with(|| {
+                order.push(v);
+                (Vec::new(), false)
+            });
+            entry.0.push(at.apply_subst(subst));
+            entry.1 |= in_group;
+        }
+        let mut open: HashMap<TyVar, u32> = self.local_quantified.clone();
+        let mut settled: HashMap<TyVar, Ty> = HashMap::new();
+        loop {
+            let so_far = Subst::from_map(settled.clone());
+            let mut changed = false;
+            for v in &order {
+                if settled.contains_key(v) {
+                    continue;
+                }
+                let (ats, in_group) = &uses[v];
+                if !*in_group {
+                    continue;
+                }
+                let first = ats[0].apply_subst(&so_far);
+                if !ats[1..].iter().all(|t| t.apply_subst(&so_far) == first) {
+                    continue;
+                }
+                let enclosing: &[u32] = open.get(v)
+                    .and_then(|g| self.group_parents.get(g))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if first.free_vars().iter().any(|fv| {
+                    open.get(fv).is_some_and(|owner| !enclosing.contains(owner))
+                }) {
+                    continue;
+                }
+                let mut rigid: Vec<(String, u32)> = Vec::new();
+                first.collect_skolems(&mut rigid);
+                if rigid.iter().any(|(_, id)| !demote.contains_key(id)) {
+                    continue;
+                }
+                settled.insert(v.clone(), first);
+                open.remove(v);
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Each image through the others (one may have been settled after a
+        // binding that mentions it).
+        let all = Subst::from_map(settled.clone());
+        Subst::from_map(settled.into_iter().map(|(v, t)| {
+            let mut t = t;
+            for _ in 0..8 {
+                let next = t.apply_subst(&all);
+                if next == t { break; }
+                t = next;
+            }
+            (v, t)
+        }).collect())
     }
 
     /// Check a local binding's inferred type against its signature (C6),
-    /// the way `check_function` checks a top-level body: each signature
-    /// variable is a rigid skolem while the two are unified, so a body
-    /// less general than its signature (`h :: a -> a; h y = True`) is a
-    /// signature mismatch; a skolem that reaches the environment outside
-    /// the binding's `group` (or `outer`, the enclosing function's type) is
-    /// the body tying the signature's variable to the enclosing definition
-    /// (`h :: b -> b; h y = x` with `x` a parameter of the enclosing
-    /// function), rejected as GHC rejects it; a wanted class constraint on
-    /// a skolem is a class use the signature does not provide (`h :: a ->
-    /// a; h y = y + 1`). On success the unifier is returned with the
-    /// skolems demoted back to the signature's flexible variables, so the
-    /// enclosing substitution never carries them and generalization sees
-    /// ordinary variables.
+    /// the way `check_function` checks a top-level body: each variable the
+    /// signature quantifies is a rigid skolem while the two are unified,
+    /// so a body less general than its signature (`h :: a -> a; h y =
+    /// True`) is a signature mismatch; a skolem that reaches the
+    /// environment outside the binding's `group` (or `outer`, the
+    /// enclosing function's type) is the body tying the signature's
+    /// variable to the enclosing definition (`h :: b -> b; h y = x` with
+    /// `x` a parameter of the enclosing function), rejected as GHC rejects
+    /// it.
+    ///
+    /// The class constraints the body raised (`self.wanted` from
+    /// `wanted_mark` on) are then solved as far as they are about the
+    /// signature's variables, under the signature's context as givens: a
+    /// constraint is reduced through the instances (`Applicative (ST s)`
+    /// asks nothing of `s`; `Show [b]` asks `Show b`), and what it comes
+    /// down to at a signature variable is either given by the context —
+    /// solved, and gone — or a class use the signature does not provide
+    /// (`h :: a -> a; h y = y + 1`). What it comes down to elsewhere is
+    /// the enclosing definition's to solve and stays wanted. On success
+    /// the unifier is returned with the skolems demoted back to the
+    /// signature's flexible variables, so the enclosing substitution never
+    /// carries them and generalization sees ordinary variables.
     #[allow(clippy::too_many_arguments)]
     fn check_local_sig(
         &mut self,
@@ -2177,12 +2747,18 @@ impl Checker {
         env: &TypeEnv,
         group: &[String],
         outer: Option<&Ty>,
+        wanted_mark: usize,
     ) -> Result<Subst, DiagnosticKind> {
         let sig_ty = sig.ty.apply_subst(subst);
         let mut sk_map: HashMap<TyVar, Ty> = HashMap::new();
         let mut demote: HashMap<u32, Ty> = HashMap::new();
         let mut ids: Vec<u32> = Vec::new();
         for v in sig_ty.free_vars() {
+            // A scoped variable of an enclosing local signature stays what
+            // it is there.
+            if !sig.own_vars.contains(&v) {
+                continue;
+            }
             let id = self.next_var;
             self.next_var += 1;
             let sname = sig.source_names.get(&v.name).cloned().unwrap_or_else(|| {
@@ -2191,17 +2767,24 @@ impl Checker {
             sk_map.insert(v.clone(), Ty::Skolem(sname.clone(), id));
             demote.insert(id, Ty::Var(v.clone()));
             ids.push(id);
-            // Registered so a diagnostic mentioning the skolem gets the
-            // signature-variable provenance note (never removed: the note is
-            // computed when the error is pushed, after this returns).
+            // Registered with the classes the context gives the variable
+            // (`entail_step` reads them), and so that a diagnostic
+            // mentioning the skolem gets the signature-variable provenance
+            // note (never removed: the note is computed when the error is
+            // pushed, after this returns).
+            let givens: Vec<String> = sig.context.iter()
+                .filter(|(_, arg)| matches!(arg, Ty::Var(cv) if *cv == v))
+                .map(|(class, _)| class.clone())
+                .collect();
             self.existential_skolems.insert(id, ExSkolemInfo {
                 var: sname,
                 con: format!("the signature of '{}'", name),
-                givens: vec![],
+                givens,
                 origin: SkolemOrigin::Signature { fn_name: name.to_string() },
             });
         }
-        let rigid = sig_ty.apply_subst(&Subst::from_map(sk_map));
+        let rigid_subst = Subst::from_map(sk_map);
+        let rigid = sig_ty.apply_subst(&rigid_subst);
         let inferred = inferred.apply_subst(subst);
         let us = match self.unify(&inferred, &rigid) {
             Ok(us) => us,
@@ -2244,15 +2827,58 @@ impl Checker {
                 name, sig.declared, var, name, name
             )));
         }
-        for Wanted { class, ty: cty, .. } in &self.wanted {
-            let t = cty.apply_subst(&probe);
-            if let Some(var) = local_skolem(&t) {
-                let id = ids.iter().copied().find(|i| t.contains_skolem(&var, *i)).unwrap_or(0);
-                return Err(DiagnosticKind::MissingContextConstraint {
-                    class: class.clone(),
-                    ty: Ty::Skolem(var, id),
-                });
+        // The context's constraints at compound types (`Show [b] =>`) are
+        // givens at exactly those types, beside the enclosing definition's
+        // (`ctx_givens`), while the body's constraints are reduced.
+        let outer_givens = self.ctx_givens.len();
+        let compound = self.normal_givens(
+            sig.context.iter()
+                .filter(|(_, arg)| !matches!(arg, Ty::Var(_)))
+                .map(|(class, arg)| (class.clone(), arg.apply_subst(subst).apply_subst(&rigid_subst))),
+        );
+        self.ctx_givens.extend(compound);
+        let body_wanted: Vec<Wanted> = self.wanted.split_off(wanted_mark.min(self.wanted.len()));
+        let mut missing: Option<DiagnosticKind> = None;
+        for w in body_wanted {
+            let at = w.ty.apply_subst(&probe);
+            if local_skolem(&at).is_none() {
+                self.wanted.push(w);
+                continue;
             }
+            // What the matches around the constraint give it is in force
+            // while it is reduced, as at the function boundary.
+            let at = match w.givens.as_deref() {
+                Some(g) => self.judge_under(&w.ty, Some(g), &probe, &HashMap::new(), &HashMap::new()),
+                None => at,
+            };
+            let mut leaves: Vec<(String, Ty)> = Vec::new();
+            self.residual_leaves(&w.class, &at, &mut leaves);
+            self.local_givens.clear();
+            self.local_givens_shown.clear();
+            for (class, leaf) in leaves {
+                match local_skolem(&leaf) {
+                    Some(var) => {
+                        let id = ids.iter().copied().find(|i| leaf.contains_skolem(&var, *i)).unwrap_or(0);
+                        missing.get_or_insert(match &leaf {
+                            Ty::Skolem(..) => DiagnosticKind::MissingContextConstraint {
+                                class,
+                                ty: Ty::Skolem(var, id),
+                            },
+                            _ => DiagnosticKind::NoInstance { class, ty: leaf },
+                        });
+                    }
+                    None => self.wanted.push(Wanted {
+                        class,
+                        ty: leaf,
+                        span: w.span,
+                        givens: w.givens.clone(),
+                    }),
+                }
+            }
+        }
+        self.ctx_givens.truncate(outer_givens);
+        if let Some(e) = missing {
+            return Err(e);
         }
         Ok(us.demote_skolems(&demote))
     }
@@ -2756,6 +3382,8 @@ impl Checker {
                     let scheme = scheme.clone();
                     let (ty, inst_map) = self.instantiate_with_map(&scheme);
                     self.emit_use_constraints(name, &inst_map);
+                    self.emit_scheme_context(&scheme, &inst_map);
+                    self.note_local_instance(&scheme, &inst_map);
                     Ok((TExpr::new(TExprKind::Var(name.clone()), ty.clone()), ty, Subst::empty()))
                 } else if let Some(con) = self.existential_fields.get(name) {
                     // The field exists, but its type is existential — a
@@ -2945,7 +3573,7 @@ impl Checker {
                     // the binder must be consumed exactly once (usage.rs).
                     let mult = self.fresh_mult();
                     if param != "_" {
-                        local_env.insert(param.clone(), Scheme::mono(param_ty.clone()));
+                        local_env.insert(param.clone(), Scheme::lambda(param_ty.clone()));
                     }
                     param_info.push((param.clone(), param_ty, mult));
                 }
@@ -3032,6 +3660,8 @@ impl Checker {
                     // context) and crashes in the emitted Lua arithmetic.
                     let (ty, inst_map) = self.instantiate_with_map(&scheme);
                     self.emit_use_constraints(op, &inst_map);
+                    self.emit_scheme_context(&scheme, &inst_map);
+                    self.note_local_instance(&scheme, &inst_map);
                     Ok((TExpr::new(TExprKind::OpFunc(op.clone()), ty.clone()), ty, Subst::empty()))
                 } else if let Some(kind) = self.scope_error(op) {
                     // A hidden or ambiguous operator, like a Var.
@@ -3047,6 +3677,12 @@ impl Checker {
                 // error, not a unification puzzle).
                 self.check_type_kind(declared_ty, "a type ascription");
                 let expected = self.ast_type_to_ty(declared_ty);
+                // A variable an enclosing signature's written `forall`
+                // scopes over this expression is that definition's
+                // variable (`scoped_tyvars`), not one the ascription
+                // quantifies.
+                let (scoped, _) = self.scoped_subst(&expected);
+                let expected = expected.apply_subst(&scoped);
                 let expected = self.freshen_sig_type(&expected);
                 // An ascription's type variables are RIGID: `(5 :: a)`
                 // claims the expression has EVERY type `a`, which only a
@@ -3063,7 +3699,13 @@ impl Checker {
                 // be rejected here as "cannot match rigid 'a' with Int".
                 let mut sk_map = HashMap::new();
                 let mut demote: HashMap<u32, Ty> = HashMap::new();
+                let scoped_flexible = self.scoped_flexible_vars();
                 for v in expected.free_vars() {
+                    // (A scoped variable of an enclosing local signature
+                    // is not the ascription's to quantify.)
+                    if scoped_flexible.contains(&v) {
+                        continue;
+                    }
                     let sk_id = self.next_var;
                     self.next_var += 1;
                     // Display by the SOURCE name (trim the freshener's id
@@ -3258,7 +3900,7 @@ impl Checker {
 
                     // Bind parameter
                     if *param != "_" {
-                        local_env.insert(param.to_string(), Scheme::mono(bound_ty.clone()));
+                        local_env.insert(param.to_string(), Scheme::lambda(bound_ty.clone()));
                     }
 
                     typed_stmts.push(TypedStmt::Bind(Box::new(TypedBind {
@@ -3343,6 +3985,7 @@ impl Checker {
                         name: b.name,
                         patterns: b.patterns.into_iter().map(|p| p.apply_subst(&subst)).collect(),
                         body: b.body.apply_subst(&subst),
+                        scheme: b.scheme.map(|mut s| { s.ty = s.ty.apply_subst(&subst); s }),
                     }).collect();
                     result_te = TExpr::new(
                         TExprKind::Let { binds, body: Box::new(result_te) },
@@ -4021,8 +4664,8 @@ impl Checker {
                         let (te, s) = self.check_expr_typed(&join.body, &ret, &env_acc)?;
                         subst.compose_with(&s);
                         env_acc.apply_subst_mut(&s);
-                        env_acc.insert(join.name.clone(), Scheme::mono(ret.apply_subst(&s)));
-                        tgroups.push(vec![TLocalDef { name: join.name.clone(), patterns: Vec::new(), body: te }]);
+                        env_acc.insert(join.name.clone(), Scheme::lambda(ret.apply_subst(&s)));
+                        tgroups.push(vec![TLocalDef { name: join.name.clone(), patterns: Vec::new(), body: te, scheme: None }]);
                     } else {
                         let (tbinds, new_env, new_subst) =
                             self.infer_let_group(binds, env_acc, subst)?;

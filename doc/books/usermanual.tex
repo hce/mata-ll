@@ -213,11 +213,15 @@ data Shape
 All top-level definitions require explicit type signatures.  Local bindings
 (\texttt{let}, \texttt{where}) are inferred automatically; a local binding
 may also carry a signature line (\texttt{h :: Bool -> String}, before or
-after its equations), which is checked like a top-level one.  A local
-signature's type variables are the binding's own, as in Haskell without
-\texttt{ScopedTypeVariables}, and a class context on a local signature
-is rejected --- local bindings stay monomorphic in class-constrained
-variables (see \texttt{HASKDIFF.md}).
+after its equations), which is checked like a top-level one and may have
+a class context (\texttt{go :: Show b => b -> String}).  A local
+signature's type variables are the binding's own, except those the
+enclosing signature binds with a written \texttt{forall}, which scope over
+the body (\texttt{ScopedTypeVariables}).  A local group is checked in
+dependency order and generalized as GHC does with \texttt{MonoLocalBinds}:
+a helper that mentions a parameter of the enclosing function has one type
+unless it has a signature (see \texttt{HASKDIFF.md}, ``Local bindings are
+generalized as GHC does with MonoLocalBinds'').
 
 \begin{lstlisting}
 double :: Int -> Int

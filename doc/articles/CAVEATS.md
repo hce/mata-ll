@@ -432,14 +432,17 @@ the new value would have to match was erased when the record was packed.
 Pattern-match the constructor positionally, and rebuild with the
 constructor instead of updating. GHC restricts both the same way.
 
-One adjacent limit to know about: an UNCONSTRAINED polymorphic
-where-helper (`where ident v = v`) generalizes as in GHC and may be
-applied to values unpacked from two *different* existential boxes. A
-where- or let-helper that carries a class constraint does not generalize
-(a local binding is one Lua closure, see HASKDIFF.md "Existentials, and
-how far where-bindings generalize"): `where describe v = show v` used on
-two boxes' values is rejected. Make such a helper a top-level function
-with a signature.
+One adjacent limit to know about: a polymorphic where-helper without a
+class constraint (`where ident v = v`) may be applied to values unpacked
+from two *different* existential boxes, as in GHC. A where- or
+let-helper WITH a class constraint may not be used at a hidden type at
+all: `where describe v = show v`, applied to a box's value, is rejected
+("used at a type that is hidden inside a pattern match") — the helper
+is compiled once per type it is used at, and the hidden type's `Show`
+is the dictionary the matched constructor carries, which a binding
+outside the match cannot reach (HASKDIFF.md, "Class-polymorphic local
+bindings: one copy per type"). Make such a helper a top-level function
+with a signature, or use the class method inside the match.
 
 ## `try (pure e)` does not catch an error inside `e`
 

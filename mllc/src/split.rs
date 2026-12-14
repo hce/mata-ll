@@ -440,7 +440,7 @@ fn extract(child: TExpr, binds: &mut Vec<TLocalDef>, cx: &mut Cx) -> TExpr {
     let name = format!("__split{}", cx.ctr);
     cx.ctr += 1;
     let ty = child.ty.clone();
-    binds.push(TLocalDef { name: name.clone(), patterns: Vec::new(), body: child });
+    binds.push(TLocalDef { name: name.clone(), patterns: Vec::new(), body: child, scheme: None });
     TExpr::new(TExprKind::Var(name), ty)
 }
 

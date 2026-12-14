@@ -50,7 +50,7 @@ impl Checker {
     /// Insert one environment binding `name : forall vars. ty` (no quantified
     /// multiplicity variables — no builtin scheme has any).
     fn env_scheme(&mut self, name: &str, vars: Vec<TyVar>, ty: Ty) {
-        self.env.insert(name.to_string(), Scheme { vars, mult_vars: vec![], ty });
+        self.env.insert(name.to_string(), Scheme::poly(vars, vec![], ty));
     }
 
     /// Register one builtin class in a single call: the `ClassInfo` (methods

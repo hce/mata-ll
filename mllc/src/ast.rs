@@ -727,9 +727,10 @@ pub struct LocalDef {
     /// The binding's declared type, when its `where`/`let` group carries a
     /// signature line for it (`h :: Bool -> String`). A multi-equation
     /// local function has the signature on every one of its LocalDefs.
-    /// The signature's type variables are the binding's own (a local
-    /// signature is read as GHC reads it without ScopedTypeVariables:
-    /// `where h :: a -> a` under `f :: a -> String` names a NEW `a`).
+    /// The signature's type variables are the binding's own (`where h ::
+    /// a -> a` under `f :: a -> String` names a NEW `a`), except those
+    /// the enclosing signature binds with a written `forall`, which scope
+    /// over the body (`Checker::scoped_tyvars`).
     pub sig: Option<Type>,
     /// The binding's declared fixity, when its `where`/`let` group carries
     /// a fixity declaration for it (`infixl 6 <+>`; Haskell 2010 §4.4.2: a

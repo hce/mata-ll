@@ -588,7 +588,13 @@ converts by; see the FFI entry under code generation), and `usage.rs`
 - `Ty` (`types.rs`) — types: variables, constructors, applications, etc.
 - `TyVar` — unification variables.
 - `Scheme` (`types.rs`) — a polymorphic type: `forall` quantified vars +
-  constraints + body. Produced by generalization, consumed by instantiation.
+  body, and — for a LOCAL binding only — its class context
+  (`Scheme::context`; a top-level function's context is in
+  `Checker::fn_contexts`, a method's in its class). Produced by
+  generalization, consumed by instantiation. `Scheme::binder` says what
+  kind of binder the name has (`Binder`: global, lambda-bound, or
+  `let`-bound and how closed), which is what the generalization of a
+  local group asks of the names it mentions (below).
 - `Subst` (`types.rs`) — substitution map from `TyVar` → `Ty`. The
   workhorse; `apply_subst` is applied throughout.
 - `TyConstraint` — a class constraint like `Show a`.
@@ -852,6 +858,153 @@ Order matters because later passes depend on earlier registrations:
 6. **Pass 5** — synthesize FFI functions from sigs that have no body.
 7. **Pass 6** — collect exports + check function definitions (the actual
    inference over bodies).
+
+### Local declaration groups (`typechecker/groups.rs`, `infer.rs`, `typechecker/localspec.rs`)
+
+A `where` group (`check_clause_rhs`) and a `let` / do-`let` group
+(`infer_let_group`) are checked by one procedure; the two callers differ
+only in how one binding's equations are checked (`check_where_binding`
+with its per-binding error recovery, `infer_local_equation`).
+
+1. **Registration** (`open_local_group`). Every NAME of the group (a
+   function of several equations is one binding, `local_slots`) enters
+   the environment before any body is inferred: a binding with a
+   signature at its declared scheme — its own variables quantified, its
+   context in `Scheme::context` (`read_local_sig`, `local_sig_scheme`) —
+   and one without at a fresh monomorphic type. A shadowed outer scheme
+   is kept aside: generalization is over the OUTER environment.
+2. **Dependency analysis** (`groups::Groups::of`). The free variables of
+   each binding (`free_vars`, an explicit work list over the AST with a
+   counted set of binders in force) give the "uses" relation among the
+   group's names, and `kind::dependency_groups` — the Tarjan walk the
+   top level uses for its type declarations — gives its strongly
+   connected components in dependency order. It is run twice, as GHC
+   does: the components of the full relation (`Groups::outer`) are the
+   units of the closedness question; inside one, the relation WITHOUT the
+   uses of bindings that have a signature gives the units that are
+   inferred together (`Groups::units`), so a binding with a signature is
+   a unit of its own and polymorphic for the rest of its cycle (Haskell
+   2010 §4.5.2). Top-level value bindings need none of this: each has a
+   signature.
+3. **Per unit**, in dependency order: `enter_local_unit` decides, once
+   per outer component, whether the component may be generalized —
+   GHC's `isClosedBndrGroup` under MonoLocalBinds (which GADTs and
+   TypeFamilies imply): every free variable outside the component must
+   be `Binder::Global`, a closed `let` binder, or a `let` binder with a
+   closed type; a `Binder::Lambda` (a parameter, a pattern or `<-`
+   variable — set where those enter the environment: `check_pattern`,
+   the lambda and bind rules, `Scheme::lambda`) makes it open. The
+   bindings of the unit are then checked, in source order, and
+   `close_local_unit` generalizes them: not at all for an open
+   component; under the monomorphism restriction (a unit with an
+   equation that takes no arguments) over the variables no pending
+   constraint needs anything of (`constraint_bound_vars`); otherwise
+   WITH the constraints — `local_constraints` reduces each pending
+   wanted that mentions a candidate variable through the instances, the
+   residuals of the form `C a` become the schemes' contexts, and a
+   variable with a residual of any other form (a stuck `Show (f a)`), or
+   of a wanted raised under the givens of a pattern match INSIDE the
+   binding (a wanted that carries exactly the givens in force where the
+   group stands, `GroupState::region`, was raised outside any match of
+   the group's own, and those givens are about the enclosing
+   definition's types), or of a waiting equality, stays monomorphic. `reduce_wanted_over` then takes the
+   absorbed constraints out of `Checker::wanted`. The new schemes carry
+   their `Binder::Let { closed, type_closed }` (`let_binder`, GHC's
+   `mk_tct_info`) for the groups that mention them later.
+4. The typed bindings are emitted in SOURCE order whatever order they
+   were typed in: the dependency order is an order of typing, and the
+   generated code — which binding is evaluated when, which are thunks —
+   is the same as before the analysis existed.
+5. **The types of the typed tree do not depend on the order of typing
+   either** (`settle_local_generality`, at the end of `check_function`).
+   Typed as one group, a binding the group's own code used had the type
+   of that use: the use unified with the binding's monomorphic type and
+   only what was still open at the end of the group was quantified.
+   Typed in dependency order the binding is generalized first and the
+   sibling's use is an instance (`let { y = error "boom"; z = y + 1 }`:
+   `y :: forall a. a`, used at `Int`). The checker notes every
+   instantiation of a variable a local scheme quantifies without a
+   constraint (`note_local_instance`: the variable, the use's type for
+   it, whether the use stands in the binding's own group —
+   `Checker::open_groups`), and where all of a variable's uses agree
+   and one of them is in the group, the variable is bound to that type
+   in the definition's final substitution, after the defaults — the
+   binding has the type it had, a call inside it is to the specialized
+   callee and not to a copy at a type variable, and a function with
+   such a binding is as inlinable as it was. A variable the uses
+   disagree on stays quantified, and so does one that only the group's
+   scope uses (it always was). The image may not mention a variable
+   another local scheme still quantifies — the iteration settles those
+   first where it can — nor a rigid variable other than the
+   definition's own signature variables.
+
+A use of a local binding instantiates its scheme and owes the scheme's
+context at the instantiation (`emit_scheme_context`, beside
+`emit_use_constraints` for top-level names).
+
+**A signature's body** is inferred and then held against the signature
+with the signature's own variables rigid (`check_local_sig`). The class
+constraints the body raised (`Checker::wanted` from the mark the caller
+took) are solved as far as they are about those variables: each is
+reduced through the givens and the instances (`residual_leaves`), a
+leaf at a signature variable is provided by the context — the skolem is
+registered with the context's classes, which `entail_step` reads, and
+the context's constraints at compound types are `ctx_givens` for the
+duration — or is the missing-context error, and a leaf elsewhere goes
+back to `wanted` for the enclosing definition. (Holding EVERY constraint
+that mentioned a signature variable against the signature was Q138:
+`Applicative (ST s)` under `go :: Int -> ST s Int` asks nothing of
+`s`.) The variables an enclosing signature binds with a written
+`forall`, those of an instance head, and the class variable in a
+default method (the instance's type there, `Checker::class_scoped`), are
+`Checker::scoped_tyvars` while the definition is checked — each with
+its rigid skolem — and a
+local signature or a type ascription that names one means that skolem
+(`scoped_subst`), which is then not one of the signature's own
+variables (`LocalSig::own_vars`). A local signature's own written
+`forall` is pushed the same way around the inference of its binding's
+body (`LocalSig::scoped`), with the signature's flexible variable — it
+becomes rigid only when the body is held against the signature — so a
+nested group must not quantify it (`scoped_flexible_vars`).
+
+**Class-polymorphic local bindings do not leave the checker.** A typed
+binding whose scheme has a context carries it (`TLocalDef::scheme`, a
+`tir::LocalScheme`: the binding's type and its constrained variables),
+and `specialize_locals` (`localspec.rs`), run at the end of
+`check_function` after the usage check, replaces each such binding by
+one copy per type it is used at — the local counterpart of the
+monomorphizer's specializations, done here because a local binding has
+no dictionary form and no name outside its definition. One traversal,
+with a stack of the groups being rewritten (`Frame`) and of the binders
+in force (`scope`, so a parameter or an inner binding hides an outer
+one): a use of a class-polymorphic binding — a `Var`, an `OpFunc`, or
+the operator of an `InfixApp`, whose type is read back from the
+operands and the result — is matched against the
+binding's type with the use's own variables rigid (`unify_deferring`
+against a skolemized copy of the use type), the images of the
+constrained variables are the use's key, and the use is rewritten to
+the copy of that key, which is made on first demand — the binding's
+equations with the key substituted, then scanned like any other code,
+so the copy's own uses (its recursion, a sibling, a binding of an
+enclosing group, a nested group inside it) take their copies in turn.
+The originals are never scanned: a class-polymorphic binding's body is
+only ever compiled as a copy. When a group's work list is empty the
+copies stand where the binding stood, in order of first use; a binding
+with one key keeps its name (the tree is then what it was when local
+bindings were monomorphic in constrained variables), one with several
+has its copies named `name·1`, `name·2`, …, and one with none is
+dropped. A key may mention a type variable of the enclosing
+definition's signature — the copy is then ordinary code of that
+definition, specialized with it or reading its dictionaries. What
+cannot be served is reported there: more than 17 keys for one binding
+(polymorphic recursion), and a key that mentions a skolem no pattern
+around the binding's group mentions (`Frame::skolem_mark` over
+`LocalSpec::skolems`) — a hidden type whose class evidence is the
+dictionary of a constructor matched INSIDE the group's scope, where the
+copy, standing at the group, cannot reach it; a group under the match
+(the `where` of an equation whose pattern unpacks the value) is served,
+its copies being code of the alternative like any other. Both errors
+are in HASKDIFF.
 
 ### Where an error is reported (`error_span`, `blame`)
 
@@ -1129,12 +1282,16 @@ argument. Pinned, position by position against GHC, in
   followed by the class method's own constraints — `check_instance`
   declares both under the method's minted name, so the body's givens
   and the dictionary convention come from one list). The monad
-  hierarchy takes exactly these paths. A let/where group keeps monomorphic the variables its pending
+  hierarchy takes exactly these paths. A let/where unit under the
+  monomorphism restriction keeps monomorphic the variables its pending
   wanteds still need once reduced through the instances
-  (`constraint_bound_vars`: `Monad (ST s)` needs nothing of `s`) and
-  replaces a wanted over a variable it generalized by that residual
-  (`reduce_wanted_over`), so no decided constraint reaches the boundary
-  as an undetermined one. Instance resolution itself is one recursion,
+  (`constraint_bound_vars`: `Monad (ST s)` needs nothing of `s`); a unit
+  of function bindings moves the constraints that come down to `C a` at
+  a variable it quantifies into the bindings' schemes
+  (`local_constraints`). Either way a wanted over a variable the unit
+  generalized is replaced by its residual (`reduce_wanted_over`), so no
+  decided constraint reaches the boundary as an undetermined one (see
+  "Local declaration groups" below). Instance resolution itself is one recursion,
   `entail_step`: what satisfying `class ty` at this node reduces to
   (satisfied, failed, deferred, stuck, or demands on the arguments —
   through a registered instance's context, or the structural rule for

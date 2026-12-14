@@ -189,6 +189,30 @@ pub struct TLocalDef {
     pub name: String,
     pub patterns: Vec<TPattern>,
     pub body: TExpr,
+    /// Set only INSIDE the type checker, on a binding whose scheme has a
+    /// class context (`LocalScheme`); `Checker::specialize_locals` turns
+    /// every such binding into one copy per type it is used at before the
+    /// checker hands a function on, so no later stage sees one.
+    pub scheme: Option<Box<LocalScheme>>,
+}
+
+/// The scheme of a `where`/`let` binding that is polymorphic in type
+/// variables with class constraints (`go :: Show b => b -> String`, or a
+/// function binding generalized with the constraints its body raised):
+/// the binding's type and the constrained variables it quantifies. A use
+/// of the binding is at an instance of `ty`; what it binds `vars` to is
+/// the copy that use takes (`typechecker/localspec.rs`).
+#[derive(Debug, Clone)]
+pub struct LocalScheme {
+    pub ty: Ty,
+    pub vars: Vec<crate::types::TyVar>,
+}
+
+impl LocalScheme {
+    fn map_types(mut self: Box<Self>, f: &impl Fn(&Ty) -> Ty) -> Box<Self> {
+        self.ty = f(&self.ty);
+        self
+    }
 }
 
 /// Every expression carries its resolved type.
@@ -270,6 +294,7 @@ impl TExpr {
                         name: b.name,
                         patterns: b.patterns.into_iter().map(|p| p.apply_subst(subst)).collect(),
                         body: b.body.apply_subst(subst),
+                        scheme: b.scheme.map(|s| s.map_types(&|t| t.apply_subst(subst))),
                     }).collect();
                     spine.push(SpineFrame::Let { ty, binds, at });
                     current = *body;
@@ -363,6 +388,7 @@ impl TExpr {
                     name: b.name,
                     patterns: b.patterns,
                     body: f(b.body),
+                    scheme: b.scheme,
                 }).collect(),
                 body: Box::new(f(*body)),
             },
@@ -567,6 +593,7 @@ impl TExpr {
                     name: b.name,
                     patterns: b.patterns.into_iter().map(|p| p.apply_subst(subst)).collect(),
                     body: b.body,
+                    scheme: b.scheme.map(|s| s.map_types(&|t| t.apply_subst(subst))),
                 }).collect(),
                 body,
             },
@@ -603,6 +630,7 @@ impl TExpr {
             TExprKind::Let { binds, .. } => {
                 for bind in binds.iter_mut() {
                     for p in bind.patterns.iter_mut() { p.map_types(f); }
+                    if let Some(s) = &mut bind.scheme { s.ty = f(&s.ty); }
                 }
             }
             _ => {}
@@ -697,6 +725,7 @@ impl TClause {
             where_binds: self.where_binds.into_iter().map(|b| TLocalDef {
                 name: b.name, patterns: b.patterns.into_iter().map(|p| p.apply_subst(subst)).collect(),
                 body: b.body.apply_subst(subst),
+                scheme: b.scheme.map(|s| s.map_types(&|t| t.apply_subst(subst))),
             }).collect(),
         }
     }
@@ -722,6 +751,7 @@ impl TClause {
         for b in &mut self.where_binds {
             for p in &mut b.patterns { p.map_types(f); }
             b.body.map_types(f);
+            if let Some(s) = &mut b.scheme { s.ty = f(&s.ty); }
         }
     }
 
@@ -1284,6 +1314,7 @@ impl TClause {
             for b in &mut self.where_binds {
                 for p in &mut b.patterns { p.map_types(&f); }
                 b.body.map_types(&f);
+                if let Some(s) = &mut b.scheme { s.ty = f(&s.ty); }
             }
         }
         for g in &mut self.guards {

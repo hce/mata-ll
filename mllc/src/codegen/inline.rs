@@ -186,6 +186,7 @@ impl CodeGen {
                         name: b.name.clone(),
                         patterns: b.patterns.clone(),
                         body: Self::subst_texpr(&b.body, &bind_subst),
+                        scheme: b.scheme.clone(),
                     }
                 }).collect();
                 TExpr::new(

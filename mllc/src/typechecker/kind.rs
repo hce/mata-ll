@@ -1462,7 +1462,7 @@ fn declared_type_refs<'a>(decl: &'a Decl, out: &mut Vec<&'a str>) {
 ///
 /// Tarjan's algorithm, with its own stack instead of recursion: a module's
 /// declarations can form a dependency chain as long as the module.
-fn dependency_groups(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(super) fn dependency_groups(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNVISITED: usize = usize::MAX;
     let n = deps.len();
     let mut index = vec![UNVISITED; n];

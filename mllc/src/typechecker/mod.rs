@@ -10,6 +10,8 @@ mod infer;
 mod coverage;
 mod records;
 mod kind;
+mod groups;
+mod localspec;
 mod prelude;
 mod usage;
 
@@ -277,6 +279,10 @@ impl TypeEnv {
                     vars: entry.scheme.vars.clone(),
                     mult_vars: entry.scheme.mult_vars.clone(),
                     ty: entry.scheme.ty.demote_skolems(givens),
+                    context: entry.scheme.context.iter()
+                        .map(|(c, t)| (c.clone(), t.demote_skolems(givens)))
+                        .collect(),
+                    binder: entry.scheme.binder,
                 })
             } else {
                 entry.clone()
@@ -879,6 +885,39 @@ pub struct Checker {
     /// both). The givens at a bare variable travel separately (the
     /// skolem's `ExSkolemInfo::givens`, `declared_cvars`).
     ctx_givens: Vec<(String, Ty)>,
+    /// The type variables an enclosing signature brings into scope with a
+    /// WRITTEN `forall` (GHC's ScopedTypeVariables), as (source name, the
+    /// type the variable is while the definition's body is checked — its
+    /// rigid skolem): a local signature that names one means the
+    /// enclosing variable (`read_local_sig`). Set for the function being
+    /// checked.
+    scoped_tyvars: Vec<(String, Ty)>,
+    /// For the default method about to be checked at an instance: the
+    /// class variable's name and the instance's type, which the variable
+    /// stands for in that body. Taken by `check_function`.
+    class_scoped: Option<(String, Ty)>,
+    /// Set while a function is checked, once one of its local bindings
+    /// has been given a scheme with a class context: the function's typed
+    /// clauses then go through `specialize_locals`.
+    local_schemes: bool,
+    /// The uses of local bindings, as far as `settle_local_generality`
+    /// asks: (a variable its scheme quantifies without a constraint, the
+    /// type the use instantiated it at, whether the use stands in the
+    /// binding's own group). For the function being checked.
+    local_insts: Vec<(TyVar, Ty, bool)>,
+    /// Every variable a local scheme of the function being checked
+    /// quantifies, with the number of the group its binding belongs to,
+    /// and those among them that carry no class constraint and no
+    /// signature.
+    local_quantified: HashMap<TyVar, u32>,
+    local_unconstrained: HashSet<TyVar>,
+    /// The local declaration groups whose bindings are being checked
+    /// (`open_local_group` to `end_local_group`), by number, and for each
+    /// group of the function the groups that were open where it stands:
+    /// the groups it is nested in.
+    open_groups: Vec<u32>,
+    group_parents: HashMap<u32, Vec<u32>>,
+    next_group: u32,
     /// `ctx_givens` as the program wrote them (`Size (Pair a b)`), with
     /// the class of each: what a diagnostic about a constraint those
     /// givens do not provide names as "the context" (`given_context_note`).
@@ -1215,6 +1254,15 @@ impl Checker {
             orphan_check_enabled: false,
             fn_contexts: HashMap::new(),
             ctx_givens: Vec::new(),
+            scoped_tyvars: Vec::new(),
+            class_scoped: None,
+            local_schemes: false,
+            local_insts: Vec::new(),
+            local_quantified: HashMap::new(),
+            local_unconstrained: HashSet::new(),
+            open_groups: Vec::new(),
+            group_parents: HashMap::new(),
+            next_group: 0,
             ctx_givens_shown: Vec::new(),
             method_constraints: HashMap::new(),
             method_constraint_args: HashMap::new(),
@@ -1346,7 +1394,7 @@ impl Checker {
         let mult_vars: Vec<u32> = ty_mults.into_iter()
             .filter(|id| !env.has_free_rigid_mult(*id))
             .collect();
-        Scheme { vars, mult_vars, ty: ty.clone() }
+        Scheme::poly(vars, mult_vars, ty.clone())
     }
 
     /// Depth-guard wrapper around `ast_type_to_ty_inner`: past the limit it
@@ -1900,11 +1948,14 @@ impl Checker {
             vars.push(v.clone());
             current = inner;
         }
-        if vars.is_empty() {
+        // (The binder of a parameter or a pattern variable: `Binder::Lambda`.)
+        let mut scheme = if vars.is_empty() {
             Scheme::mono(ty.clone())
         } else {
-            Scheme { vars, mult_vars: vec![], ty: current.clone() }
-        }
+            Scheme::poly(vars, vec![], current.clone())
+        };
+        scheme.binder = Binder::Lambda;
+        scheme
     }
 
     fn freshen_sig_type(&mut self, ty: &Ty) -> Ty {
@@ -2176,16 +2227,6 @@ impl Checker {
     /// `existential_skolems` and get no note.
     fn existential_provenance_notes(&self, kind: &DiagnosticKind) -> Vec<String> {
         let mut sks: Vec<(String, u32)> = Vec::new();
-        if let DiagnosticKind::LocalSigConstrained { .. } = kind {
-            // Not a skolem diagnostic; the note records the GHC deviation.
-            return vec![
-                "GHC accepts a class-constrained signature on a where/let binding and \
-                 generalizes it; mata-ll keeps class-constrained local bindings \
-                 monomorphic (HASKDIFF.md, \"The monomorphism restriction also covers \
-                 let-bound functions\")"
-                    .to_string(),
-            ];
-        }
         match kind {
             DiagnosticKind::Mismatch(a, b) | DiagnosticKind::RigidMismatch(a, b) => {
                 a.collect_skolems(&mut sks);
@@ -2745,7 +2786,7 @@ impl Checker {
                     .filter(|(_, arg)| arg.free_vars().iter().all(|v| all_scheme_vars.contains(v)))
                     .collect(),
             });
-            self.env.insert(con_key, Scheme { vars: all_scheme_vars, mult_vars: vec![], ty: con_type });
+            self.env.insert(con_key, Scheme::poly(all_scheme_vars, vec![], con_type));
             if con.strict.iter().any(|s| *s) {
                 self.con_strict_fields.insert(con.name.clone(), con.strict.clone());
             }
@@ -2834,11 +2875,7 @@ impl Checker {
                     // Note: the accessor is always named after the Haskell field
                     // name; an `as "key"` rename affects only the LuaDict table key.
                     let accessor_ty = Ty::arrow(result_type.clone(), field_ty);
-                    self.env.insert(field.name.clone(), Scheme {
-                        vars: tvars.clone(),
-                        mult_vars: vec![],
-                        ty: accessor_ty,
-                    });
+                    self.env.insert(field.name.clone(), Scheme::poly(tvars.clone(), vec![], accessor_ty));
                     self.record_fields.insert(field.name.clone(), name.to_string());
                 }
             }
@@ -2978,11 +3015,7 @@ impl Checker {
             existential_vars: vec![],
             context: vec![],
         });
-        self.env.insert(con_key, Scheme {
-            vars: tvars,
-            mult_vars: vec![],
-            ty: Ty::arrow(inner_ty, result_type),
-        });
+        self.env.insert(con_key, Scheme::poly(tvars, vec![], Ty::arrow(inner_ty, result_type)));
     }
 
     fn convert_data_def(&mut self, name: &str, type_vars: &[String], constructors: &[Constructor]) -> TDataDef {
@@ -3720,11 +3753,7 @@ impl Checker {
                     let inner_ty = self.ast_type_to_ty(inner);
                     let (tvars, result_type) = Self::data_result_type(name, type_vars);
                     let sel_ty = Ty::arrow(result_type, inner_ty.clone());
-                    self.env.insert(sel.clone(), Scheme {
-                        vars: tvars,
-                        mult_vars: vec![],
-                        ty: sel_ty.clone(),
-                    });
+                    self.env.insert(sel.clone(), Scheme::poly(tvars, vec![], sel_ty.clone()));
                     instance_fns.push(TFunction {
                         name: sel.clone(),
                         ty: sel_ty,
