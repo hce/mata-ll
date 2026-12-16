@@ -1061,13 +1061,13 @@ interop --- see Section~\ref{sec:luadict}.
 \texttt{Fractional}  & \texttt{(/), recip, fromRational} \\
 \texttt{Real}        & (superclass marker: \texttt{(Num a, Ord a)}) \\
 \texttt{Integral}    & \texttt{quot, rem, div, mod, quotRem, divMod, toInteger} \\
-\texttt{Functor}     & \texttt{fmap :: (a -> b) -> f a -> f b}, \texttt{(<\$>)} \\
+\texttt{Functor}     & \texttt{fmap :: (a -> b) -> f a -> f b}, \texttt{(<\$)}, \texttt{(<\$>)} \\
 \texttt{Applicative} & \texttt{pure, (<*>), liftA2, (*>), (<*)} \\
 \texttt{Monad}       & \texttt{(>>=), (>>), return} \\
 \texttt{MonadFail}   & \texttt{fail :: String -> m a} \\
-\texttt{Foldable}    & \texttt{foldr, foldl, foldl'} \\
-\texttt{Traversable} & \texttt{traverse} \\
-\texttt{Semigroup}   & \texttt{(<>)} \\
+\texttt{Foldable}    & \texttt{foldMap, foldr, foldl, foldl', toList, null, length, elem, sum, \ldots} (GHC's seventeen) \\
+\texttt{Traversable} & \texttt{traverse, sequenceA, mapM, sequence} \\
+\texttt{Semigroup}   & \texttt{(<>), stimes} \\
 \texttt{Monoid}      & \texttt{mempty, mappend, mconcat} \\
 \bottomrule
 \end{tabular}
@@ -1634,7 +1634,7 @@ re-exports.  Only \texttt{inits1} and \texttt{tails1} are missing
 \texttt{mapMaybe}.
 
 \texttt{Data.Map} --- key/value maps aliased to the HashMap type
-(\texttt{type Map k v = HashMap k v}). Import it \texttt{qualified},
+(\texttt{type Map = HashMap}). Import it \texttt{qualified},
 since names such as \texttt{lookup}, \texttt{filter}, and \texttt{map}
 are the Prelude's at another type. It exports what containers'
 \texttt{Data.Map} exports, with containers' results:
@@ -1662,13 +1662,24 @@ for sets, with containers' \texttt{Data.Set} exports:
 \texttt{fromList}, \texttt{toList}, \texttt{union},
 \texttt{intersection}, \texttt{difference}, \texttt{filter},
 \texttt{map}, \texttt{partition}, \texttt{isSubsetOf},
-\texttt{lookupMin}, \texttt{split}, and so on.
+\texttt{lookupMin}, \texttt{split}, and so on. A \texttt{Set} is a
+type of its own (a newtype over a map), not a synonym of a map type.
+Both types have containers' class instances: \texttt{Show}
+(\texttt{fromList [(1,"a")]}), \texttt{Eq}, \texttt{Ord},
+\texttt{Semigroup} and \texttt{Monoid} (union) and \texttt{Foldable}
+(a map folds over its values in ascending key order, a set over its
+elements in ascending order), and a map \texttt{Functor} and
+\texttt{Traversable} --- so \texttt{sum m}, \texttt{length s},
+\texttt{fmap (+ 1) m} and \texttt{traverse\_ print s} work as under
+GHC.
 
 \texttt{Data.Foldable} and \texttt{Data.Traversable} are GHC's modules:
-the Prelude's Foldable and Traversable operations (\texttt{foldr},
-\texttt{foldMap}, \texttt{sum}, \texttt{traverse}, \texttt{sequenceA},
-\texttt{mapM}, \texttt{sequence}), and \texttt{toList}, \texttt{fold},
-\texttt{foldlM}, \texttt{foldrM}, \texttt{traverse\_}, \texttt{for\_},
+the classes \texttt{Foldable} and \texttt{Traversable} with all their
+methods (\texttt{foldr}, \texttt{foldMap}, \texttt{sum},
+\texttt{traverse}, \texttt{sequenceA}, \texttt{mapM},
+\texttt{sequence}, and the four the Prelude does not export:
+\texttt{toList}, \texttt{fold}, \texttt{foldMap'}, \texttt{foldr'}),
+and \texttt{foldlM}, \texttt{foldrM}, \texttt{traverse\_}, \texttt{for\_},
 \texttt{sequenceA\_}, \texttt{forM\_}, \texttt{find},
 \texttt{maximumBy}, \texttt{minimumBy}; \texttt{for}, \texttt{forM},
 \texttt{mapAccumL}, \texttt{mapAccumR}, \texttt{mapAccumM},

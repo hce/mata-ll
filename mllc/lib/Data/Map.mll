@@ -36,6 +36,8 @@ module Data.Map
 
 import Prelude
 import qualified Prelude as P
+import Data.Set (Set)
+import qualified Data.Set as S
 
 -- Data.Map over the HashMap primitive: the export list is containers'
 -- Data.Map (containers 0.8, the lazy API) without argSet/fromArgSet (they
@@ -64,7 +66,9 @@ import qualified Prelude as P
 -- the map's own ascending enumeration is the order, and a key is found in
 -- it by membership in a one-key map.
 
-type Map k v = HashMap k v
+-- (The synonym is of the constructor itself, so that `Map k` — the type
+-- a class over containers sees a map at — is a type one can write.)
+type Map = HashMap
 
 infixl 9 !, !?, \\
 
@@ -74,8 +78,8 @@ empty = hmEmpty
 singleton :: Hashable k => k -> v -> Map k v
 singleton k v = hmInsert k v hmEmpty
 
-fromSet :: Hashable k => (k -> a) -> HashMap k Bool -> Map k a
-fromSet f s = hmFromList (P.map (\k -> (k, f k)) (hmKeys s))
+fromSet :: Hashable k => (k -> a) -> Set k -> Map k a
+fromSet f s = hmFromList (P.map (\k -> (k, f k)) (S.toAscList s))
 
 fromList :: Hashable k => [(k, v)] -> Map k v
 fromList kvs = hmFromList kvs
@@ -401,8 +405,8 @@ keys m = hmKeys m
 assocs :: Map k a -> [(k, a)]
 assocs m = hmToList m
 
-keysSet :: Hashable k => Map k a -> HashMap k Bool
-keysSet m = hmFromList (P.map (\k -> (k, True)) (hmKeys m))
+keysSet :: Hashable k => Map k a -> Set k
+keysSet m = S.fromDistinctAscList (hmKeys m)
 
 toList :: Map k v -> [(k, v)]
 toList m = hmToList m
@@ -422,11 +426,11 @@ filterKeys p m = hmFromList (P.filter (\(k, _) -> p k) (hmToList m))
 filterWithKey :: Hashable k => (k -> a -> Bool) -> Map k a -> Map k a
 filterWithKey p m = hmFromList (P.filter (\(k, v) -> p k v) (hmToList m))
 
-restrictKeys :: Hashable k => Map k a -> HashMap k Bool -> Map k a
-restrictKeys m s = hmFromList (keepIn s (hmToList m))
+restrictKeys :: Hashable k => Map k a -> Set k -> Map k a
+restrictKeys m s = hmFromList (P.filter (\(k, _) -> S.member k s) (hmToList m))
 
-withoutKeys :: Hashable k => Map k a -> HashMap k Bool -> Map k a
-withoutKeys m s = hmFromList (dropIn s (hmToList m))
+withoutKeys :: Hashable k => Map k a -> Set k -> Map k a
+withoutKeys m s = hmFromList (P.filter (\(k, _) -> S.notMember k s) (hmToList m))
 
 partition :: Hashable k => (a -> Bool) -> Map k a -> (Map k a, Map k a)
 partition p m = partitionWithKey (\_ v -> p v) m

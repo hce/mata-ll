@@ -1,0 +1,35 @@
+list: [3,1,2] sum=6 product=6 length=3 null=False elem3=True max=3 min=1 foldr=213 foldl=312 foldr'=213 foldl'=312 foldMap=312 foldMap'=312 fold=[3,1,2] foldr1=4 foldl1=0 any=False all=False find=Just 3 concatMap=[3,3,1,1,2,2]
+empty: [] sum=0 product=1 length=0 null=True elem3=False max=0 min=0 foldr=0 foldl=0 foldr'=0 foldl'=0 foldMap= foldMap'= fold=[] foldr1=0 foldl1=0 any=False all=True find=Nothing concatMap=[]
+just: [4] sum=4 product=4 length=1 null=False elem3=False max=4 min=4 foldr=4 foldl=4 foldr'=4 foldl'=4 foldMap=4 foldMap'=4 fold=[4] foldr1=4 foldl1=4 any=True all=True find=Just 4 concatMap=[4,4]
+nothing: [] sum=0 product=1 length=0 null=True elem3=False max=0 min=0 foldr=0 foldl=0 foldr'=0 foldl'=0 foldMap= foldMap'= fold=[] foldr1=0 foldl1=0 any=False all=True find=Nothing concatMap=[]
+right: [5] sum=5 product=5 length=1 null=False elem3=False max=5 min=5 foldr=5 foldl=5 foldr'=5 foldl'=5 foldMap=5 foldMap'=5 fold=[5] foldr1=5 foldl1=5 any=True all=True find=Just 5 concatMap=[5,5]
+left: [] sum=0 product=1 length=0 null=True elem3=False max=0 min=0 foldr=0 foldl=0 foldr'=0 foldl'=0 foldMap= foldMap'= fold=[] foldr1=0 foldl1=0 any=False all=True find=Nothing concatMap=[]
+pair: [6] sum=6 product=6 length=1 null=False elem3=False max=6 min=6 foldr=6 foldl=6 foldr'=6 foldl'=6 foldMap=6 foldMap'=6 fold=[6] foldr1=6 foldl1=6 any=True all=True find=Just 6 concatMap=[6,6]
+map: [10,20,30] sum=60 product=6000 length=3 null=False elem3=False max=30 min=10 foldr=3210 foldl=1230 foldr'=3210 foldl'=1230 foldMap=102030 foldMap'=102030 fold=[10,20,30] foldr1=20 foldl1=-40 any=True all=True find=Just 10 concatMap=[10,10,20,20,30,30]
+set: [3,5,9] sum=17 product=135 length=3 null=False elem3=True max=9 min=3 foldr=953 foldl=359 foldr'=953 foldl'=359 foldMap=359 foldMap'=359 fold=[3,5,9] foldr1=7 foldl1=-11 any=True all=False find=Just 3 concatMap=[3,3,5,5,9,9]
+tree: [1,2,3,4] sum=10 product=24 length=4 null=False elem3=True max=4 min=1 foldr=4321 foldl=1234 foldr'=4321 foldl'=1234 foldMap=1234 foldMap'=1234 fold=[1,2,3,4] foldr1=-2 foldl1=-8 any=True all=False find=Just 2 concatMap=[1,1,2,2,3,3,4,4]
+leaf: [] sum=0 product=1 length=0 null=True elem3=False max=0 min=0 foldr=0 foldl=0 foldr'=0 foldl'=0 foldMap= foldMap'= fold=[] foldr1=0 foldl1=0 any=False all=True find=Nothing concatMap=[]
+rose: [5,6,7,8] sum=26 product=1680 length=4 null=False elem3=False max=8 min=5 foldr=8765 foldl=5678 foldr'=8765 foldl'=5678 foldMap=5678 foldMap'=5678 fold=[5,6,7,8] foldr1=-2 foldl1=-16 any=True all=True find=Just 5 concatMap=[5,5,6,6,7,7,8,8]
+(True,5,1,3)
+(False,"y","a",2)
+Just [1,1,1]Just [1]Just [1,1]
+[[1,1,1],[1,1,2],[1,2,1],[1,2,2],[2,1,1],[2,1,2],[2,2,1],[2,2,2]][[1],[2]][[1,1],[1,2],[2,1],[2,2]]
+(12,5,17,33,6,14,11)
+(28,10)
+1
+2
+a
+b
+1
+2
+3
+4
+10
+8
+7
+6
+5
+8765
+(3,9)
+(1,5)
+(230,2,3,5)

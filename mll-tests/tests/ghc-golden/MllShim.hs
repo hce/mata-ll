@@ -26,6 +26,9 @@
 --                     module boundaries, so these bind at infixl 4 in
 --                     test-case code exactly as under GHC.
 --   * when          — in mata-ll's Prelude; GHC has it in Control.Monad.
+--   * stimes        — the Semigroup method: in scope in every mata-ll
+--                     module (a method of a Prelude class); GHC exports
+--                     it from Data.Semigroup only.
 --   * getArgs       — mata-ll builtin; GHC has it in System.Environment.
 --   * Multiplicity(..) — puts One/Many in scope for `%Many ->` arrows
 --                     (GHC.Exts), matching mata-ll's builtin multiplicities.
@@ -53,6 +56,7 @@ module MllShim
   , (==), (/=), (<), (<=), (>), (>=), elem
   , (<$>), (<*>)
   , when
+  , stimes
   , getArgs
   , Multiplicity (..)
   , try, catch
@@ -68,6 +72,7 @@ import Prelude hiding
   , (==), (/=), (<), (<=), (>), (>=), elem, (<$>), (<*>) )
 import qualified Prelude as P
 import Control.Monad (when)
+import Data.Semigroup (stimes)
 import qualified Control.Exception as E
 import Data.List (sort, sortBy)
 import Control.Monad.ST (ST, runST)

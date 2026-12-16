@@ -67,7 +67,9 @@ evidence nor a constraint, like `Data.Map.keys`. The class's instances
 are fixed: `instance Hashable T` in a program is rejected.
 
 A HashMap is unordered by definition, but the enumerating operations
-(`hmKeys`/`hmValues`/`hmToList`/`show`) must still be *pure functions*:
+(`hmKeys`/`hmValues`/`hmToList`, and `show` and the folds of the
+`Foldable` instance, which are defined over them) must still be *pure
+functions*:
 the same map has to yield the same list every time. Lua's `pairs()`
 iteration order is unspecified, so relying on it would smuggle
 non-determinism into the pure world. These operations therefore return
@@ -75,8 +77,8 @@ their elements sorted by key, which also makes `hmToList m` agree
 element-for-element with `zip (hmKeys m) (hmValues m)`.
 
 **Equality and order.** A HashMap has `Eq` and `Ord`, defined in the
-Prelude as containers defines them for `Data.Map` (and, over the
-elements, for `Data.Set` — a set is a map to `True`):
+Prelude as containers defines them for `Data.Map` (`Data.Set`'s `Set`,
+a newtype over a map to `True`, has its own over its elements):
 
     instance (Eq k, Eq v) => Eq (HashMap k v) where
         a == b = hmSize a == hmSize b && hmToList a == hmToList b
@@ -1312,8 +1314,8 @@ Monads are just like in haskell:
 Note: `(<$>)` and `liftA2` are class methods here (GHC's `(<$>)` is a
 plain function; the default makes the difference invisible), and
 `Applicative` has one more method, `list_traverse` (see "Foldable and
-Traversable" below). `(<$)` is a plain Prelude function over `fmap`,
-not a Functor method: `x <$ m = fmap (const x) m`.
+Traversable" below). `(<$)` is a Functor method, as in GHC, with base's
+default `x <$ m = fmap (const x) m`.
 
     class Read a where
         read :: String -> a
@@ -2340,7 +2342,7 @@ Functions: show, putStrLn, putStr, getLine, print, (++), (<>), ($), max, min,
            mappend, traverse, sequenceA, liftA2, fail
 
     (++)  :: [a] -> [a] -> [a]              -- list append only
-    (<>)  :: Semigroup a => a -> a -> a     -- String and list append
+    (<>)  :: Semigroup a => a -> a -> a     -- String and list append, and base's other instances
     ($)   :: (a -> b) -> a -> b
     (.)   :: (b -> c) -> (a -> b) -> a -> c
     const :: a -> b -> a
@@ -2362,17 +2364,20 @@ mata-ll analog of GHC's `isEOFError` exception (mata-ll errors are
 strings, not typed exceptions).
 
 Note: `String` is *not* a list, so `(++)` does not concatenate
-strings — use `(<>)` for that. `(<>)` is the `Semigroup` method, with
-instances for `String` and `[a]` (`[1] <> [2]` is `[1,2]`). The `Monoid`
+strings — use `(<>)` for that. `(<>)` is the `Semigroup` method
+(beside `stimes`, with base's default), with instances for `String` and
+`[a]` (`[1] <> [2]` is `[1,2]`) and base's instances for `Ordering`,
+`()`, `Maybe a`, `Either a b`, `IO a` and the tuples of two to five
+components. The `Monoid`
 class (superclass `Semigroup`) provides `mempty`, `mappend`, and
 `mconcat` (a class method with GHC's default
-`foldr mappend mempty`, exactly as in base), with the same two
-instances. The `String`
+`foldr mappend mempty`, exactly as in base), with the same
+instances but `Either`'s. The `String`
 instance overrides `mconcat` with a linear builder (the elements are
 collected and joined once), so a flat `mconcat` over many strings does
 not pay the right-nested fold's repeated suffix copying; its result and
 forcing behavior are identical to the default. The `Semigroup`/`Monoid` *classes* and
-their `String`/`[a]` instances are ordinary declarations in the Prelude
+their instances are ordinary declarations in the Prelude
 source (like the `Foldable`/`Traversable` ones). An undetermined
 `mempty` is reported as an ambiguity at compile time: the
 compiler synthesizes the class constraint carried by every method of a
@@ -2380,21 +2385,31 @@ source class (a use emits a wanted `ClassName classVar`), so a
 return-position-only method whose type variable nothing determines is
 rejected, exactly as for the builtin classes — and exactly as GHC does.
 
-`Foldable` (methods `foldr`, `foldl`, `foldl'`; instances `[]`, `Maybe`,
-`Either` — folding over `Right`) generalizes the container folds, and
-`length`, `null`, `elem`, `sum`, `product`, `maximum`, `minimum` and
-`foldMap` are defined generically over it, so they work on any
-Foldable (including user instances). `toList` lives in
-`Data.Foldable` (as in GHC, whose Prelude does not export it either).
-`Traversable` (method `traverse`; superclasses `Functor` and
-`Foldable`; the same three instances) provides applicative traversal,
-with `sequenceA` defined over it. `Applicative` additionally carries
+`Foldable` generalizes the container folds. It is GHC's class: the
+seventeen methods `fold`, `foldMap`, `foldMap'`, `foldr`, `foldr'`,
+`foldl`, `foldl'`, `foldr1`, `foldl1`, `toList`, `null`, `length`,
+`elem`, `maximum`, `minimum`, `sum` and `product`, each with base's
+default, and the minimal definition `foldMap | foldr` (the two are
+defined through each other); the instances are `[]`, `Maybe`, `Either
+e` (folding over `Right`), the pair `(,) a` (over its second
+component), `Data.Map`'s `Map k` (over the values) and `Data.Set`'s
+`Set`. `toList`, `fold`, `foldMap'` and `foldr'` are in scope through
+`Data.Foldable` only (as in GHC, whose Prelude does not export them
+either). `Traversable` (methods `traverse`, `sequenceA`, `mapM`,
+`sequence`, minimal `traverse | sequenceA`; superclasses `Functor` and
+`Foldable`; instances `[]`, `Maybe`, `Either e`, `(,) a`, `Map k`)
+provides applicative traversal. `Functor` has `fmap` and `<$` (default
+`fmap . const`). `Applicative` additionally carries
 `liftA2`, `*>` and `<*` as real methods (as in GHC, with base's
 defaults), and `list_traverse :: (a -> f b)
 -> [a] -> f [b]`, the list instance of `traverse` selected by the
 applicative's type: GHC's `foldr`/`liftA2` definition by default, an
 accumulating loop that runs in constant stack at IO, LuaIO, ST, Maybe
-and Either (not a GHC method; a user instance need not define it). User types join all three
+and Either (not a GHC method; a user instance need not define it).
+`Monoid` carries `list_foldMap :: (b -> a) -> [b] -> a` likewise, the
+list instance of `foldMap` selected by the monoid's type: `mconcat (map
+f xs)` by default, one early-stopping walk of the list at the monoids
+`any`, `all`, `or`, `and` and `find` fold in. User types join all three
 classes with ordinary `instance` declarations:
 
     data Tree a = Leaf | Node (Tree a) a (Tree a)

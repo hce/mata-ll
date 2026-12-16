@@ -5010,6 +5010,25 @@ impl Parser {
                     self.advance();
                     return Ok(Type::Unit);
                 }
+                // The bare, UNAPPLIED tuple constructor `(,)`, `(,,)`, … —
+                // the tuple type's own constructor, of kind Type -> … ->
+                // Type, for positions that need a constructor applied to
+                // fewer types than it takes: the instance heads of the
+                // classes over a pair's SECOND component (`instance Functor
+                // ((,) a)`, as in base). Applied to all its components it is
+                // the tuple type itself (`(,) a b` is `(a, b)`).
+                if self.at(&Token::Comma) {
+                    let mut commas = 0usize;
+                    while self.nth(commas).token == Token::Comma {
+                        commas += 1;
+                    }
+                    if self.nth(commas).token == Token::RightParen {
+                        for _ in 0..=commas {
+                            self.advance();
+                        }
+                        return Ok(Type::Con(format!("({})", ",".repeat(commas))));
+                    }
+                }
                 if let Token::Operator(op) = self.peek().clone() {
                     // A type operator in prefix form, `(:+:) f g` — the same
                     // constructor the infix `f :+: g` spelling names (see

@@ -67,6 +67,65 @@ instance (Eq k, Eq v) => Eq (HashMap k v) where
 instance (Ord k, Ord v) => Ord (HashMap k v) where
     compare a b = compare (hmToList a) (hmToList b)
 
+-- Show for the map type is containers' (`showsPrec d m = showParen (d >
+-- 10) $ showString "fromList " . shows (toList m)`): the ascending entry
+-- list behind `fromList`, parenthesized as an application, the keys and
+-- values shown by their own instances.
+instance (Show k, Show v) => Show (HashMap k v) where
+    showsPrec d m rest =
+        let body = "fromList " <> show (hmToList m)
+        in if d > 10 then "(" <> body <> (")" <> rest) else body <> rest
+
+-- Semigroup and Monoid are containers' too: `<>` is the left-biased union
+-- (an entry of the left map wins), `mempty` the empty map, `mconcat` the
+-- union of the list from the left. The key class is Hashable where
+-- containers has Ord, as everywhere in Data.Map.
+instance Hashable k => Semigroup (HashMap k v) where
+    (<>) a b = foldl' (\m kv -> hmInsert (fst kv) (snd kv) m) b (hmToList a)
+    stimes n x = case compare n 0 of
+        LT -> error "stimesIdempotentMonoid: negative multiplier"
+        EQ -> hmEmpty
+        GT -> x
+
+instance Hashable k => Monoid (HashMap k v) where
+    mempty = hmEmpty
+    mconcat ms = foldl' (<>) hmEmpty ms
+
+-- Functor, Foldable and Traversable over a map's VALUES, in ascending key
+-- order (`hmValues` and `hmToList` enumerate in the key type's order: a
+-- fold never sees the hash order). Foldable has the methods containers
+-- defines for `Map k` — the folds, `length` the size, `null`, `toList` the
+-- values, `elem`, `maximum`/`minimum` (containers' messages on the empty
+-- map), strict `sum`/`product` — over the ascending value list; the rest
+-- are the class defaults. Functor and Traversable rebuild the map, which
+-- needs the key type's encoder, so they carry `Hashable k` where
+-- containers' instances have no context (as `Data.Map.map` does here).
+instance Hashable k => Functor (HashMap k) where
+    fmap f m = hmFromList (map (\kv -> (fst kv, f (snd kv))) (hmToList m))
+
+instance Foldable (HashMap k) where
+    fold m = mconcat (hmValues m)
+    foldMap f m = list_foldMap f (hmValues m)
+    foldr f z m = foldr f z (hmValues m)
+    foldl f z m = foldl f z (hmValues m)
+    foldr' f z m = foldr' f z (hmValues m)
+    foldl' f z m = foldl' f z (hmValues m)
+    toList m = hmValues m
+    null m = hmSize m == 0
+    length m = hmSize m
+    elem x m = elem x (hmValues m)
+    maximum m = case hmValues m of
+        [] -> error "Data.Foldable.maximum (for Data.Map): empty map"
+        (v : vs) -> foldl' max v vs
+    minimum m = case hmValues m of
+        [] -> error "Data.Foldable.minimum (for Data.Map): empty map"
+        (v : vs) -> foldl' min v vs
+    sum m = foldl' (\acc x -> acc + x) 0 (hmValues m)
+    product m = foldl' (\acc x -> acc * x) 1 (hmValues m)
+
+instance Hashable k => Traversable (HashMap k) where
+    traverse f m = fmap (\vs -> hmFromList (zip (hmKeys m) vs)) (traverse f (hmValues m))
+
 -- Identity and combinators
 id :: a -> a
 id x = x
@@ -99,23 +158,33 @@ showParen b p s = if b then "(" <> p (")" <> s) else p s
 -- is the bare, unapplied list constructor (kind Type -> Type), and
 -- `Either c` is the partially applied Either — both must match the kind of
 -- Foldable's class variable, which the compiler checks.
--- foldl' is the third Foldable method (GHC's Foldable has it too): the
--- STRICT left fold. The list instance is GHC.List's definition (base's
--- `foldr (\v fn -> oneShot (\z -> z `seq` fn (k z v))) id xs z0`, written
--- as the direct loop): at every cell the INCOMING accumulator is forced
--- before `f` is applied, and `f z x` is handed to the next step
--- unevaluated, where it is the incoming accumulator and gets forced in
--- turn. So the seed is forced whenever the structure is non-empty —
--- `foldl' (\_ x -> x) undefined [1]` raises as under GHC — and on `[]`
--- it is returned untouched (`length [foldl' (+) undefined []]` is 1).
--- Forcing the accumulator before the application rather than the
--- application's result (the previous shape, which never forced the seed)
--- is what GHC does, and it is the same amount of work: each `f z x` is
--- forced exactly once, by the step that receives it or by the caller of
--- the fold. The Maybe and Either instances are GHC's class default
--- (Data.Foldable: `f' x k = \z -> z `seq` k (f z x)`) at one element,
--- the same rule: the seed forced, the application handed on. Instances
--- that omit foldl' get that default from typechecker/prelude.rs.
+--
+-- The list instance is base's (Data.Foldable: every method but foldMap' is
+-- GHC.List's own function), so nothing a list fold did before the class
+-- had these methods changes: `length`, `sum`, `product`, `maximum` and
+-- `minimum` are STRICT left folds (over the lazy `foldl` they built an O(n)
+-- thunk chain that overflowed the Lua stack on large unfused lists: 2.4e5
+-- elements on Lua 5.4, ~3e4 on LuaJIT); `maximum`/`minimum` are `foldl1'
+-- max` / `foldl1' min`, the Ord instance's own `max`/`min` called as `max
+-- acc x`, so a tie yields the LAST of equal maxima and the FIRST of equal
+-- minima, and their empty-list error is GHC.List's (`Prelude.maximum:
+-- empty list`); `fold` is `mconcat` of the list and `foldMap` the
+-- monoid's `list_foldMap` (see the Monoid class: `mconcat` of the mapped
+-- list unless the monoid walks the list itself), which reaches the
+-- monoid's own mconcat — lists concatenate through concat and Strings
+-- through one table.concat instead of a nested force per element; `elem`
+-- and `null` look no further than they must, so both work on an infinite
+-- list.
+-- foldl' is GHC.List's definition (base's `foldr (\v fn -> oneShot (\z ->
+-- z `seq` fn (k z v))) id xs z0`, written as the direct loop): at every
+-- cell the INCOMING accumulator is forced before `f` is applied, and `f z
+-- x` is handed to the next step unevaluated, where it is the incoming
+-- accumulator and gets forced in turn. So the seed is forced whenever the
+-- structure is non-empty — `foldl' (\_ x -> x) undefined [1]` raises as
+-- under GHC — and on `[]` it is returned untouched (`length [foldl' (+)
+-- undefined []]` is 1). foldr' is GHC.List's too (`foldl f' id xs z0
+-- where f' k x z = k $! f x z`, as a walk of the reversed list): every
+-- application is forced before the element to its left is combined.
 instance Foldable [] where
     foldr _ acc [] = acc
     foldr f acc (x:xs) = f x (foldr f acc xs)
@@ -123,33 +192,183 @@ instance Foldable [] where
     foldl f acc (x:xs) = foldl f (f acc x) xs
     foldl' _ acc [] = acc
     foldl' f acc (x:xs) = acc `seq` foldl' f (f acc x) xs
+    foldr' f z0 xs = go (reverse xs) z0
+      where
+        go [] z = z
+        go (y : ys) z = let v = f y z in v `seq` go ys v
+    foldr1 f xs = case xs of
+        [] -> error "Prelude.foldr1: empty list"
+        _ -> go xs
+      where
+        go [x] = x
+        go (x : rest) = f x (go rest)
+        go [] = error "Prelude.foldr1: empty list"
+    foldl1 f xs = case xs of
+        [] -> error "Prelude.foldl1: empty list"
+        (x : rest) -> foldl f x rest
+    foldMap f xs = list_foldMap f xs
+    fold xs = mconcat xs
+    toList xs = xs
+    null xs = case xs of
+        [] -> True
+        _ -> False
+    length t = foldl' (\n _ -> n + 1) 0 t
+    elem a xs = go xs
+      where
+        go [] = False
+        go (x : rest) = if a == x then True else go rest
+    maximum xs = case xs of
+        [] -> error "Prelude.maximum: empty list"
+        (x : rest) -> foldl' max x rest
+    minimum xs = case xs of
+        [] -> error "Prelude.minimum: empty list"
+        (x : rest) -> foldl' min x rest
+    sum t = foldl' (\acc x -> acc + x) 0 t
+    product t = foldl' (\acc x -> acc * x) 1 t
 
+-- Maybe and Either are base's instances (foldMap, foldr and foldl at
+-- Maybe; foldMap, foldr, length and null at Either), and every other
+-- method is the class default — written out at the one element such a
+-- structure has, so that a fold over a Maybe is a match on it and not a
+-- walk through the monoids the general defaults fold in. Each equation is
+-- what its default computes: `foldl'` and `foldr'` force the seed and
+-- hand the application on (Data.Foldable: `f' x k = \z -> z `seq` k (f z
+-- x)`), `sum` and `product` are the strict left fold from `0` and `1`
+-- (the default's `foldMap'` at the Sum and Product monoids, unfolded),
+-- `maximum`, `minimum`, `foldr1` and `foldl1` hand back the element
+-- without comparing or combining anything, `elem` is one `==`, and the
+-- empty-structure errors are the defaults' texts.
 instance Foldable Maybe where
+    foldMap _ Nothing = mempty
+    foldMap f (Just x) = f x
     foldr _ acc Nothing = acc
     foldr f acc (Just x) = f x acc
     foldl _ acc Nothing = acc
     foldl f acc (Just x) = f acc x
     foldl' _ acc Nothing = acc
     foldl' f acc (Just x) = acc `seq` f acc x
+    fold Nothing = mempty
+    fold (Just m) = m
+    foldr' _ z Nothing = z
+    foldr' f z (Just x) = z `seq` f x z
+    foldr1 _ Nothing = error "foldr1: empty structure"
+    foldr1 _ (Just x) = x
+    foldl1 _ Nothing = error "foldl1: empty structure"
+    foldl1 _ (Just x) = x
+    elem _ Nothing = False
+    elem a (Just x) = a == x
+    maximum Nothing = error "maximum: empty structure"
+    maximum (Just x) = x
+    minimum Nothing = error "minimum: empty structure"
+    minimum (Just x) = x
+    sum t = foldl' (\acc x -> acc + x) 0 t
+    product t = foldl' (\acc x -> acc * x) 1 t
 
 -- Folding an Either folds over Right and ignores Left, like GHC.
 instance Foldable (Either c) where
+    foldMap _ (Left _) = mempty
+    foldMap f (Right x) = f x
     foldr _ acc (Left _) = acc
     foldr f acc (Right x) = f x acc
     foldl _ acc (Left _) = acc
     foldl f acc (Right x) = f acc x
     foldl' _ acc (Left _) = acc
     foldl' f acc (Right x) = acc `seq` f acc x
+    length (Left _) = 0
+    length (Right _) = 1
+    null (Left _) = True
+    null (Right _) = False
+    fold (Left _) = mempty
+    fold (Right m) = m
+    foldr' _ z (Left _) = z
+    foldr' f z (Right x) = z `seq` f x z
+    foldr1 _ (Left _) = error "foldr1: empty structure"
+    foldr1 _ (Right x) = x
+    foldl1 _ (Left _) = error "foldl1: empty structure"
+    foldl1 _ (Right x) = x
+    elem _ (Left _) = False
+    elem a (Right x) = a == x
+    maximum (Left _) = error "maximum: empty structure"
+    maximum (Right x) = x
+    minimum (Left _) = error "minimum: empty structure"
+    minimum (Right x) = x
+    sum t = foldl' (\acc x -> acc + x) 0 t
+    product t = foldl' (\acc x -> acc * x) 1 t
 
--- Length-generic Foldable functions. length/sum/product/maximum/minimum
--- are STRICT left folds (the foldl' method), as in GHC (base's
--- `length`/`sum`/`product` are foldl', its list `maximum`/`minimum`
--- strict) — over the lazy `foldl` they built an O(n) thunk chain that
--- overflowed the Lua stack on large unfused lists (2.4e5 elements on Lua
--- 5.4, ~3e4 on LuaJIT).
--- (toList lives in Data.Foldable, matching GHC's Prelude exports.)
-length :: Foldable t => t a -> Int
-length t = foldl' (\n _ -> n + 1) 0 t
+-- The monoids the Foldable class defaults fold in (see the class in the
+-- compiler's registry, typechecker/prelude.rs): base's `Endo`, `Max`,
+-- `Min`, `Sum` and `Product` with base's Semigroup and Monoid instances.
+-- base keeps them in Data.Monoid and Data.Functor.Utils, which GHC's
+-- Prelude does not export; the names here say what they are for and leave
+-- `Sum`, `Product`, `Max` and `Min` to programs. A default calls the
+-- instance's own `foldMap` or `foldMap'` at one of these, exactly as
+-- base's does: `foldr f z t = appEndo (foldMap (Endo . f) t) z`, `sum =
+-- getSum . foldMap' Sum`, `maximum = fromMaybe (error …) . getMax .
+-- foldMap' (Max . Just)`. FoldMax and FoldMin keep the FIRST of two
+-- elements neither of which is the greater (`x >= y`) or the smaller
+-- (`x <= y`), as base's do.
+newtype FoldEndo b = FoldEndo (b -> b)
+
+appFoldEndo :: FoldEndo b -> b -> b
+appFoldEndo (FoldEndo f) = f
+
+instance Semigroup (FoldEndo b) where
+    (<>) (FoldEndo f) (FoldEndo g) = FoldEndo (\x -> f (g x))
+
+instance Monoid (FoldEndo b) where
+    mempty = FoldEndo (\x -> x)
+
+newtype FoldMax a = FoldMax (Maybe a)
+
+getFoldMax :: FoldMax a -> Maybe a
+getFoldMax (FoldMax m) = m
+
+instance Ord a => Semigroup (FoldMax a) where
+    (<>) m (FoldMax Nothing) = m
+    (<>) (FoldMax Nothing) n = n
+    (<>) (FoldMax (Just x)) (FoldMax (Just y)) = if x >= y then FoldMax (Just x) else FoldMax (Just y)
+
+instance Ord a => Monoid (FoldMax a) where
+    mempty = FoldMax Nothing
+    mconcat ms = foldl' (<>) mempty ms
+
+newtype FoldMin a = FoldMin (Maybe a)
+
+getFoldMin :: FoldMin a -> Maybe a
+getFoldMin (FoldMin m) = m
+
+instance Ord a => Semigroup (FoldMin a) where
+    (<>) m (FoldMin Nothing) = m
+    (<>) (FoldMin Nothing) n = n
+    (<>) (FoldMin (Just x)) (FoldMin (Just y)) = if x <= y then FoldMin (Just x) else FoldMin (Just y)
+
+instance Ord a => Monoid (FoldMin a) where
+    mempty = FoldMin Nothing
+    mconcat ms = foldl' (<>) mempty ms
+
+newtype FoldSum a = FoldSum a
+
+getFoldSum :: FoldSum a -> a
+getFoldSum (FoldSum x) = x
+
+instance Num a => Semigroup (FoldSum a) where
+    (<>) (FoldSum x) (FoldSum y) = FoldSum (x + y)
+
+instance Num a => Monoid (FoldSum a) where
+    mempty = FoldSum 0
+    mconcat ms = foldl' (<>) mempty ms
+
+newtype FoldProduct a = FoldProduct a
+
+getFoldProduct :: FoldProduct a -> a
+getFoldProduct (FoldProduct x) = x
+
+instance Num a => Semigroup (FoldProduct a) where
+    (<>) (FoldProduct x) (FoldProduct y) = FoldProduct (x * y)
+
+instance Num a => Monoid (FoldProduct a) where
+    mempty = FoldProduct 1
+    mconcat ms = foldl' (<>) mempty ms
 
 reverse :: [a] -> [a]
 reverse xs = go [] xs
@@ -174,11 +393,6 @@ takeWhile p (x:xs) = if p x then x : takeWhile p xs else []
 dropWhile :: (a -> Bool) -> [a] -> [a]
 dropWhile _ [] = []
 dropWhile p (x:xs) = if p x then dropWhile p xs else x : xs
-
--- True for an empty structure. Lazy: only looks at the outermost
--- constructor, so it works on infinite lists.
-null :: Foldable t => t a -> Bool
-null t = foldr (\_ _ -> False) True t
 
 -- Last element / everything but the last. Both error on the empty list.
 last :: [a] -> a
@@ -273,45 +487,70 @@ zip (x : xs) (y : ys) = (x, y) : zip xs ys
 unzip :: [(a, b)] -> ([a], [b])
 unzip xs = foldr (\(a, b) r -> (a : fst r, b : snd r)) ([], []) xs
 
--- Conjunction / disjunction, and whether any / all elements satisfy p.
+-- Conjunction / disjunction, and whether any / all elements satisfy p:
+-- base's definitions, `foldMap` at the Bool monoids of `||` and `&&`
+-- (`or = getAny . foldMap Any`, `any p = getAny . foldMap (Any . p)`, and
+-- All for the other two), so the structure is walked by its own `foldMap`.
 -- Short-circuiting and lazy: `or (repeat True)` and `any (\x -> x > 3)
 -- [1 ..]` terminate, and elements after the deciding one are never
--- forced. Foldable-generic through the structure's list view (its own
--- lazy foldr), walked by a self tail call: a foldr whose step returns the
--- suspended rest would force that rest from inside the step, one nested
--- force per element, and overflow the Lua stack on a long list where
--- GHC runs in constant stack.
+-- forced. The two monoids are FoldAny and FoldAll (base's Any and All;
+-- `Any` is the name of mata-ll's dynamic value type). Their `<>` is lazy
+-- in the right operand, and their `mconcat` is a self tail call over the
+-- list instead of the default's right-nested `<>`: that one forces the
+-- rest from inside each step, one nested force per element, and overflows
+-- the Lua stack on a long list where GHC runs in constant stack. Their
+-- `list_foldMap` — what a list's `foldMap` is at these monoids — is the
+-- same walk over the list itself, applying the function as it goes: no
+-- mapped list is built, so `any p xs` at a list is one loop calling `p`.
+newtype FoldAny = FoldAny Bool
+
+getFoldAny :: FoldAny -> Bool
+getFoldAny (FoldAny b) = b
+
+instance Semigroup FoldAny where
+    (<>) (FoldAny a) (FoldAny b) = FoldAny (a || b)
+
+instance Monoid FoldAny where
+    mempty = FoldAny False
+    mconcat bs = go bs
+      where
+        go [] = FoldAny False
+        go (FoldAny b : rest) = if b then FoldAny True else go rest
+    list_foldMap f xs = go xs
+      where
+        go [] = FoldAny False
+        go (x : rest) = if getFoldAny (f x) then FoldAny True else go rest
+
+newtype FoldAll = FoldAll Bool
+
+getFoldAll :: FoldAll -> Bool
+getFoldAll (FoldAll b) = b
+
+instance Semigroup FoldAll where
+    (<>) (FoldAll a) (FoldAll b) = FoldAll (a && b)
+
+instance Monoid FoldAll where
+    mempty = FoldAll True
+    mconcat bs = go bs
+      where
+        go [] = FoldAll True
+        go (FoldAll b : rest) = if b then go rest else FoldAll False
+    list_foldMap f xs = go xs
+      where
+        go [] = FoldAll True
+        go (x : rest) = if getFoldAll (f x) then go rest else FoldAll False
+
 and :: Foldable t => t Bool -> Bool
-and t = go (foldr (\x xs -> x : xs) [] t)
-  where
-    go [] = True
-    go (x : xs) = if x then go xs else False
+and t = getFoldAll (foldMap (\x -> FoldAll x) t)
 
 or :: Foldable t => t Bool -> Bool
-or t = go (foldr (\x xs -> x : xs) [] t)
-  where
-    go [] = False
-    go (x : xs) = if x then True else go xs
+or t = getFoldAny (foldMap (\x -> FoldAny x) t)
 
 any :: Foldable t => (a -> Bool) -> t a -> Bool
-any p t = go (foldr (\x xs -> x : xs) [] t)
-  where
-    go [] = False
-    go (x : xs) = if p x then True else go xs
+any p t = getFoldAny (foldMap (\x -> FoldAny (p x)) t)
 
 all :: Foldable t => (a -> Bool) -> t a -> Bool
-all p t = go (foldr (\x xs -> x : xs) [] t)
-  where
-    go [] = True
-    go (x : xs) = if p x then go xs else False
-
--- Sum and product of any Foldable of numbers, generic over Num exactly as
--- GHC. The `0`/`1` seeds are polymorphic numeric literals (`fromInteger`).
-sum :: (Foldable t, Num a) => t a -> a
-sum t = foldl' (\acc x -> acc + x) 0 t
-
-product :: (Foldable t, Num a) => t a -> a
-product t = foldl' (\acc x -> acc * x) 1 t
+all p t = getFoldAll (foldMap (\x -> FoldAll (p x)) t)
 
 -- Parity predicates over any Integral, defined via `rem` exactly as GHC:
 -- `rem` truncates toward zero, so the sign of a negative argument never
@@ -369,27 +608,6 @@ round x =
 -- the FFI boundary (on Lua 5.3+ math.floor returns the integer subtype
 -- when the result fits; a Number is a double on every host).
 floor_Number :: Number -> LuaPure "math.floor" Number
-
--- Largest / smallest element: GHC's `foldl1' max` / `foldl1' min` over
--- the elements, the class's own `max`/`min` called as `max acc x` — not
--- a hand-written `>`/`<` test. The two differ exactly where the Ord
--- instance makes them differ: the defaults `max x y = if x <= y then y
--- else x` and `min x y = if x <= y then x else y` keep the LAST of equal
--- maxima and the FIRST of equal minima (`maximum [P 1 "a", P 1 "b"]` is
--- `P 1 "b"` when the instance compares the Int alone), an instance's own
--- `max`/`min` are what `maximum`/`minimum` use (lawless or not), and at
--- Number a NaN is never `<=` anything, so `maximum [1.0, nan]` is `1.0`,
--- `maximum [nan, 1.0]` is `nan`, and `maximum [0.0, -0.0]` is `-0.0`.
--- Both error on an empty structure.
-maximum :: (Ord a, Foldable t) => t a -> a
-maximum t = case foldr (\x xs -> x : xs) [] t of
-    []     -> error "maximum: empty structure"
-    (x:xs) -> foldl' max x xs
-
-minimum :: (Ord a, Foldable t) => t a -> a
-minimum t = case foldr (\x xs -> x : xs) [] t of
-    []     -> error "minimum: empty structure"
-    (x:xs) -> foldl' min x xs
 
 -- GHC 9.14.1's Data.List.sort/sortBy (base 4.22, GHC.Internal.Data.OldList:
 -- the natural mergesort with the four-way merge of GHC issue #24280),
@@ -501,18 +719,6 @@ sort_gt gt ns = case ns of
         | gt x y    = y : merge4X x l r cs ds
         | otherwise = x : merge4Y l r y cs ds
 
--- Map each element to a monoid and combine the results.
--- Monoid instances: String (concatenation, mempty "") and lists
--- (append, mempty []).
--- GHC's foldr (mappend . f) mempty, spelled as mconcat of the mapped list
--- view: the same right-nested combination for every lawful Monoid (mconcat
--- = foldr mappend mempty is a Monoid law, and the class default), but it
--- reaches the instance's own mconcat, so lists concatenate through concat
--- and Strings through one table.concat instead of a nested force per
--- element.
-foldMap :: (Monoid m, Foldable t) => (a -> m) -> t a -> m
-foldMap f t = mconcat (map f (foldr (\x xs -> x : xs) [] t))
-
 -- The Semigroup and Monoid classes. Ordinary source classes: the compiler
 -- synthesizes each method's class constraint from these declarations (like
 -- any user class), which is what makes an undetermined `mempty` an ambiguity
@@ -520,6 +726,21 @@ foldMap f t = mconcat (map f (foldr (\x xs -> x : xs) [] t))
 infixr 6 <>
 class Semigroup a where
     (<>) :: a -> a -> a
+    -- `stimes n x` is `x` combined with itself `n` times: base's method
+    -- and base's default, repeated squaring over a positive multiplier.
+    -- (base's third method, `sconcat`, takes a NonEmpty, a type mata-ll
+    -- does not have.)
+    stimes :: Integral b => b -> a -> a
+    stimes y0 x0 = if y0 <= 0 then error "stimes: positive multiplier expected" else f x0 y0
+      where
+        f x y
+            | y `rem` 2 == 0 = f (x <> x) (y `quot` 2)
+            | y == 1 = x
+            | otherwise = g (x <> x) (y `quot` 2) x
+        g x y z
+            | y `rem` 2 == 0 = g (x <> x) (y `quot` 2) z
+            | y == 1 = x <> z
+            | otherwise = g (x <> x) (y `quot` 2) (x <> z)
 
 -- GHC's defaults: mappend is the named form of the superclass (<>), and
 -- mempty and mconcat define each other (base: `mempty = mconcat []`,
@@ -539,6 +760,18 @@ class Semigroup a => Monoid a where
     -- see its instance below).
     mconcat :: [a] -> a
     mconcat xs = foldr mappend mempty xs
+    -- The list instance of `foldMap`, selected by the monoid's type (as
+    -- `list_traverse` is the list instance of `traverse`, selected by the
+    -- applicative's): `mconcat` of the mapped list by default — the
+    -- right-nested combination of base's `foldr (mappend . f) mempty` for
+    -- every lawful monoid, through the instance's own `mconcat` — and one
+    -- direct walk of the list at the monoids whose `mconcat` is a walk
+    -- that stops early (the Bool monoids of `any`/`all`/`or`/`and`, the
+    -- First monoid of `find`): there the mapped list is an allocation per
+    -- element the walk can do without. Not a GHC method; a user instance
+    -- need not define it.
+    list_foldMap :: (b -> a) -> [b] -> a
+    list_foldMap f xs = mconcat (map f xs)
 
 -- Semigroup and Monoid instances for the builtin containers.
 --
@@ -550,9 +783,15 @@ class Semigroup a => Monoid a where
 -- mconcat) resolving at list types.
 instance Semigroup String where
     (<>) x y = semigroup_String x y
+    stimes n x = if n < 0 then error "stimes: [], negative multiplier" else rep n
+      where
+        rep i = if i == 0 then "" else semigroup_String x (rep (i - 1))
 
 instance Semigroup [a] where
     (<>) xs ys = xs ++ ys
+    stimes n x = if n < 0 then error "stimes: [], negative multiplier" else rep n
+      where
+        rep i = if i == 0 then [] else x ++ rep (i - 1)
 
 instance Monoid String where
     mempty = ""
@@ -567,6 +806,85 @@ instance Monoid [a] where
     mempty = []
     mappend xs ys = xs ++ ys
     mconcat xss = concat xss
+
+-- base's Semigroup and Monoid instances for the Prelude's other types
+-- (GHC.Internal.Base): Ordering (the first that is not EQ), the unit, Maybe
+-- (the semigroup of the element with Nothing as the added identity),
+-- Either (the first Right, else the last Left; a Semigroup only), and the
+-- tuples of two to five components, componentwise.
+instance Semigroup Ordering where
+    (<>) LT _ = LT
+    (<>) EQ y = y
+    (<>) GT _ = GT
+    stimes n x = case compare n 0 of
+        LT -> error "stimes: Ordering, negative multiplier"
+        EQ -> EQ
+        GT -> x
+
+instance Monoid Ordering where
+    mempty = EQ
+
+instance Semigroup () where
+    (<>) _ _ = ()
+    stimes _ _ = ()
+
+instance Monoid () where
+    mempty = ()
+    mconcat _ = ()
+
+instance Semigroup a => Semigroup (Maybe a) where
+    (<>) Nothing b = b
+    (<>) a Nothing = a
+    (<>) (Just a) (Just b) = Just (a <> b)
+    stimes _ Nothing = Nothing
+    stimes n (Just a) = case compare n 0 of
+        LT -> error "stimes: Maybe, negative multiplier"
+        EQ -> Nothing
+        GT -> Just (stimes n a)
+
+instance Semigroup a => Monoid (Maybe a) where
+    mempty = Nothing
+
+instance Semigroup (Either a b) where
+    (<>) (Left _) b = b
+    (<>) a _ = a
+    stimes n x = if n <= 0 then error "stimes: positive multiplier expected" else x
+
+-- An action is combined by running both and combining the results
+-- (base: `(<>) = liftA2 (<>)`, `mempty = pure mempty`).
+instance Semigroup a => Semigroup (IO a) where
+    (<>) x y = liftA2 (<>) x y
+
+instance Monoid a => Monoid (IO a) where
+    mempty = pure mempty
+
+instance (Semigroup a, Semigroup b) => Semigroup (a, b) where
+    (<>) (a, b) (a', b') = (a <> a', b <> b')
+    stimes n (a, b) = (stimes n a, stimes n b)
+
+instance (Monoid a, Monoid b) => Monoid (a, b) where
+    mempty = (mempty, mempty)
+
+instance (Semigroup a, Semigroup b, Semigroup c) => Semigroup (a, b, c) where
+    (<>) (a, b, c) (a', b', c') = (a <> a', b <> b', c <> c')
+    stimes n (a, b, c) = (stimes n a, stimes n b, stimes n c)
+
+instance (Monoid a, Monoid b, Monoid c) => Monoid (a, b, c) where
+    mempty = (mempty, mempty, mempty)
+
+instance (Semigroup a, Semigroup b, Semigroup c, Semigroup d) => Semigroup (a, b, c, d) where
+    (<>) (a, b, c, d) (a', b', c', d') = (a <> a', b <> b', c <> c', d <> d')
+    stimes n (a, b, c, d) = (stimes n a, stimes n b, stimes n c, stimes n d)
+
+instance (Monoid a, Monoid b, Monoid c, Monoid d) => Monoid (a, b, c, d) where
+    mempty = (mempty, mempty, mempty, mempty)
+
+instance (Semigroup a, Semigroup b, Semigroup c, Semigroup d, Semigroup e) => Semigroup (a, b, c, d, e) where
+    (<>) (a, b, c, d, e) (a', b', c', d', e') = (a <> a', b <> b', c <> c', d <> d', e <> e')
+    stimes n (a, b, c, d, e) = (stimes n a, stimes n b, stimes n c, stimes n d, stimes n e)
+
+instance (Monoid a, Monoid b, Monoid c, Monoid d, Monoid e) => Monoid (a, b, c, d, e) where
+    mempty = (mempty, mempty, mempty, mempty, mempty)
 
 -- The MonadFail class, as in GHC's base: what a do-block does when a
 -- failable bind pattern (`Just x <- action`) does not match. The compiler
@@ -607,6 +925,19 @@ fmap_Maybe f (Just x) = Just (f x)
 fmap_Either :: (a -> b) -> Either c a -> Either c b
 fmap_Either _ (Left x) = Left x
 fmap_Either f (Right x) = Right (f x)
+
+-- `<$` at the builtin functors: the class default, `fmap (const x)`.
+replace_IO :: a -> IO b -> IO a
+replace_IO x m = fmap_IO (const x) m
+
+replace_List :: a -> [b] -> [a]
+replace_List x m = map (const x) m
+
+replace_Maybe :: a -> Maybe b -> Maybe a
+replace_Maybe x m = fmap_Maybe (const x) m
+
+replace_Either :: a -> Either c b -> Either c a
+replace_Either x m = fmap_Either (const x) m
 
 -- Applicative instances
 ap_IO :: IO (a -> b) -> IO a -> IO b
@@ -730,9 +1061,66 @@ instance Traversable (Either c) where
     traverse _ (Left e) = pure (Left e)
     traverse f (Right x) = fmap (\y -> Right y) (f x)
 
--- Evaluate each action in the structure and collect the results.
-sequenceA :: (Traversable t, Applicative f) => t (f a) -> f (t a)
-sequenceA t = traverse (\x -> x) t
+-- base's instances for the pair as a container of its SECOND component
+-- (`(,) a` is the pair constructor applied to the first component's
+-- type): Functor, Foldable (one element: `length (x, y)` is 1) and
+-- Traversable; and with a Monoid on the first component the writer
+-- Applicative and Monad, which combine the first components from left to
+-- right.
+instance Functor ((,) a) where
+    fmap f (x, y) = (x, f y)
+
+instance Foldable ((,) a) where
+    foldMap f (_, y) = f y
+    foldr f z (_, y) = f y z
+    length _ = 1
+    null _ = False
+
+instance Traversable ((,) a) where
+    traverse f (x, y) = fmap (\y' -> (x, y')) (f y)
+
+instance Monoid a => Applicative ((,) a) where
+    pure x = (mempty, x)
+    (<*>) (u, f) (v, x) = (u <> v, f x)
+    liftA2 f (u, x) (v, y) = (u <> v, f x y)
+
+instance Monoid a => Monad ((,) a) where
+    (>>=) (u, a) k = case k a of
+        (v, b) -> (u <> v, b)
+
+-- And the larger tuples base gives instances: Functor over the last
+-- component up to the 7-tuple, the writer Applicative and Monad for
+-- triples and quadruples.
+instance Functor ((,,) a b) where
+    fmap f (a, b, c) = (a, b, f c)
+
+instance (Monoid a, Monoid b) => Applicative ((,,) a b) where
+    pure x = (mempty, mempty, x)
+    (<*>) (a, b, f) (a', b', x) = (a <> a', b <> b', f x)
+
+instance (Monoid a, Monoid b) => Monad ((,,) a b) where
+    (>>=) (u, v, a) k = case k a of
+        (u', v', b) -> (u <> u', v <> v', b)
+
+instance Functor ((,,,) a b c) where
+    fmap f (a, b, c, d) = (a, b, c, f d)
+
+instance (Monoid a, Monoid b, Monoid c) => Applicative ((,,,) a b c) where
+    pure x = (mempty, mempty, mempty, x)
+    (<*>) (a, b, c, f) (a', b', c', x) = (a <> a', b <> b', c <> c', f x)
+
+instance (Monoid a, Monoid b, Monoid c) => Monad ((,,,) a b c) where
+    (>>=) (u, v, w, a) k = case k a of
+        (u', v', w', b) -> (u <> u', v <> v', w <> w', b)
+
+instance Functor ((,,,,) a b c d) where
+    fmap f (a, b, c, d, e) = (a, b, c, d, f e)
+
+instance Functor ((,,,,,) a b c d e) where
+    fmap fun (a, b, c, d, e, f) = (a, b, c, d, e, fun f)
+
+instance Functor ((,,,,,,) a b c d e f) where
+    fmap fun (a, b, c, d, e, f, g) = (a, b, c, d, e, f, fun g)
 
 -- Monad instances for Maybe
 bind_Maybe :: Maybe a -> (a -> Maybe b) -> Maybe b
@@ -1061,6 +1449,23 @@ read_Bool :: String -> LuaPure "__mll_read_bool" Bool
 
 read_String :: String -> LuaPure "__mll_read_string" String
 
+-- Ordering and the unit are read by the same lexer (the identifier LT, EQ
+-- or GT; the lexemes `(` and `)`), which answers with the constructor's
+-- index. base's readers for the compound types (Maybe, Either, lists,
+-- tuples) are built from their components' `readsPrec`, which mata-ll's
+-- Read does not have (HASKDIFF).
+ffi_read_ordering :: String -> LuaPure "__mll_read_ordering" Int
+ffi_read_unit :: String -> LuaPure "__mll_read_unit" Int
+
+instance Read Ordering where
+    read s = case ffi_read_ordering s of
+        0 -> LT
+        1 -> EQ
+        _ -> GT
+
+instance Read () where
+    read s = ffi_read_unit s `seq` ()
+
 ffi_tonumber :: String -> LuaPure "tonumber" Int
 ffi_tonumber_float :: String -> LuaPure "tonumber" Number
 
@@ -1110,16 +1515,6 @@ mapM_ f t = go (foldr (\x xs -> x : xs) [] t)
         [] -> pure ()
         (x : xs) -> f x >>= \_ -> go xs
 
--- Result-collecting traversal (works in any monad).
--- mapM = traverse and sequence = sequenceA at Monad, exactly GHC's
--- definitions (Applicative is Monad's superclass, so the constraint
--- entails what traverse needs).
-mapM :: (Traversable t, Monad m) => (a -> m b) -> t a -> m (t b)
-mapM f t = traverse f t
-
-sequence :: (Traversable t, Monad m) => t (m a) -> m (t a)
-sequence t = sequenceA t
-
 -- Conditional execution (non-strict evaluation makes this safe:
 -- the action is thunked and only forced when the condition is true)
 when :: Applicative f => Bool -> f () -> f ()
@@ -1135,15 +1530,6 @@ fst (x, _) = x
 
 snd :: (a, b) -> b
 snd (_, y) = y
-
-
--- Is the element in the structure? Short-circuiting and lazy, so it
--- terminates on infinite lists when the element occurs; walked like `any`.
-elem :: (Eq a, Foldable t) => a -> t a -> Bool
-elem a t = go (foldr (\x xs -> x : xs) [] t)
-  where
-    go [] = False
-    go (x : xs) = if a == x then True else go xs
 
 
 -- Complement of `elem`, Foldable-generic like it.
@@ -1190,11 +1576,10 @@ infixr 1 =<<
 (=<<) :: Monad m => (a -> m b) -> m a -> m b
 f =<< m = m >>= f
 
--- Replace every element of a Functor with one value (GHC's `<$`, a Functor
--- method there; a plain function over fmap here, like `<$>` in spirit).
+-- `<$` (replace every element of a Functor with one value) is a Functor
+-- method, as in GHC, with base's default `fmap . const`; the builtin
+-- functors' are `replace_*` beside their `fmap_*`.
 infixl 4 <$
-(<$) :: Functor f => a -> f b -> f a
-x <$ m = fmap (const x) m
 
 -- Evaluate each action, discarding the results (Foldable-generic like mapM_).
 sequence_ :: (Foldable t, Monad m) => t (m a) -> m ()
@@ -1273,22 +1658,6 @@ scanr1 f (x:xs) = next qs : qs
     qs = scanr1 f xs
     next (q : _) = f x q
     next [] = error "Prelude.scanr1: empty rest"
-
--- Folds without a seed: the structure must be non-empty. Foldable-generic
--- through the same list view `maximum`/`minimum` use.
-foldr1 :: Foldable t => (a -> a -> a) -> t a -> a
-foldr1 f t = case foldr (\x xs -> x : xs) [] t of
-    [] -> error "Prelude.foldr1: empty list"
-    xs -> go xs
-  where
-    go [x] = x
-    go (x : xs) = f x (go xs)
-    go [] = error "Prelude.foldr1: empty list"
-
-foldl1 :: Foldable t => (a -> a -> a) -> t a -> a
-foldl1 f t = case foldr (\x xs -> x : xs) [] t of
-    [] -> error "Prelude.foldl1: empty list"
-    (x : xs) -> foldl f x xs
 
 -- Three-way zips, stopping at the shortest list.
 zip3 :: [a] -> [b] -> [c] -> [(a, b, c)]

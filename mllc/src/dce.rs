@@ -30,6 +30,11 @@
 //! layout; only the constructor *functions* (`__mll_fn` slots) are dead
 //! weight. This is what stops the four Prelude datatypes (`ExitValue`,
 //! `Any`, `Either`, `Ordering` — 12 slots) from shipping in every file.
+//!
+//! A newtype constructor is dropped the same way: its function (a forcing
+//! identity, for a first-class use) is emitted only when a kept function
+//! names it, so the Prelude's and the library's newtypes cost a program
+//! that does not pass their constructors around nothing.
 
 use std::collections::{HashMap, HashSet};
 use crate::tir::*;
@@ -105,24 +110,69 @@ pub fn eliminate(mut module: TModule) -> TModule {
         .partition(|d| d.constructors.iter().any(|c| used.contains(c.name.as_str())));
     module.data_defs = kept;
     module.dropped_data_defs.extend(dropped);
+    // A newtype constructor's function serves its first-class uses only
+    // (`map N xs`; a saturated `N e` is `e` since newtype_erase): one no
+    // kept function names is not emitted. The name stays a newtype
+    // constructor to codegen (`dropped_newtypes`).
+    let (kept, dropped): (Vec<_>, Vec<_>) = module
+        .newtypes
+        .drain(..)
+        .partition(|n| used.contains(n.as_str()));
+    module.newtypes = kept;
+    module.dropped_newtypes.extend(dropped);
     module
 }
 
+/// The names in scope as LOCAL binders at the point being walked: pattern
+/// variables, lambda parameters, and the names of `let`/`where` bindings.
+/// A `Var`, an operator or an `OpFunc` spelled like one of them is that
+/// local, not the top-level function of the same name — a clause that
+/// binds `all` in a pattern must not keep the Prelude's `all` (and
+/// everything it calls) in the output. A stack, because scopes nest and
+/// end; a name may be on it more than once.
+type Scope = Vec<String>;
+
+fn is_local(scope: &Scope, name: &str) -> bool {
+    scope.iter().any(|b| b == name)
+}
+
+fn bind_pattern(p: &TPattern, scope: &mut Scope) {
+    p.for_each_var(&mut |v| scope.push(v.to_string()));
+}
+
+/// A function clause, or one equation of a local binding: the patterns'
+/// variables and the `where` bindings' names are in scope in the guards,
+/// the body and every `where` binding (a `where` group is recursive).
 fn collect_clause(clause: &TClause, refs: &mut HashSet<String>) {
-    for p in &clause.patterns {
-        collect_pattern(p, refs);
+    let mut scope = Scope::new();
+    collect_equation(&clause.patterns, &clause.guards, clause.body.as_ref(), &clause.where_binds, &mut scope, refs);
+}
+
+fn collect_equation(
+    patterns: &[TPattern],
+    guards: &[TGuard],
+    body: Option<&TExpr>,
+    where_binds: &[TLocalDef],
+    scope: &mut Scope,
+    refs: &mut HashSet<String>,
+) {
+    let mark = scope.len();
+    for p in patterns {
+        collect_pattern(p, scope, refs);
+        bind_pattern(p, scope);
     }
-    for g in &clause.guards {
-        collect_expr(&g.condition, refs);
-        collect_expr(&g.body, refs);
+    for wb in where_binds {
+        scope.push(wb.name.clone());
     }
-    if let Some(b) = &clause.body { collect_expr(b, refs); }
-    for wb in &clause.where_binds {
-        for p in &wb.patterns {
-            collect_pattern(p, refs);
-        }
-        collect_expr(&wb.body, refs);
+    for g in guards {
+        collect_expr(&g.condition, scope, refs);
+        collect_expr(&g.body, scope, refs);
     }
+    if let Some(b) = body { collect_expr(b, scope, refs); }
+    for wb in where_binds {
+        collect_equation(&wb.patterns, &[], Some(&wb.body), &[], scope, refs);
+    }
+    scope.truncate(mark);
 }
 
 /// Collect every constructor name a pattern matches. Function-level DCE never
@@ -130,56 +180,83 @@ fn collect_clause(clause: &TClause, refs: &mut HashSet<String>) {
 /// constructor-level DCE must count a match as a use: the matched type's
 /// definition has to stay registered, and its constructors may be referenced
 /// as values elsewhere in the same program.
-fn collect_pattern(p: &TPattern, refs: &mut HashSet<String>) {
+fn collect_pattern(p: &TPattern, scope: &mut Scope, refs: &mut HashSet<String>) {
     match p {
         TPattern::Constructor { name, args, .. } => {
             refs.insert(name.clone());
             for a in args {
-                collect_pattern(a, refs);
+                collect_pattern(a, scope, refs);
             }
         }
-        TPattern::Paren(inner) => collect_pattern(inner, refs),
-        TPattern::As(_, inner) | TPattern::Bang(inner) => collect_pattern(inner, refs),
+        TPattern::Paren(inner) => collect_pattern(inner, scope, refs),
+        TPattern::As(_, inner) | TPattern::Bang(inner) => collect_pattern(inner, scope, refs),
         TPattern::Tuple(elems) => {
             for e in elems {
-                collect_pattern(e, refs);
+                collect_pattern(e, scope, refs);
             }
         }
         // A resolved literal pattern references its type's `==` and the
         // converted literal's constant (see `TPattern::LitEq`): both are
         // uses, exactly as a guard `v == fromInteger k` would be.
         TPattern::LitEq { eq, value } => {
-            collect_expr(eq, refs);
-            collect_expr(value, refs);
+            collect_expr(eq, scope, refs);
+            collect_expr(value, scope, refs);
         }
         TPattern::Var(_, _) | TPattern::Wildcard | TPattern::LitPat(..) => {}
     }
 }
 
-/// Collect every name an expression might reference. Over-collection is safe:
-/// names that aren't defined functions are filtered out by the caller.
-fn collect_expr(e: &TExpr, refs: &mut HashSet<String>) {
-    // The names THIS node references (its children are walked below —
-    // `for_each_child` is the one enumeration of them).
+/// Collect every top-level name an expression might reference. A name a
+/// local binder in scope spells is that local and no reference (`Scope`).
+/// Beyond that, over-collection is safe: names that aren't defined
+/// functions are filtered out by the caller.
+fn collect_expr(e: &TExpr, scope: &mut Scope, refs: &mut HashSet<String>) {
+    // The names THIS node references, and the nodes that bind: those walk
+    // their own children under the binders and return. Every other node's
+    // children are walked below — `for_each_child` is the one enumeration
+    // of them.
     match &e.kind {
-        TExprKind::Var(n) | TExprKind::Con(n) | TExprKind::OpFunc(n) => {
+        TExprKind::Var(n) | TExprKind::OpFunc(n) => {
+            if !is_local(scope, n) {
+                refs.insert(n.clone());
+            }
+        }
+        TExprKind::Con(n) => {
             refs.insert(n.clone());
         }
         TExprKind::DictAccess { method_name, .. } | TExprKind::DictMethod { method_name, .. } => {
             refs.insert(method_name.clone());
         }
         TExprKind::InfixApp { op, .. } => {
-            refs.insert(op.clone());
+            if !is_local(scope, op) {
+                refs.insert(op.clone());
+            }
         }
-        TExprKind::Case { branches, .. } => {
+        TExprKind::Lambda { params, body } => {
+            let mark = scope.len();
+            scope.extend(params.iter().map(|(p, _)| p.clone()));
+            collect_expr(body, scope, refs);
+            scope.truncate(mark);
+            return;
+        }
+        TExprKind::Case { scrutinee, branches } => {
+            collect_expr(scrutinee, scope, refs);
             for b in branches {
-                collect_pattern(&b.pattern, refs);
+                collect_equation(std::slice::from_ref(&b.pattern), &b.guards, b.body.as_ref(), &[], scope, refs);
             }
+            return;
         }
-        TExprKind::Let { binds, .. } => {
+        TExprKind::Let { binds, body } => {
+            // A `let` group is recursive: every binding's name is in scope
+            // in every binding and in the body.
+            let mark = scope.len();
+            scope.extend(binds.iter().map(|b| b.name.clone()));
             for b in binds {
-                for p in &b.patterns { collect_pattern(p, refs); }
+                collect_equation(&b.patterns, &[], Some(&b.body), &[], scope, refs);
             }
+            collect_expr(body, scope, refs);
+            scope.truncate(mark);
+            return;
         }
         TExprKind::SpecCall { specialized, .. } => {
             // `original` is NOT a reference: no emitter reads it (emission
@@ -253,7 +330,6 @@ fn collect_expr(e: &TExpr, refs: &mut HashSet<String>) {
         }
         TExprKind::Lit(_)
         | TExprKind::App(..)
-        | TExprKind::Lambda { .. }
         | TExprKind::Negate(_)
         | TExprKind::Paren(_)
         | TExprKind::If { .. }
@@ -262,5 +338,5 @@ fn collect_expr(e: &TExpr, refs: &mut HashSet<String>) {
         | TExprKind::OutgoingCallback { .. }
         | TExprKind::FfiMaybeArg { .. } => {}
     }
-    e.for_each_child(&mut |c| collect_expr(c, refs));
+    e.for_each_child(&mut |c| collect_expr(c, scope, refs));
 }

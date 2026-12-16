@@ -1074,6 +1074,7 @@ impl Monomorphizer {
             source_names: module.source_names,
             record_accessors: module.record_accessors,
             newtypes: module.newtypes,
+            dropped_newtypes: module.dropped_newtypes,
             newtype_types: module.newtype_types,
             boundary: module.boundary,
             passes_run: vec!["mono"],
@@ -1368,6 +1369,31 @@ impl Monomorphizer {
             }
         }
         if !self.needs_evidence(&class, &binding) {
+            // The instance is decided — but the method's OWN constraints
+            // (`elem`'s `Eq a`, `sum`'s `Num a`, `traverse`'s `Applicative
+            // f`) may still be open at this use: `elem x xs` at a list of
+            // an existential's hidden type, `traverse g xs` in a body
+            // that is polymorphic in its applicative. The instance's
+            // implementation of such a method is a constrained function
+            // of those variables, and a copy of it at an open type has
+            // nothing to dispatch its own methods on (`max`, `==`,
+            // `liftA2` came out as a nil call). With the evidence in
+            // scope the use is routed through the instance's dictionary,
+            // whose entry takes the method's own dictionaries as its
+            // leading arguments (`dict_method_use`); with none yet, in a
+            // body about to be rewritten to dictionary form, the node
+            // waits for that rewrite like any other deferred use.
+            let own_open = self.open_own_constraints(method, use_ty);
+            if !own_open.is_empty() {
+                if own_open.iter().all(|(c, t)| self.dict_evidence_for(c, t, ev))
+                    && self.dict_evidence_for(&class, &binding, ev)
+                {
+                    return MethodUse::Evidence(self.dict_method_use(&class, method, use_ty, ev));
+                }
+                if self.in_dictform {
+                    return MethodUse::Deferred;
+                }
+            }
             let reduced_use_ty = self.reduce_families(use_ty).unwrap_or_else(|| use_ty.clone());
             return match self.resolve_at_type(method, &binding, &reduced_use_ty) {
                 Some(name) if name == method => MethodUse::Native,
@@ -1386,6 +1412,33 @@ impl Monomorphizer {
             Some(name) => MethodUse::Impl(name),
             None => MethodUse::Deferred,
         }
+    }
+
+    /// The constraints of `method`'s own signature context that still need
+    /// runtime evidence at `use_ty` — (class, argument at this use) for
+    /// each constraint beyond the class's own (`method_dict_args`) whose
+    /// argument is not decided by the use (`needs_evidence`). Empty for a
+    /// method without a context of its own and for a use that grounds
+    /// every constrained variable, which is what a specialization of the
+    /// instance's implementation serves.
+    fn open_own_constraints(&self, method: &str, use_ty: &Ty) -> Vec<(String, Ty)> {
+        let Some(extra) = self.method_dict_args.get(method) else { return Vec::new() };
+        let Some(class_name) = self.method_to_class.get(method) else { return Vec::new() };
+        let Some(info) = self.classes.get(class_name) else { return Vec::new() };
+        let Some((_, decl_ty)) = info.methods.iter().find(|(n, _)| n == method) else {
+            return Vec::new();
+        };
+        let decl_ty = self.blank_family_apps(decl_ty);
+        let mut bind: HashMap<String, Ty> = HashMap::new();
+        self.collect_subst_by_name(&decl_ty, use_ty, &mut bind);
+        extra.iter()
+            .map(|(class, arg)| (class.clone(), arg.subst_names(&bind)))
+            .map(|(class, bound)| {
+                let reduced = self.reduce_families(&bound).unwrap_or(bound);
+                (class, reduced)
+            })
+            .filter(|(class, bound)| self.needs_evidence(class, bound))
+            .collect()
     }
 
     /// What a first-class operator `(op)` — `TExprKind::OpFunc` — is the
@@ -4200,6 +4253,18 @@ impl Monomorphizer {
                     self.collect_subst_with(p, c, insert);
                 }
             }
+            // An application against a tuple: the tuple constructor applied
+            // to all components but the last, and the last (`t a` at `(x,
+            // y)` binds `t := (,) x`, `a := y`) — the unifier's reading of
+            // a tuple as an application (types::unify).
+            (Ty::App(pf, pa), Ty::Tuple(cs)) if cs.len() >= 2 => {
+                let (last, init) = cs.split_last().expect("two or more components");
+                let partial = init.iter().fold(Ty::tuple_con(cs.len()), |f, e| {
+                    Ty::App(Box::new(f), Box::new(e.clone()))
+                });
+                self.collect_subst_with(pf, &partial, insert);
+                self.collect_subst_with(pa, last, insert);
+            }
             (Ty::Forall(_, pi), _) => self.collect_subst_with(pi, concrete, insert),
             _ => {}
         }
@@ -5228,12 +5293,51 @@ impl Monomorphizer {
             if vars.is_empty() {
                 continue;
             }
-            if live.contains(declared) {
+            if live.contains(declared) && self.constraints_need_evidence(name, declared, &images) {
                 return false;
             }
             accounted.extend(vars);
         }
         residual.iter().all(|v| accounted.contains(v))
+    }
+
+    /// Does any constraint of `name`'s context on the declared variable
+    /// `declared` need runtime evidence at this use (`images`: the use's
+    /// binding of the declared variables)? A constrained variable bound
+    /// to a type that still holds variables is live only then: `Show a`
+    /// at `a := Maybe t` needs a `Show t` nobody can name, but `Monoid m`
+    /// at `m := [t]` or at an endomorphism monoid over `t` is decided by
+    /// the head alone — the instance has no context, its dictionary is
+    /// static, and a copy compiled at that type dispatches every method
+    /// of `m` without evidence (`needs_evidence`, the rule every method
+    /// use is dispatched by). A class default that folds in such a monoid
+    /// (`foldr` through `foldMap` at the endomorphisms of its still
+    /// polymorphic result) is the use that needs the distinction.
+    fn constraints_need_evidence(
+        &self,
+        name: &str,
+        declared: &str,
+        images: &HashMap<String, Ty>,
+    ) -> bool {
+        let Some(image) = images.get(declared) else { return true };
+        if let Some(cs) = self.fn_constraints.get(name)
+            && cs.iter().any(|c| c.type_var == declared && self.needs_evidence(&c.class_name, image))
+        {
+            return true;
+        }
+        if let Some(args) = self.fn_constraint_args.get(name) {
+            for (class, arg) in args {
+                if matches!(arg, Ty::Var(_)) || !arg.free_vars().iter().any(|v| v.name == declared) {
+                    continue;
+                }
+                let at_use = arg.subst_names(images);
+                let at_use = self.reduce_families(&at_use).unwrap_or(at_use);
+                if self.needs_evidence(class, &at_use) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Rename every type variable to a canonical one in first-occurrence
@@ -5648,20 +5752,35 @@ impl Monomorphizer {
                 .get(&(method_name.clone(), concrete_ty.clone()))
                 .cloned()
                 .or_else(|| {
+                    let use_ty = Self::subst_ty_by_name(
+                        method_sig,
+                        &class_info.type_var,
+                        concrete_ty,
+                    );
                     if concrete_ty.free_vars().is_empty() {
-                        let use_ty = Self::subst_ty_by_name(
-                            method_sig,
-                            &class_info.type_var,
-                            concrete_ty,
-                        );
-                        self.resolve_at_type(method_name, concrete_ty, &use_ty)
-                    } else {
-                        None
+                        return self.resolve_at_type(method_name, concrete_ty, &use_ty);
                     }
-                })
-                .or_else(|| InstHead::of(concrete_ty).and_then(|h| {
-                    self.instance_methods.get(&(method_name.clone(), h)).cloned()
-                }));
+                    // A type that still holds variables and needs no
+                    // evidence (a head whose instance has no context:
+                    // `Monoid (FoldEndo b)`, `Monoid [a]`): the head's
+                    // implementation — at the arrow shape this type gives
+                    // it. The body that asks for the dictionary is a copy
+                    // compiled for an arrow shape of its own variables
+                    // (`foldr` at `b := _s0 -> _s1`, the continuation
+                    // folds' use of it), and an instance whose type
+                    // argument sits in an arrow-exposed position (an
+                    // endomorphism monoid over `b`) has methods with a
+                    // parameter more per arrow of that argument: the
+                    // generic copy composed two-parameter functions as
+                    // one-parameter ones. `specialize_instance_fn` hands
+                    // back the generic copy for every other use.
+                    let head = InstHead::of(concrete_ty)?;
+                    let base = self.instance_methods.get(&(method_name.clone(), head))?.clone();
+                    if base == *method_name {
+                        return Some(base);
+                    }
+                    Some(self.specialize_instance_fn(&base, &use_ty))
+                });
             let impl_name = match impl_name {
                 Some(n) => n,
                 None => {
@@ -6336,6 +6455,17 @@ impl Monomorphizer {
     ///     methods are shape-generic, e.g. `show`).
     fn decide_dict(&mut self, class_name: &str, ty: &Ty, ev: &DictEnv) -> TExpr {
         let over_hidden = Self::contains_skolem(ty) && self.has_skolem_dicts(ty);
+        // A type that still holds variables, at a head whose instance asks
+        // nothing of its arguments, with a function type among them: the
+        // static dictionary, whose entries are resolved at the arrow shape
+        // of this type (`build_concrete_dict`). The composed dictionary
+        // below holds the instance's one generic form of each method,
+        // which is the right code for every argument but a function type
+        // in an arrow-exposed position (see there).
+        if !ty.free_vars().is_empty() && self.shows_arrow(ty) && self.head_asks_nothing(class_name, ty) {
+            self.check_dict_method_arrows(class_name, ty);
+            return self.build_concrete_dict(class_name, ty);
+        }
         if (!ty.free_vars().is_empty() || over_hidden
                 || self.head_method_is_dict_passing(class_name, ty)
                 || self.head_method_needs_context(class_name, ty))
@@ -6351,6 +6481,14 @@ impl Monomorphizer {
         }
         self.check_dict_method_arrows(class_name, ty);
         self.build_concrete_dict(class_name, ty)
+    }
+
+    /// Is `ty`'s head an instance of `class_name` with an empty context —
+    /// one whose dictionary needs no dictionary of its type arguments?
+    fn head_asks_nothing(&self, class_name: &str, ty: &Ty) -> bool {
+        InstHead::of(ty)
+            .and_then(|head| self.instances.get(&(class_name.to_string(), head)))
+            .is_some_and(|inst| matches!(&inst.context, Some(ctx) if ctx.is_empty()) && inst.applied.is_empty())
     }
 
     /// A dictionary of `class_name` at `ty` is about to exist. The code
@@ -7331,7 +7469,18 @@ impl Monomorphizer {
         // 'string'" on `Pair 1 "a"`). The method's variables are
         // matched the same way, through the class's declared method
         // type (families blanked — see `class_var_binding`).
+        //
+        // Two tables, because the two sets of names are independent: a
+        // head variable and a variable of the method's signature may be
+        // spelled alike (`instance (Semigroup a, Semigroup b) => Semigroup
+        // (a, b)` and `stimes :: Integral b => b -> a -> a`; `instance
+        // (Monoid a, Monoid b) => Applicative ((,,) a b)` and `liftA2 ::
+        // (a -> b -> c) -> …`). In one table the method's `b` replaced the
+        // head's, the context's `Semigroup b` was keyed by the
+        // multiplier's variable, and the second component's uses fell to
+        // the first dictionary of the class.
         let mut spelled: HashMap<String, String> = HashMap::new();
+        let mut decl_spelled: HashMap<String, String> = HashMap::new();
         // The method's own constraints as the body spells their arguments
         // (parallel to `constraints[own_at..]`): the argument under the
         // signature-to-body binding, the class variable bound to the
@@ -7358,7 +7507,7 @@ impl Monomorphizer {
                 spelled.extend(by_head.into_iter()
                     .filter_map(|(v, t)| match t { Ty::Var(b) => Some((v, b.name)), _ => None }));
             }
-            spelled.extend(by_decl.into_iter()
+            decl_spelled.extend(by_decl.into_iter()
                 .filter(|(v, _)| *v != class_info.type_var)
                 .filter_map(|(v, t)| match t { Ty::Var(b) => Some((v, b.name)), _ => None }));
             // The shape's function spines, substituted for the method's
@@ -7372,7 +7521,7 @@ impl Monomorphizer {
                     .collect();
                 widened.sort_by(|a, b| a.0.cmp(b.0));
                 for (v, image) in widened {
-                    if let Some(body_name) = spelled.get(v) {
+                    if let Some(body_name) = decl_spelled.get(v) {
                         target = Self::subst_ty_by_name(&target, body_name, image);
                     }
                 }

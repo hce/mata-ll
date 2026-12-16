@@ -1,0 +1,51 @@
+"a"
+"b"
+(60,6000,3,False,True)
+(True,False,[10,20,30],30,10)
+([10,20,30],[30,20,10],102030,302010)
+("102030","ab",20,-40)
+(fromList [(1,11),(2,21),(3,31)],fromList [(1,"10"),(2,"20"),(3,"30")],fromList [(1,0),(2,0),(3,0)])
+Just (fromList [(1,20),(2,40),(3,60)])
+Nothing
+[fromList [(1,10),(2,20)],fromList [(1,10),(2,21)],fromList [(1,11),(2,20)],fromList [(1,11),(2,21)]]
+(Just (fromList [(1,"a"),(2,"b")]),Right (fromList [(1,10),(2,20),(3,30)]))
+(63,True,False,[10,10,20,20,30,30])
+(fromList [(1,10),(2,20),(3,30),(7,70)],fromList [(1,99),(2,20),(3,30),(7,70)])
+(fromList [],fromList [(1,"a"),(2,"c"),(3,"d")])
+(True,True,True,GT,True)
+fromList [(1,10),(2,20),(3,30)]
+fromList [("a",Nothing),("b",Just 1)]
+(Just (fromList [(1,10),(2,20),(3,30)]),[fromList [(1,10),(2,20),(3,30)],fromList []])
+fromList [(1,<1>),(2,<2>)]
+fromList [((0,"y"),[]),((1,"x"),[1.5])]
+(fromList [(1,10),(2,20),(3,30)])!
+fromList [(1,10),(2,20),(3,30)]!
+fromList [(1,fromList [(2,"in")])]
+(18,135,4,False,True)
+(True,False,[1,3,5,9],9,1)
+([1,3,5,9],[9,5,3,1],1359,9531)
+("1359","ab",-6,-16)
+1
+3
+5
+9
+"y"
+"z"
+(22,True,False,[1,1,3,3,5,5,9,9])
+fromList [1,3,5,9]
+(Just (fromList [1,3,5,9]),[fromList [1,3,5,9],fromList []])
+(fromList [(1,"y"),(2,"x")],fromList [[],[1,5],[2]])
+(fromList [1,3,5,9])!
+(fromList [1,2,3,5,9],fromList [],fromList [1,3,5,9])
+(True,True,GT,True)
+(fromList [1,2,3],fromList [(1,10),(3,30)],fromList [(2,20)],fromList [(1,2),(3,6),(5,10),(9,18)])
+Intersection {getIntersection = fromList [3,9]}
+(fromList [1,3,5,9],True,True)
+(True,fromList [],fromList [1,3,5,9],fromList [],Intersection {getIntersection = fromList [1,3,5,9]})
+caught: stimesIdempotentMonoid: negative multiplier
+caught: stimesIdempotentMonoid: negative multiplier
+caught: stimesIdempotent: positive multiplier expected
+caught: Data.Foldable.maximum (for Data.Map): empty map
+caught: Data.Foldable.minimum (for Data.Map): empty map
+caught: Set.findMax: empty set has no maximal element
+caught: Set.findMin: empty set has no minimal element

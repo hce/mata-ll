@@ -47,7 +47,7 @@ main = do
     check (show (hmKeys hm)) "[2.0,4.611686018427388e18]"
     check (show (map (\k -> k + k) (hmKeys (hmInsert big () (hmEmpty :: HashMap Number ()))))) "[9.223372036854776e18]"
     check (show (hmToList (hmDelete 2 hm))) "[(4.611686018427388e18,\"b\")]"
-    check (show hm) "{2.0 -> \"a\", 4.611686018427388e18 -> \"b\"}"
+    check (show hm) "fromList [(2.0,\"a\"),(4.611686018427388e18,\"b\")]"
     check (case hmLookup 2 hm of { Just v -> v; Nothing -> "none" }) "a"
     check (show (M.keys (M.fromList [(toNum "3", ())]))) "[3.0]"
     case parseJSON "[3, 2.5, 9007199254740993, 1e2, -0]" of

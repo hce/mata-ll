@@ -108,8 +108,23 @@ impl Checker {
                 }
                 None => Entailment::Deferred,
             },
-            // No instance for functions or effectful actions, ever.
-            Ty::Arrow(..) | Ty::Forall(_, _) | Ty::IO(_) | Ty::LuaIO(_, _) => Entailment::Failed,
+            // No instance for functions, ever, nor for the scoped Lua
+            // action.
+            Ty::Arrow(..) | Ty::Forall(_, _) | Ty::LuaIO(_, _) => Entailment::Failed,
+            // An IO action has the instances registered for it at this
+            // kind — base's `Semigroup a => Semigroup (IO a)` and its
+            // Monoid, declared in the Prelude; their contexts say what the
+            // result type must provide. (The classes over the constructor
+            // `IO` itself are found at `Ty::Con`.)
+            Ty::IO(_) => {
+                let Some(inst) = self.instances.get(&(class.to_string(), InstHead::Con("IO".into()))) else {
+                    return Entailment::Failed;
+                };
+                match &inst.context {
+                    Some(_) if !matches!(inst.target_type, Ty::Con(_)) => self.instance_context_demands(inst, ty),
+                    _ => Entailment::Failed,
+                }
+            }
             Ty::Promoted(_) => Entailment::Failed,
             // Unit is a concrete type like any Con: what it satisfies is
             // what is REGISTERED for it (built-in Show/Eq/Ord, plus user
@@ -463,6 +478,14 @@ impl Checker {
                     if let Ty::Var(v) = ia {
                         binds.insert(v.name.clone(), ua.clone());
                     }
+                }
+                return Some(binds);
+            }
+            // `instance C (IO a)`: the action type is sugar too.
+            (Ty::IO(ia), Ty::IO(ua)) => {
+                let mut binds = HashMap::new();
+                if let Ty::Var(v) = ia.as_ref() {
+                    binds.insert(v.name.clone(), ua.as_ref().clone());
                 }
                 return Some(binds);
             }

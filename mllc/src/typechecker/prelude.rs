@@ -483,15 +483,21 @@ impl Checker {
         // Built-in Functor typeclass
         // fmap :: (a -> b) -> f a -> f b
         let fmap_ty = Ty::fun(&[Ty::arrow(ta.clone(), tb.clone()), fa.clone()], fb.clone());
+        // (<$) :: a -> f b -> f a — GHC's second Functor method, with
+        // base's default `(<$) = fmap . const`: an instance may give its
+        // own (it used to be a Prelude function no instance could define).
+        let replace_ty = Ty::fun(&[ta.clone(), fb.clone()], fa.clone());
         self.register_builtin_class("Functor", "f", &[], &[&["fmap"]], vec![
             ("fmap", fmap_ty.clone(), Some(vec![a.clone(), b.clone(), f.clone()]), vec![("Functor", "f")]),
             ("<$>", fmap_ty, Some(vec![a.clone(), b.clone(), f.clone()]), vec![("Functor", "f")]),
+            ("<$", replace_ty, Some(vec![a.clone(), b.clone(), f.clone()]), vec![("Functor", "f")]),
         ]);
         // `<$>` is a method here (dispatch goes through the instance table)
         // where GHC has `(<$>) = fmap` as a plain function; a user instance
         // writes only `fmap`, as under GHC, and gets this default. Found by
         // the program corpus (a State monad's `f <$> m` had no instance).
         self.register_builtin_default("Functor", "<$>", "f <$> x = fmap f x");
+        self.register_builtin_default("Functor", "<$", "x <$ m = fmap (\\_ -> x) m");
 
         // Functor instances (fmap and <$> map to same implementations).
         // Empty context, not None (see the Maybe/Either registrations
@@ -504,10 +510,10 @@ impl Checker {
         // equivalent for them.
         for tc_name in &["IO", "LuaIO", "ST"] {
             self.register_builtin_instance_empty_ctx("Functor", Ty::Con(tc_name.to_string()),
-                &[("fmap", "fmap_IO"), ("<$>", "fmap_IO")]);
+                &[("fmap", "fmap_IO"), ("<$>", "fmap_IO"), ("<$", "replace_IO")]);
         }
         self.register_builtin_instance("Functor", Ty::Con("[]".to_string()),
-            &[("fmap", "map"), ("<$>", "map")]);
+            &[("fmap", "map"), ("<$>", "map"), ("<$", "replace_List")]);
         for tc_name in &["Maybe", "Either"] {
             let impl_fn = format!("fmap_{}", tc_name);
             // Empty context, NOT None: a higher-kinded instance demands
@@ -517,8 +523,10 @@ impl Checker {
             // this, a wanted like `Functor (Either String)` — where the
             // class variable binds to a partially-applied constructor —
             // would wrongly require `Functor String`.
+            // `<$` is the class default at each (`replace_*` in
+            // lib/Prelude.mll, next to `fmap_*`).
             self.register_builtin_instance_empty_ctx("Functor", Ty::Con(tc_name.to_string()),
-                &[("fmap", impl_fn.clone()), ("<$>", impl_fn)]);
+                &[("fmap", impl_fn.clone()), ("<$>", impl_fn), ("<$", format!("replace_{}", tc_name))]);
         }
 
         // Built-in Applicative typeclass (superclass: Functor)
@@ -674,15 +682,27 @@ impl Checker {
         self.register_builtin_instance_empty_ctx("Monad", Ty::Con("Either".to_string()),
             &[(">>=", "bind_Either"), (">>", "then_Either"), ("return", "pure_Either")]);
 
-        // Built-in Foldable typeclass
-        // foldr :: (a -> b -> b) -> b -> t a -> b
-        // foldl :: (b -> a -> b) -> b -> t a -> b
-        // The remaining GHC Foldable vocabulary (length, null, elem, sum,
-        // product, maximum, minimum, foldMap, toList) is defined generically
-        // over these two methods in the Prelude / Data.Foldable.
+        // Built-in Foldable typeclass: GHC's seventeen methods (base 4.22,
+        // Data.Foldable), GHC's minimal complete definition `foldMap |
+        // foldr`, and GHC's default for every method — so an instance may
+        // define any of them, and one that gives `foldMap` alone (or `foldr`
+        // alone) is complete. `length`, `sum`, `elem`, `null`, `maximum`,
+        // `foldMap`, `toList` and the rest used to be Prelude functions
+        // over `foldr`: an instance could not define them (`instance
+        // Foldable Tree where foldMap = …` was "not a method"), and every
+        // structure was folded through its list view whatever its own
+        // definitions were.
+        //
+        // A use of a method emits the class's wanted on `t` (so a fold over
+        // a type without an instance, or an ambiguous one like `Right 5`
+        // with an undetermined Left type, is a compile error with the
+        // annotation hint) and the method's own constraint where it has
+        // one: `Monoid m` for the three monoidal folds, `Eq a` for `elem`,
+        // `Ord a` for `maximum`/`minimum`, `Num a` for `sum`/`product`.
         let t = TyVar { name: "t".into(), id: u32::MAX };
         let tt = Ty::Var(t.clone());
         let ta_in_t = Ty::App(Box::new(tt.clone()), Box::new(ta.clone()));
+        let tm_in_t = Ty::App(Box::new(tt.clone()), Box::new(tm.clone()));
         let foldr_ty = Ty::fun(
             &[Ty::fun(&[ta.clone(), tb.clone()], tb.clone()), tb.clone(), ta_in_t.clone()],
             tb.clone(),
@@ -691,79 +711,165 @@ impl Checker {
             &[Ty::fun(&[tb.clone(), ta.clone()], tb.clone()), tb.clone(), ta_in_t.clone()],
             tb.clone(),
         );
-        // Emit wanted constraints at use sites so a fold over a type without
-        // a Foldable instance — or an ambiguous one like `Right 5` with an
-        // undetermined Left type — is a compile error with the annotation
-        // hint, not a deferred dispatch that fails at runtime.
-        // foldl' :: (b -> a -> b) -> b -> t a -> b — the strict left fold is
-        // a class method as in GHC's Foldable (so an instance can supply a
-        // direct loop: the list instance in Prelude.mll does), with GHC's
-        // own default over foldr for every other instance: a continuation
-        // per element that forces the INCOMING accumulator and hands `f acc
-        // x` on (Data.Foldable: `f' x k = \z -> z `seq` k (f z x)`, the
-        // shape GHC.List's list foldl' has too), each call a tail call. So
-        // the seed is forced whenever the structure is non-empty (`foldl'
-        // (\_ x -> x) undefined (Just 1)` raises under GHC) and returned
-        // untouched when it is empty. Forcing only the application's result
-        // (`k $! f acc x`, the previous shape) never forced the seed. The
+        let fold_map_ty = Ty::fun(&[Ty::arrow(ta.clone(), tm.clone()), ta_in_t.clone()], tm.clone());
+        let fold1_ty = Ty::fun(&[Ty::fun(&[ta.clone(), ta.clone()], ta.clone()), ta_in_t.clone()], ta.clone());
+        let to_elem_ty = Ty::arrow(ta_in_t.clone(), ta.clone());
+        let own = |class: &'static str, var: &'static str| vec![("Foldable", "t"), (class, var)];
+        self.register_builtin_class("Foldable", "t", &[], &[&["foldMap", "foldr"]], vec![
+            ("fold", Ty::arrow(tm_in_t, tm.clone()), Some(vec![m.clone(), t.clone()]), own("Monoid", "m")),
+            ("foldMap", fold_map_ty.clone(), Some(vec![a.clone(), m.clone(), t.clone()]), own("Monoid", "m")),
+            ("foldMap'", fold_map_ty, Some(vec![a.clone(), m.clone(), t.clone()]), own("Monoid", "m")),
+            ("foldr", foldr_ty.clone(), Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("foldr'", foldr_ty, Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("foldl", foldl_ty.clone(), Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("foldl'", foldl_ty, Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("foldr1", fold1_ty.clone(), Some(vec![a.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("foldl1", fold1_ty, Some(vec![a.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("toList", Ty::arrow(ta_in_t.clone(), Ty::list(ta.clone())), Some(vec![a.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("null", Ty::arrow(ta_in_t.clone(), Ty::Con("Bool".into())), Some(vec![a.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("length", Ty::arrow(ta_in_t.clone(), Ty::Con("Int".into())), Some(vec![a.clone(), t.clone()]), vec![("Foldable", "t")]),
+            ("elem", Ty::fun(&[ta.clone(), ta_in_t.clone()], Ty::Con("Bool".into())), Some(vec![a.clone(), t.clone()]), own("Eq", "a")),
+            ("maximum", to_elem_ty.clone(), Some(vec![a.clone(), t.clone()]), own("Ord", "a")),
+            ("minimum", to_elem_ty.clone(), Some(vec![a.clone(), t.clone()]), own("Ord", "a")),
+            ("sum", to_elem_ty.clone(), Some(vec![a.clone(), t.clone()]), own("Num", "a")),
+            ("product", to_elem_ty, Some(vec![a.clone(), t.clone()]), own("Num", "a")),
+        ]);
+        // The defaults are base's, each over the method base's default
+        // calls, so an instance that defines one method changes exactly the
+        // methods it changes under GHC:
+        //
+        //   fold = foldMap id
+        //   foldMap f = foldr (mappend . f) mempty
+        //   foldMap' f = foldl' (\acc a -> acc <> f a) mempty
+        //   foldr f z t = appEndo (foldMap (Endo #. f) t) z
+        //   foldr' f z0 = \xs -> foldl (\k x -> oneShot (\z -> z `seq` k (f x z))) id xs z0
+        //   foldl f z t = appEndo (getDual (foldMap (Dual . Endo . flip f) t)) z
+        //   foldl' f z0 = \xs -> foldr (\x k -> oneShot (\z -> z `seq` k (f z x))) id xs z0
+        //   foldr1 f xs = fromMaybe (error "foldr1: empty structure") (foldr mf Nothing xs)
+        //   foldl1 f xs = fromMaybe (error "foldl1: empty structure") (foldl mf Nothing xs)
+        //   toList t = build (\c n -> foldr c n t)
+        //   null = foldr (\_ _ -> False) True
+        //   length = foldl' (\c _ -> c + 1) 0
+        //   elem = any . (==)
+        //   maximum = fromMaybe (error "maximum: empty structure") . getMax . foldMap' (Max #. Just)
+        //   minimum = fromMaybe (error "minimum: empty structure") . getMin . foldMap' (Min #. Just)
+        //   sum = getSum #. foldMap' Sum
+        //   product = getProduct #. foldMap' Product
+        //
+        // `foldMap` and `foldr` are defined through each other, as in base:
+        // that is what makes either one a complete definition, and an
+        // instance that gives neither recurses between the two at the first
+        // fold (GHC's does too; `check_instance` warns at the declaration).
+        // The monoids base folds in — `Endo` (function composition), `Max`
+        // and `Min` over `Maybe`, `Sum`, `Product` — are the Prelude's
+        // `FoldEndo`, `FoldMax`, `FoldMin`, `FoldSum` and `FoldProduct`
+        // (lib/Prelude.mll), newtypes with base's Semigroup and Monoid
+        // instances: the default calls the instance's own `foldMap` or
+        // `foldMap'` at that monoid, as base's does, rather than a fold of
+        // the compiler's choosing. `maximum` and `minimum` therefore
+        // compare with `>=` and `<=` and keep the FIRST of equal elements
+        // (base's `Max`/`Min` semigroups), where the list instance's
+        // `foldl1' max` keeps the last of equal maxima.
+        //
+        // Two defaults are base's function spelled as the fold it unfolds
+        // to. `foldl` is `foldMap` at `Dual (Endo b)` — with foldMap's own
+        // default over foldr this continuation-passing fold: the element's
+        // function `\acc -> f acc x` is composed under the continuation
+        // built from the elements to its right, so the accumulator threads
+        // left to right (`f (f (f z x1) x2) x3`), and `f acc x` is handed
+        // to the continuation unevaluated — as lazy as GHC's (no `seq`):
+        // `foldl (\_ x -> x) z t` never looks at an earlier element.
+        // `foldl'` is base's own definition over foldr: a continuation per
+        // element that forces the INCOMING accumulator and hands `f acc x`
+        // on, each call a tail call. So the seed is forced whenever the
+        // structure is non-empty (`foldl' (\_ x -> x) undefined (Just 1)`
+        // raises under GHC) and returned untouched when it is empty. The
         // application is bound with `let` and seq'd before the continuation
         // receives it rather than passed as GHC's unevaluated thunk: the
         // receiver is either the next step, whose first act is to force it,
         // or the identity, whose value the fold's caller demands to WHNF —
         // nothing can observe it unevaluated in between — and the eager
-        // binding costs no thunk carrier per element. length/sum/product/
-        // maximum/minimum are defined over it (GHC's are strict too).
-        self.register_builtin_class("Foldable", "t", &[], &[&["foldr"]], vec![
-            ("foldr", foldr_ty, Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
-            ("foldl", foldl_ty.clone(), Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
-            ("foldl'", foldl_ty, Some(vec![a.clone(), b.clone(), t.clone()]), vec![("Foldable", "t")]),
-        ]);
-        self.register_builtin_default(
-            "Foldable",
-            "foldl'",
-            "foldl' f z0 t = foldr (\\x k acc -> seq acc (let acc' = f acc x in seq acc' (k acc'))) (\\acc -> acc) t z0",
-        );
-        // The lazy left fold, for an instance that gives `foldr` alone
-        // (GHC's minimal definition). base defines it as `appEndo (getDual
-        // (foldMap (Dual . Endo . flip f) t)) z`, which with foldMap's own
-        // default over foldr is this continuation-passing fold: the
-        // element's function `\acc -> f acc x` is composed under the
-        // continuation built from the elements to its right, so the
-        // accumulator threads left to right (`f (f (f z x1) x2) x3`), and
-        // `f acc x` is handed to the continuation unevaluated — the
-        // accumulator is as lazy as GHC's (no `seq`, unlike `foldl'`
-        // above): `foldl (\_ x -> x) z t` never looks at an earlier element.
-        self.register_builtin_default(
-            "Foldable",
-            "foldl",
-            "foldl f z t = foldr (\\x k acc -> k (f acc x)) (\\acc -> acc) t z",
-        );
+        // binding costs no thunk carrier per element. `foldr'` is the
+        // mirror image over `foldl`, with base's strictness: the incoming
+        // accumulator is forced, the application handed on.
+        for (method, source) in [
+            ("fold", "fold t = foldMap (\\x -> x) t"),
+            ("foldMap", "foldMap f t = foldr (\\x acc -> mappend (f x) acc) mempty t"),
+            ("foldMap'", "foldMap' f t = foldl' (\\acc a -> acc <> f a) mempty t"),
+            ("foldr", "foldr f z t = appFoldEndo (foldMap (\\x -> FoldEndo (f x)) t) z"),
+            ("foldr'", "foldr' f z0 t = foldl (\\k x z -> seq z (k (f x z))) (\\z -> z) t z0"),
+            ("foldl", "foldl f z t = foldr (\\x k acc -> k (f acc x)) (\\acc -> acc) t z"),
+            ("foldl'", "foldl' f z0 t = foldr (\\x k acc -> seq acc (let acc' = f acc x in seq acc' (k acc'))) (\\acc -> acc) t z0"),
+            ("foldr1", "foldr1 f t = case foldr (\\x m -> Just (case m of { Nothing -> x; Just y -> f x y })) Nothing t of { Nothing -> error \"foldr1: empty structure\"; Just r -> r }"),
+            ("foldl1", "foldl1 f t = case foldl (\\m y -> Just (case m of { Nothing -> y; Just x -> f x y })) Nothing t of { Nothing -> error \"foldl1: empty structure\"; Just r -> r }"),
+            ("toList", "toList t = foldr (\\x xs -> x : xs) [] t"),
+            ("null", "null t = foldr (\\_ _ -> False) True t"),
+            ("length", "length t = foldl' (\\n _ -> n + 1) 0 t"),
+            ("elem", "elem a t = any (\\x -> a == x) t"),
+            ("maximum", "maximum t = case getFoldMax (foldMap' (\\x -> FoldMax (Just x)) t) of { Nothing -> error \"maximum: empty structure\"; Just r -> r }"),
+            ("minimum", "minimum t = case getFoldMin (foldMap' (\\x -> FoldMin (Just x)) t) of { Nothing -> error \"minimum: empty structure\"; Just r -> r }"),
+            ("sum", "sum t = getFoldSum (foldMap' (\\x -> FoldSum x) t)"),
+            ("product", "product t = getFoldProduct (foldMap' (\\x -> FoldProduct x) t)"),
+        ] {
+            self.register_builtin_default("Foldable", method, source);
+        }
 
         // The Foldable instances for [], Maybe and Either (folds over Right,
-        // like GHC) are ordinary `instance Foldable …` declarations in
-        // Prelude.mll — the kind system checks their heads against the class
-        // variable's Type -> Type kind like any user instance. Tuples
-        // deliberately have no instance: the class variable has kind
-        // Type -> Type and mata-ll has no partially-applied tuple constructor.
+        // like GHC), for pairs and for the function-free library types are
+        // ordinary `instance Foldable …` declarations in the library — the
+        // kind system checks their heads against the class variable's
+        // Type -> Type kind like any user instance.
 
-        // Built-in Traversable typeclass (superclasses: Functor, Foldable)
-        // traverse :: Applicative f => (a -> f b) -> t a -> f (t b)
-        // sequenceA is defined in the Prelude as `traverse (\x -> x)`.
+        // Built-in Traversable typeclass (superclasses: Functor, Foldable):
+        // GHC's four methods, minimal definition `traverse | sequenceA`.
+        //   traverse  :: Applicative f => (a -> f b) -> t a -> f (t b)
+        //   sequenceA :: Applicative f => t (f a) -> f (t a)
+        //   mapM      :: Monad m => (a -> m b) -> t a -> m (t b)
+        //   sequence  :: Monad m => t (m a) -> m (t a)
+        // Each of the four carries TWO constraints — the class's own
+        // (`Traversable t`) and one on its applicative or monad — which is
+        // why the constraint field is a list of (class, variable) pairs.
         let tb_in_t = Ty::App(Box::new(tt.clone()), Box::new(tb.clone()));
         let traverse_ty = Ty::fun(
             &[Ty::arrow(ta.clone(), fb.clone()), ta_in_t.clone()],
-            Ty::App(Box::new(tf.clone()), Box::new(tb_in_t)),
+            Ty::App(Box::new(tf.clone()), Box::new(tb_in_t.clone())),
         );
-        // `traverse` carries TWO constraints — the class's own (`Traversable
-        // t`) and one on its applicative (`Applicative f`) — which is why the
-        // constraint field is a list of (class, variable) pairs.
-        self.register_builtin_class("Traversable", "t", &["Functor", "Foldable"], &[&["traverse"]], vec![
+        let sequence_a_ty = Ty::arrow(
+            Ty::App(Box::new(tt.clone()), Box::new(fa.clone())),
+            Ty::App(Box::new(tf.clone()), Box::new(ta_in_t.clone())),
+        );
+        let map_m_ty = Ty::fun(
+            &[Ty::arrow(ta.clone(), mb.clone()), ta_in_t.clone()],
+            Ty::App(Box::new(tm.clone()), Box::new(tb_in_t)),
+        );
+        let sequence_ty = Ty::arrow(
+            Ty::App(Box::new(tt.clone()), Box::new(ma.clone())),
+            Ty::App(Box::new(tm.clone()), Box::new(ta_in_t)),
+        );
+        self.register_builtin_class("Traversable", "t", &["Functor", "Foldable"], &[&["traverse", "sequenceA"]], vec![
             ("traverse", traverse_ty, Some(vec![a.clone(), b.clone(), f.clone(), t.clone()]),
                 vec![("Traversable", "t"), ("Applicative", "f")]),
+            ("sequenceA", sequence_a_ty, Some(vec![a.clone(), f.clone(), t.clone()]),
+                vec![("Traversable", "t"), ("Applicative", "f")]),
+            ("mapM", map_m_ty, Some(vec![a.clone(), b.clone(), m.clone(), t.clone()]),
+                vec![("Traversable", "t"), ("Monad", "m")]),
+            ("sequence", sequence_ty, Some(vec![a.clone(), m.clone(), t.clone()]),
+                vec![("Traversable", "t"), ("Monad", "m")]),
         ]);
-        // Like Foldable, the Traversable instances for [], Maybe and Either
-        // live in Prelude.mll as ordinary `instance Traversable …`
-        // declarations.
+        // base's defaults: `traverse f = sequenceA . fmap f`, `sequenceA =
+        // traverse id` (each through the other: either one is a complete
+        // definition), `mapM = traverse`, `sequence = sequenceA` — the
+        // monadic pair at the monad's Applicative superclass.
+        for (method, source) in [
+            ("traverse", "traverse f t = sequenceA (fmap f t)"),
+            ("sequenceA", "sequenceA t = traverse (\\x -> x) t"),
+            ("mapM", "mapM f t = traverse f t"),
+            ("sequence", "sequence t = sequenceA t"),
+        ] {
+            self.register_builtin_default("Traversable", method, source);
+        }
+        // Like Foldable, the Traversable instances live in the library as
+        // ordinary `instance Traversable …` declarations.
 
         // Built-in Enum typeclass
         // succ :: a -> a

@@ -117,9 +117,10 @@ fn hashmap_integer_keys_are_rejected() {
     );
 }
 
-// Eq and Ord of a map (and of a set, a map to True) are containers'
-// instances with containers' contexts — `(Eq k, Eq v) => Eq (Map k v)`,
-// `(Ord k, Ord v) => Ord (Map k v)` (H8; the accepting side is
+// Eq and Ord of a map and of a set are containers' instances with
+// containers' contexts — `(Eq k, Eq v) => Eq (Map k v)`, `(Ord k, Ord v)
+// => Ord (Map k v)`, `Eq a => Eq (Set a)`, `Ord a => Ord (Set a)` (H8;
+// the accepting side is
 // cases/map_set_eq_ord.mll). What stays rejected is what GHC rejects: a
 // key or value type without the class, and a polymorphic key or value the
 // signature does not constrain. Each rejection names the element that
@@ -152,12 +153,15 @@ fn map_eq_and_ord_need_the_element_instances() {
         &["No instance for 'Ord (HashMap Int (Int -> Int))'",
           "needs 'Ord (Int -> Int)', and there is no instance 'Ord (Int -> Int)'"],
     );
-    // A set's element type: the same instance, at the element as the key.
+    // A set's element type: the set's own instance (a Set is a type of
+    // its own, as in containers), at the element.
     expect_compile_error(
         &format!("{head}smaller :: S.Set E -> S.Set E -> Bool\nsmaller a b = a < b\n\
                   main :: IO ()\nmain = pure ()\n"),
         lib,
-        &["No instance for 'Ord (HashMap E Bool)'", "needs 'Ord E', and there is no instance 'Ord E'"],
+        &["No instance for 'Ord (Set E)'",
+          "there is an instance '(Ord a) => Ord (Set a)', but using it at 'Set E' needs 'Ord E', \
+           and there is no instance 'Ord E'"],
     );
     // A map nested in a structural type: the chain bottoms out at the element.
     expect_compile_error(
@@ -247,7 +251,7 @@ fn map_and_set_are_not_key_types() {
         "import qualified Data.Set as S\nmain :: IO ()\n\
          main = print (S.size (S.fromList [S.fromList [1 :: Int]]))\n",
         lib,
-        &["No instance for 'Hashable (HashMap Int Bool)'"],
+        &["No instance for 'Hashable (Set Int)'"],
     );
     expect_compile_error(
         "import qualified Data.Map as M\nmain :: IO ()\n\
@@ -9262,19 +9266,34 @@ fn instance_missing_required_method_warns_at_declaration() {
           "has no default for it: add 'maxBound' to the instance"],
     );
     assert!(!e.contains("gives no 'maxBound', and the class"), "the warning is not an error: {e}");
-    // A Foldable instance without `foldr` is rejected outright, program
-    // or no program: the instance's own `foldl'` default calls `foldr`
-    // (GHC's `foldMap | foldr` has no counterpart here, foldMap being a
-    // Prelude function). The error is located at the instance and
-    // names the missing method.
+    // An instance whose default method calls a method the instance lacks
+    // and the class has no default for is rejected outright, program or
+    // no program: the default is checked at the instance. Functor's `<$>`
+    // and `<$` are `fmap`; an instance without `fmap` has neither. (GHC
+    // accepts the instance with the warning and fails when `fmap` is
+    // reached.) The error is located at the instance and names the
+    // missing method.
     expect_compile_error(
-        "data Tree a = Leaf | Node (Tree a) a (Tree a)\n\ninstance Foldable Tree where\n    foldl _ z Leaf = z\n    foldl f z (Node l x r) = foldl f (f (foldl f z l) x) r\n\nmain :: IO ()\nmain = print (foldl (+) 0 (Node Leaf 1 Leaf))\n",
+        "data Box a = Box a\n\ninstance Functor Box where\n    (<$) x _ = Box x\n\nmain :: IO ()\nmain = pure ()\n",
         &[],
-        &["No instance for 'foldr' on type 'Tree'",
-          "at 3:10, in the default method 'foldl'' of class 'Foldable', at the instance 'Foldable Tree'",
-          "3 | instance Foldable Tree where",
-          "there is an instance 'Foldable Tree', but it does not define 'foldr'"],
+        &["No instance for 'fmap' on type 'Box'",
+          "at 3:10, in the default method '<$>' of class 'Functor', at the instance 'Functor Box'",
+          "3 | instance Functor Box where",
+          "there is an instance 'Functor Box', but it does not define 'fmap'"],
     );
+    // A Foldable instance without `foldr` is no such case any more: GHC's
+    // minimal definition is `foldMap | foldr`, each defined through the
+    // other, so an instance that gives neither is the mutual-pair warning
+    // (below), and one that folds only through a method it does define
+    // runs, as under GHC. (`foldMap` used to be a Prelude function and
+    // `foldr` the one required method: this program was rejected with "No
+    // instance for 'foldr' on type 'Tree'".)
+    let src = "data Tree a = Leaf | Node (Tree a) a (Tree a)\n\ninstance Foldable Tree where\n    foldl _ z Leaf = z\n    foldl f z (Node l x r) = foldl f (f (foldl f z l) x) r\n\nmain :: IO ()\nmain = print (foldl (+) 0 (Node Leaf 1 Leaf))\n";
+    let result = compile(src, Path::new("."), &[]).expect("compiles, as under GHC");
+    let rendered: Vec<String> = result.warnings.iter().map(|w| w.to_string()).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(rendered[0].contains("instance 'Foldable Tree' gives neither 'foldMap' nor 'foldr': one of them is required (the other follows from it)"),
+        "{}", rendered[0]);
 }
 
 #[test]
@@ -14741,4 +14760,79 @@ fn a_constructor_context_blocks_deriving_and_is_kind_checked() {
     assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
     let source = format!("data K where\n  K :: Functor a => a -> K\n{GIVEN_MAIN}");
     expect_error_at(&source, &[(2, 21)], &["Kind error: 'a' has kind Type -> Type"]);
+}
+
+// W96 (Q29, Q177, Q176): what stays rejected beside the classes' and the
+// library types' new instances — each for the reason GHC rejects it, or,
+// where GHC accepts, with the reason of the instance's row in
+// ghc_instances.tsv as a note.
+#[test]
+fn class_methods_and_instances_that_stay_rejected() {
+    let lib: &[&Path] = &[Path::new("../lib")];
+    // The four Foldable methods GHC's Prelude does not export are in scope
+    // through Data.Foldable only (GHC: "Variable not in scope: toList").
+    for name in ["toList", "fold", "foldr'", "foldMap'"] {
+        let use_of = match name {
+            "toList" => "toList (Just 1)",
+            "fold" => "fold [\"a\", \"b\"]",
+            "foldr'" => "foldr' (+) 0 [1, 2]",
+            _ => "foldMap' show [1]",
+        };
+        let msg = expect_compile_error(
+            &format!("main :: IO ()\nmain = print ({use_of})\n"),
+            &[],
+            &[&format!("Unbound variable: {name}"),
+              &format!("'{name}' is exported by the module 'Data.Foldable', not by the Prelude (as in GHC): \
+                        write 'import Data.Foldable ({name})'")],
+        );
+        assert_eq!(msg.matches("Type error").count(), 1, "got:\n{msg}");
+    }
+    // A Set is Foldable and not a Functor, as in containers (its elements
+    // need the key class, which `fmap`'s type cannot ask for).
+    expect_compile_error(
+        "import qualified Data.Set as S\nmain :: IO ()\n\
+         main = print (S.size (fmap (+ 1) (S.fromList [1 :: Int])))\n",
+        lib,
+        &["No instance for 'Functor Set'"],
+    );
+    // A set of Strings is Foldable; its `sum` needs `Num` of the ELEMENT
+    // (a Set used to be a map to Bool: "No instance for 'Num Bool'").
+    expect_compile_error(
+        "import qualified Data.Set as S\nmain :: IO ()\nmain = print (sum (S.fromList [\"a\"]))\n",
+        lib,
+        &["No instance for 'Num String'"],
+    );
+    // base gives the pair its Foldable, not the triple.
+    expect_compile_error(
+        "main :: IO ()\nmain = print (length (1 :: Int, 2 :: Int, 3 :: Int))\n",
+        &[],
+        &["No instance for 'Foldable ((,,) Int Int)'"],
+    );
+    // The instances GHC has and mata-ll omits say why.
+    expect_compile_error(
+        "main :: IO ()\nmain = print (read \"Just 1\" :: Maybe Int)\n",
+        &[],
+        &["No instance for 'Read (Maybe Int)'",
+          "note: GHC has an instance 'Read (Maybe a)', and mata-ll leaves it out: mata-ll's Read has the \
+           one method 'read'",
+          "HASKDIFF.md (\"Classes and instances\") lists the instances mata-ll omits and why."],
+    );
+    expect_compile_error(
+        "f :: Int -> String\nf x = show x\ng :: Int -> String\ng x = \"!\"\n\
+         main :: IO ()\nmain = putStrLn ((f <> g) 1)\n",
+        &[],
+        &["No instance for 'Semigroup (Int -> String)'",
+          "note: GHC has an instance 'Semigroup (a -> b)', and mata-ll leaves it out: a function type has \
+           no class instances in mata-ll"],
+    );
+    // A class over type constructors never reaches the instance question
+    // at a function: the function type is no application to unify with.
+    expect_compile_error(
+        "main :: IO ()\nmain = print (fmap (+ 1) (\\x -> x + 2) (3 :: Int))\n",
+        &[],
+        &["Cannot unify 'a b' with 'c -> c'",
+          "note: GHC reads a function type 'r -> a' as the application '((->) r) a' and has the instances \
+           'Functor ((->) r)', 'Applicative ((->) r)' and 'Monad ((->) r)' for it; mata-ll leaves them \
+           out: a function type has no class instances in mata-ll"],
+    );
 }

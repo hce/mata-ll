@@ -35,6 +35,11 @@ pub struct TModule {
     /// application is erased by newtype_erase.rs; the unapplied constructor
     /// is a forcing identity function).
     pub newtypes: Vec<String>,
+    /// The newtype constructors no kept function names (dce.rs): still
+    /// newtype constructors to every question about the name, but no
+    /// function is emitted for them — the constructor function exists for
+    /// a FIRST-CLASS use, and a saturated one was erased long before.
+    pub dropped_newtypes: Vec<String>,
     /// Newtype TYPE names — the type-side twin of `newtypes` (a constructor
     /// may be named differently from its type: `newtype Rad = MkRad Double`).
     /// Codegen's result-WHNF gate consults this; keying it on the

@@ -45,11 +45,11 @@ pub(super) const RUNTIME_VALUE_SEEDS: &[&str] = &[
             "pure", "return_", "Just",
             "minBound_Int", "maxBound_Int", "minBound_Bool", "maxBound_Bool",
             "show_Int", "show_Number", "show_String", "show_Bool",
-            "show_ByteString", "show_HashMap",
+            "show_ByteString",
             "show_Unit",
             "showsPrec", "showsPrec_Int", "showsPrec_Number", "showsPrec_String",
             "showsPrec_Bool",
-            "showsPrec_ByteString", "showsPrec_HashMap", "showsPrec_Unit",
+            "showsPrec_ByteString", "showsPrec_Unit",
             "__mll_shows_prec",
             "eq_Int", "eq_Number", "eq_String", "eq_Bool", "eq_ByteString",
             "eq_Unit",
@@ -303,7 +303,10 @@ impl CodeGen {
         for def in module.data_defs.iter().chain(module.dropped_data_defs.iter()) {
             self.register_data_type(def);
         }
-        self.newtypes = module.newtypes.clone();
+        // Every newtype constructor, emitted or not (dce.rs drops the
+        // function of one no kept code names; the name is a newtype
+        // constructor all the same).
+        self.newtypes = module.newtypes.iter().chain(module.dropped_newtypes.iter()).cloned().collect();
         self.newtype_types = module.newtype_types.clone();
         self.boundary = module.boundary.clone();
 

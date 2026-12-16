@@ -1,0 +1,6 @@
+True 1 "s"
+True 1 "s" | LT/[1.5]/[1.5] 1 "s"
+True "s" [1.5] | LT/[1.5]/[1.5] "s" [1.5]
+True Just 1 "t" [LT] | (LT,[1.5])([LT],"t",Just 1)
+2 "p" True | LT/[1.5]/2 "p" [1.5]
+Left 2 Just "p" True | LT/[1.5]/Left 2 Just "p" [1.5]

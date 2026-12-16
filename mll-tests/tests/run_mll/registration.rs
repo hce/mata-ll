@@ -1277,6 +1277,20 @@ mll_lib_test!(nan_map_keys, "nan_map_keys.mll");
 // W64 (H8): Eq and Ord of Map and Set are containers' instances, in
 // specialized bodies and through dictionaries.
 mll_lib_test!(map_set_eq_ord, "map_set_eq_ord.mll");
+// W96 (Q29, Q177, Q176): the classes have GHC's method sets, defaults and
+// minimal definitions, and the library's types GHC's instances.
+mll_lib_test!(foldable_class_methods, "foldable_class_methods.mll");
+mll_lib_test!(foldable_methods_dictionary_world, "foldable_methods_dictionary_world.mll");
+mll_lib_test!(map_set_class_instances, "map_set_class_instances.mll");
+mll_lib_test!(tuple_class_instances, "tuple_class_instances.mll");
+mll_test!(semigroup_monoid_base_instances, "semigroup_monoid_base_instances.mll");
+mll_test!(functor_traversable_class_methods, "functor_traversable_class_methods.mll");
+mll_test!(read_ordering_unit, "read_ordering_unit.mll");
+mll_test!(instance_method_variable_names, "instance_method_variable_names.mll");
+mll_lib_test!(foldable_short_circuit, "foldable_short_circuit.mll");
+// The dead-code pass reads a local binder named like a Prelude function
+// as the local (codegen_shape::a_local_binder_keeps_no_prelude_function_alive).
+mll_test!(local_binder_named_like_prelude_function, "local_binder_named_like_prelude_function.mll");
 // C6: type signatures on where/let/do-let bindings.
 mll_test!(local_signatures, "local_signatures.mll");
 // Q23 / Q138 / Q122: a local declaration group is checked in dependency

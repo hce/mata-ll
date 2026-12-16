@@ -726,6 +726,12 @@ impl InstHead {
     pub fn of(ty: &Ty) -> Option<InstHead> {
         match ty {
             Ty::Con(n) if n == "[]" => Some(InstHead::List),
+            // The tuple constructor (`Ty::tuple_con`), bare or applied to
+            // fewer components than it takes (`(,) a`, the head of the
+            // pair's Functor instance): the same head as the tuple type.
+            Ty::Con(n) if Ty::tuple_con_arity(n).is_some() => {
+                Ty::tuple_con_arity(n).map(InstHead::Tuple)
+            }
             Ty::Con(n) => Some(InstHead::Con(n.clone())),
             Ty::List(_) => Some(InstHead::List),
             Ty::IO(_) => Some(InstHead::Con("IO".into())),
@@ -2451,6 +2457,19 @@ fn unify_inner(t1: &Ty, t2: &Ty, fams: &TyFamilies, defer: &mut Deferred) -> Res
                 s = s.compose(&si);
             }
             Ok(s)
+        }
+
+        // A tuple is its constructor applied to its components, the last
+        // one the argument of the application (`as_type_app`): `f a` meets
+        // `(x, y)` with `f := (,) x` and `a := y`, as in GHC. That is the
+        // type at which the classes over a container's element see a
+        // pair (`fmap`, `sum`, `traverse` at `((,) x)`).
+        (Ty::App(f, a), Ty::Tuple(es)) | (Ty::Tuple(es), Ty::App(f, a)) if es.len() >= 2 => {
+            let (partial, last) = as_type_app(&Ty::Tuple(es.clone()))
+                .expect("a tuple of two or more components is an application");
+            let s1 = unify_go(f, &partial, fams, defer)?;
+            let s2 = unify_go(&a.apply_subst(&s1), &last.apply_subst(&s1), fams, defer)?;
+            Ok(s1.compose(&s2))
         }
 
         // Allow App(f, a) to unify with List(b) by treating [] as App(Con("[]"), ...)

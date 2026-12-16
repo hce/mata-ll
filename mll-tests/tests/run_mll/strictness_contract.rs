@@ -136,7 +136,6 @@ const PROBES: &[Probe] = &[
     probe("showsPrec_String", &["11", "\"s\"", "\"\""], &[Lazy, Strict, Strict]),
     probe("showsPrec_Bool", &["11", "true", "\"\""], &[Lazy, Strict, Strict]),
     probe("showsPrec_ByteString", &["11", "\"hi\"", "\"\""], &[Strict, Strict, Strict]),
-    probe("showsPrec_HashMap", &["11", "hashmap_empty", "\"\""], &[Strict, Strict, Strict]),
     probe("showsPrec_Integer", &["11", INTG, "\"\""], &[Strict, Strict, Strict]),
     // The precedence rule reads the precedence only where it could write
     // a parenthesis (a negative number, a constructor application): the
@@ -154,9 +153,6 @@ const PROBES: &[Probe] = &[
     // element type never resolved would, and that is an ambiguity the
     // checker reports). They stay in the runtime as last-resort fallbacks.
     probe("show_ByteString", &["\"s\""], &[Strict]),
-    // A map is a persistent-map HANDLE, not a raw keyed table — probe
-    // with the real shared empty, like the hm ops below.
-    probe("show_HashMap", &["hashmap_empty"], &[Strict]),
     probe("not", &["true"], &[Strict]),
     Probe {
         name: "error",

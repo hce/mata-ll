@@ -1,6 +1,5 @@
 module Control.Monad
     ( Functor(..), Monad(..), MonadFail(..)
-    , (<$)
     , mapM, mapM_, forM, forM_, sequence, sequence_
     , (=<<), (>=>), (<=<), forever, void
     , join, guard, when, unless

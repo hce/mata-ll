@@ -60,11 +60,11 @@ value built lazily inside `return` wants `` x `seq` return x `` (GHC's
 `scanl` also builds, one pending addition per element — wants a consumer
 that forces the elements in order (`sum`, `mapM_ print`) — but Lua turns
 it into a crash sooner rather than a slow completion. The Prelude's own folds do not leak: `length`, `sum`,
-`product`, `maximum` and `minimum` are strict left folds (the Foldable
-`foldl'` method), as in GHC, so they complete on lists of any length the
+`product`, `maximum` and `minimum` at a list are strict left folds (the
+list instance's `foldl'`), as in GHC, so they complete on lists of any length the
 heap can hold, and the traversals GHC runs without a deep stack
 (`mapM`, `elem`, `concat`, ...; see "Foldable and Traversable are
-narrower than GHC's") do so here too.
+GHC's classes") do so here too.
 
 The same fixed stack has a second face: a function that returns a
 suspended argument (`foldr (\x r -> if p x then True else r)`, a `>>`
@@ -658,18 +658,22 @@ the same ascending entry list, so insertion order and sharing between
 versions never show — and `(Ord k, Ord v) => Ord (Map k v)` — `compare`
 of the ascending entry lists (a proper prefix is smaller, the empty map
 smallest), with `<`, `<=`, `>`, `>=`, `max` and `min` the class defaults
-over it. `Data.Set`'s `Set` has the same two (it is a map to `True`, whose
-entries compare as its elements do). So maps and sets can be compared,
-sorted, searched for with `elem`, nested in lists, tuples, `Maybe` and
-other maps' values, and be fields of a type that derives `Eq`/`Ord`. Two
-deviations remain, both consequences of the representation rather than
-of the instances: `Map` and `Set` are aliases of the one primitive
-`HashMap` type, not distinct types (error messages name `HashMap k v`,
-and a `Set Int` compares with a `Map Int Bool` where GHC reports a type
-error); and a map or set is not itself a KEY type — `Set (Set Int)` and
-`Map (Map k v) w`, which containers accepts because its keys need only
-`Ord`, are rejected with `No instance for 'Hashable (HashMap …)'` (see
-the key types above). The six defaulted methods are base's defaults, so a
+over it. `Data.Set`'s `Set` has containers' two as well (`Eq a => Eq
+(Set a)`, `Ord a => Ord (Set a)`, over the ascending element lists). So
+maps and sets can be compared, sorted, searched for with `elem`, nested
+in lists, tuples, `Maybe` and other maps' values, and be fields of a
+type that derives `Eq`/`Ord`. Both also have containers' `Show`
+(`fromList [...]`), `Semigroup` and `Monoid` (the left-biased union) and
+`Foldable`, and a map `Functor` and `Traversable` (see "Classes and
+instances"). Two deviations remain, both consequences of the
+representation rather than of the instances: `Map` is an alias of the
+primitive `HashMap` type, not a distinct type (error messages name
+`HashMap k v`; a `Set` is a type of its own, a newtype over a map to
+`True` that costs nothing at run time); and a map or set is not itself a
+KEY type — `Set (Set Int)` and `Map (Map k v) w`, which containers
+accepts because its keys need only `Ord`, are rejected with `No instance
+for 'Hashable (Set Int)'` / `'Hashable (HashMap …)'` (see the key types
+above). The six defaulted methods are base's defaults, so a
 map holding a NaN value answers as under GHC: `compare nan nan` is `GT`
 both ways, `x < y` and `x >= y` ask `compare y x`, and `m < m` is `True`
 and `m >= m` is `False` for such a map `m`.
@@ -1538,19 +1542,23 @@ class `Hashable` are mata-ll's own.
 | Class | Instances |
 |---|---|
 | `Show` | `Int`, `Integer`, `Number`, `String`, `Bool`, `ByteString`, `()`, `Ordering`, `Maybe a`, `Either a b`, `[a]`, every tuple, and anything that derives it |
-| `Eq` | the same types, plus `IORef a` (reference identity, as GHC) and `HashMap k v` — `Data.Map`'s `Map` and `Data.Set`'s `Set` — with containers' context `(Eq k, Eq v)` |
-| `Ord` | the same types but `IORef` (see the previous section); `HashMap k v` (`Map`, `Set`) with containers' context `(Ord k, Ord v)`: `compare` of the ascending entry lists |
-| `Read` | `Int`, `Integer`, `Number`, `Bool`, `String` — GHC's grammar per type (see "`read` is GHC's lexer" below), no `Maybe`/list/tuple readers (there is no `deriving (Read)`) |
+| `Show` (library types) | `HashMap k v` — `Data.Map`'s `Map` — and `Data.Set`'s `Set a` and `Intersection a`: containers' `fromList [...]` of the ascending entries or elements, parenthesized as an application |
+| `Eq` | the same types, plus `IORef a` (reference identity, as GHC), `HashMap k v` (`Data.Map`'s `Map`) with containers' context `(Eq k, Eq v)` and `Data.Set`'s `Set a` with `Eq a` |
+| `Ord` | the same types but `IORef` (see the previous section); `HashMap k v` (`Map`) with containers' context `(Ord k, Ord v)` and `Set a` with `Ord a`: `compare` of the ascending entry or element lists |
+| `Read` | `Int`, `Integer`, `Number`, `Bool`, `String`, `Ordering`, `()` — GHC's grammar per type (see "`read` is GHC's lexer" below), no `Maybe`/`Either`/list/tuple/`Map`/`Set` readers (see "Classes and instances"; there is no `deriving (Read)`) |
 | `Enum` | `Int` (GHC.Enum's instance: `[x ..]` ends at `maxBound`, `[x, y ..]` at the bound in its direction, and a range that reaches a bound stops there — `eftInt` exits on equality before it increments, `efdtInt` against `y - delta`), `Integer`, `Number` (GHC's `Enum Double`: `fromEnum` truncates, the ranges are base's `numericEnumFrom` family), `Bool`, `Ordering`, `()`, and derived enumerations — every stepped range takes GHC.Enum's direction: upward iff the second element is not below the first, so `[x, x .. y]` is infinitely many `x` when `x <= y` and `[]` otherwise |
 | `Bounded` | `Int`, `Bool`, `Ordering`, `()`, tuples up to the 15-tuple, and derived enumerations and single-constructor products |
 | `Num` | `Int`, `Integer`, `Number` |
 | `Real` | `Int`, `Integer`, `Number` |
 | `Integral` | `Int`, `Integer` |
 | `Fractional` | `Number` |
-| `Semigroup`, `Monoid` | `String`, `[a]` — not `Ordering`, `()`, `Maybe a`, tuples or functions, which GHC has |
-| `Functor`, `Applicative`, `Monad` | `[]`, `Maybe`, `Either e`, `IO`, `ST s`, `LuaIO s` — not `(->) r` or `(,) a`, which GHC has |
+| `Semigroup` | `String`, `[a]`, `Ordering`, `()`, `Maybe a` (with `Semigroup a`), `Either a b`, `IO a` (with `Semigroup a`), tuples of two to five components (componentwise), `Map k v` and `Set a` (union; `Hashable` on the key where containers has `Ord`), `Intersection a` — not `a -> b`, which GHC has (see "Classes and instances") |
+| `Monoid` | the same types but `Either a b` and `Intersection a`, as in GHC (`Maybe a` needs only `Semigroup a`) |
+| `Functor` | `[]`, `Maybe`, `Either e`, `IO`, `ST s`, `LuaIO s`, the tuple constructors `(,) a` to `(,,,,,,) a b c d e f` (over the last component), `Map k` (with `Hashable k`) — not `(->) r`, which GHC has |
+| `Applicative`, `Monad` | `[]`, `Maybe`, `Either e`, `IO`, `ST s`, `LuaIO s`, and the writer instances of `(,) a`, `(,,) a b` and `(,,,) a b c` with `Monoid` on the leading components — not `(->) r`, which GHC has |
 | `MonadFail` | `[]`, `Maybe`, `IO`, `LuaIO s` |
-| `Foldable`, `Traversable` | `[]`, `Maybe`, `Either e` — not `(,) a`, which GHC has |
+| `Foldable` | `[]`, `Maybe`, `Either e`, `(,) a`, `Map k`, `Set` |
+| `Traversable` | `[]`, `Maybe`, `Either e`, `(,) a`, `Map k` (with `Hashable k`) |
 | `Hashable` (mata-ll) | `Int`, `Number`, `String`, `Bool`, `ByteString`, and tuples, lists and `Maybe` of them |
 
 `Floating`, `RealFrac` and `RealFloat` do not exist as classes:
@@ -1574,8 +1582,9 @@ add.
 
 ## `read` is GHC's lexer, over bytes
 
-`read` at `Int`, `Integer`, `Number`, `Bool` and `String` is GHC.Read
-over Text.Read.Lex, one reader shared by the five instances: optional
+`read` at `Int`, `Integer`, `Number`, `Bool`, `String`, `Ordering` and
+`()` is GHC.Read over Text.Read.Lex, one reader shared by the seven
+instances: optional
 surrounding white space; any number of matched parenthesis layers, each
 allowing white space inside; for a number GHC's `readNumber` — an
 optional `-` lexeme (never `+`), white space, then one number lexeme:
@@ -1588,7 +1597,9 @@ string literal at `String` with `lexLitChar`'s escape set (`\n`, `\t`,
 `\\`, `\"`, `\'`, `\a` `\b` `\f` `\r` `\v`, decimal `\NNN`,
 `\xHH`/`\XHH`, `\oOOO`/`\OOOO`, `\^@` .. `\^_`, the named ASCII
 escapes `\NUL` .. `\DEL` and `\SP` with `\SOH` winning over `\SO`,
-the empty escape `\&`, and string gaps). Anything else, and anything
+the empty escape `\&`, and string gaps); the identifiers `LT`, `EQ` and
+`GT` at `Ordering`; the two lexemes `(` and `)` at `()`, white space
+allowed between them. Anything else, and anything
 left over, is `Prelude.read: no parse`. A fraction or an exponent is no
 parse at `Int` and `Integer` (`read "1e3" :: Int` fails, as in GHC);
 `Int` narrows the exact integer like GHC's `fromInteger` (modulo 2^64
@@ -1597,7 +1608,7 @@ nearest double — the documented 2^53 window); `Number` is the correctly
 rounded double of the exact decimal, with GHC's placement rule for an
 exponent beyond the range (`1e400` is `Infinity`, `1e-400` is `0.0`,
 `-1e-400` is `-0.0`, a mantissa of zeros is zero whatever its
-exponent); `read (show x) == x` at every one of the five types.
+exponent); `read (show x) == x` at every one of the seven types.
 
 Two consequences of byte strings (see "Strings and ByteStrings"): a
 numeric escape above `\255` is no parse, because a byte string has no
@@ -1627,23 +1638,23 @@ default here). The minimal definitions are GHC's:
 | `Real` | nothing (no `toRational`: no `Rational`) | — |
 | `Enum` | `toEnum`, `fromEnum` | `succ`, `pred` and the four ranges through `Int` |
 | `Bounded` | `minBound`, `maxBound` | — |
-| `Functor` | `fmap` | `<$>` (a method here, see below) |
+| `Functor` | `fmap` | `x <$ m = fmap (const x) m`; `<$>` (a method here, see below) |
 | `Applicative` | `pure`, and `<*>` or `liftA2` | each through the other; `a1 *> a2 = (id <$ a1) <*> a2`, `(<*) = liftA2 const` |
 | `Monad` | `>>=` | `>>`, `return = pure` |
-| `Foldable` | `foldr` | `foldl`, `foldl'` (continuation folds over `foldr`) |
-| `Traversable` | `traverse` | — |
-| `Semigroup` | `<>` | — |
+| `Foldable` | `foldMap` or `foldr` | each through the other, and base's default for the other fifteen (see "Foldable and Traversable are GHC's classes") |
+| `Traversable` | `traverse` or `sequenceA` | each through the other (`traverse f = sequenceA . fmap f`, `sequenceA = traverse id`); `mapM = traverse`, `sequence = sequenceA` |
+| `Semigroup` | `<>` | `stimes` (repeated squaring; a multiplier below 1 is the error `stimes: positive multiplier expected`) |
 | `Monoid` | `mempty` or `mconcat` | `mempty = mconcat []`, `mappend = (<>)`, `mconcat = foldr mappend mempty` |
 | `MonadFail` | `fail` | — |
 | `Read` | `read` | — |
 
 Where GHC's minimal definition offers a method mata-ll does not have,
-only the other half exists: `Foldable` has no `foldMap` method (it is a
-Prelude function over `foldr`), so `foldr` is required where GHC takes
-`foldMap | foldr`; `Traversable` has no `sequenceA` method (a Prelude
-function over `traverse`), so `traverse` is required; `Read` has `read`
-alone where GHC has `readsPrec | readPrec`. `Semigroup` has no
-`sconcat`/`stimes`. A `{-# MINIMAL #-}` pragma in a source class is
+only the other half exists: `Semigroup` has no `sconcat` (it takes a
+`NonEmpty`, a type mata-ll does not have), so `<>` is required where GHC
+takes `(<>) | sconcat`; `Read` has `read` alone where GHC has `readsPrec
+| readPrec`; `Real` requires nothing (no `toRational`). The method sets,
+method by method, are the table `mllc/src/ghc_classes.tsv` (see "Classes
+and instances"). A `{-# MINIMAL #-}` pragma in a source class is
 not read (every pragma is dropped with a warning): a source class gets
 GHC's rule for a class without the pragma, every method that has no
 default is required, and a class whose methods default through each
@@ -1651,13 +1662,14 @@ other accepts an instance giving neither, silently, as GHC does.
 
 An instance that leaves a required method out is still accepted, as
 GHC accepts it, with the warning: a use of a method that has no default
-is a compile error here ("No instance for 'foldr' on type 'Tree'",
+is a compile error here ("No instance for 'fmap' on type 'Box'",
 naming the instance) where GHC compiles it and fails at run time — a
-use inside another default of the same instance counts (`foldl'`'s
-default calls `foldr`, so a `Foldable` instance without `foldr` is
-rejected whether or not the program folds); a
+use inside another default of the same instance counts (the defaults of
+`<$>` and `<$` call `fmap`, so a `Functor` instance without `fmap` is
+rejected whether or not the program maps); a
 mutual pair with neither half given (`negate`/`-`, `==`/`/=`,
-`show`/`showsPrec`, `<*>`/`liftA2`, …) recurses between the two
+`show`/`showsPrec`, `<*>`/`liftA2`, `foldMap`/`foldr`,
+`traverse`/`sequenceA`, …) recurses between the two
 defaults at the first use, under GHC and here alike (GHC's run
 exhausts its stack; a Lua run reports a stack overflow).
 
@@ -1680,6 +1692,72 @@ render as a string literal, and mata-ll's `String` is a primitive type
 (see "Strings and ByteStrings"). A record field and a list element are
 shown with `show` rather than `showsPrec 0`; the two coincide for every
 lawful instance.
+
+## Classes and instances
+
+A class the library defines under a GHC class's name has GHC's method
+set, GHC's defaults and GHC's minimal complete definition, and a type it
+defines under a GHC type's name has the instances base and containers
+give it — for everything mata-ll can express. Two tables generated from
+the installed GHC (`ghci :info`; base 4.22, containers 0.8) state this
+row by row, beside the export table of the next section and written by
+the same generator (`mll-tests/regenerate-ghc-tables.py`):
+`mllc/src/ghc_classes.tsv` (18 classes: every method, superclass and
+minimal definition) and `mllc/src/ghc_instances.tsv` (205 instances of
+those classes at the types mata-ll has). The test suite holds the
+compiler's class registry and the library's instances to them in both
+directions (`mll-tests/tests/run_mll/ghc_exports.rs`): a present method
+can be defined by an instance and used at its type, a minimal definition
+is complete without a warning and warned about when withheld, a present
+instance resolves under exactly its row's context, and an omitted one is
+absent.
+
+**Methods.** Of GHC's 82 methods of the 18 classes, 75 are methods here
+at GHC's type (`fromRational` at `Number -> a`, for want of `Rational`).
+The seven that are not:
+
+| Method | Reason |
+|---|---|
+| `Show`: `showList`. `Read`: `readsPrec`, `readList` | No `Char` type: a `String` is not a list of characters, and `ShowS`/`ReadS` over a list type's elements are built from the characters |
+| `Read`: `readPrec`, `readListPrec` | No type `ReadPrec` |
+| `Real`: `toRational` | No type `Rational` |
+| `Semigroup`: `sconcat` | No type `NonEmpty` |
+
+Four methods are mata-ll's own: `read` (the one method of `Read`; see
+"`read` is GHC's lexer, over bytes"), `<$>` of `Functor` (a plain
+function in GHC; a method here so that it dispatches like `fmap`, with
+the default `fmap`), and `list_traverse` of `Applicative` and
+`list_foldMap` of `Monoid`, the list instances of `traverse` and
+`foldMap` selected by the applicative and by the monoid (see "Foldable
+and Traversable are GHC's classes").
+
+**Instances.** 181 of the 205 exist, seven of them with `Hashable` on
+the key where containers has `Ord` or no context (`Semigroup` and
+`Monoid` of `Map k v` and `Set a`, `Semigroup (Intersection a)`,
+`Functor (Map k)`, `Traversable (Map k)`). The 24 that do not:
+
+| Instances | Reason |
+|---|---|
+| `Functor ((->) r)`, `Applicative ((->) r)`, `Monad ((->) r)`, `Semigroup (a -> b)`, `Monoid (a -> b)` | A function type has no class instances: a compiled function has a fixed number of parameters, and a method that returns a function by its instance would hide that number from its caller (see "Function-typed type variables"). Write the composition or the pointwise combination out |
+| `Read` of `Maybe a`, `Either a b`, `[a]`, the tuples, `Map k e`, `Set a` | `Read` has the one method `read`: without `readsPrec` the reader of a compound type cannot be built from its components' readers |
+
+A program that needs one of these gets "No instance for …" with a note
+that names GHC's instance and gives the reason of its row. (A class over
+type constructors at a function — `fmap (+ 1) f` — fails one step
+earlier, since a function type is not an application `f a` to unify
+with: "Cannot unify 'a b' with 'c -> c'", with the same note.)
+
+A tuple constructor may be written bare or partially applied where a
+type constructor is expected — `instance C ((,) a)`, `(,) a b` for `(a,
+b)` — up to the 15-tuple; a class over a container's element type meets
+a tuple as its constructor applied to all components but the last.
+
+`Data.Set`'s `Set` is a type of its own, as in containers (it used to be
+a synonym of `HashMap a Bool`, which would have folded over the `True`s),
+and `Data.Map`'s `Map` is the `HashMap` type itself: `HashMap k v` and
+`Map k v` are one type with one set of instances, containers'. So `show`
+of a `HashMap` is `fromList [(1,"a"),(2,"b")]` (it used to be `{1 ->
+"a", 2 -> "b"}`).
 
 ## The GHC-named library modules
 
@@ -1747,13 +1825,6 @@ Everything else is at GHC's type: `find`, `maximumBy`, `minimumBy`,
 `mapAndUnzipM` need only `Applicative`.
 
 **Where the definition is not GHC's, with the same results.**
-`Foldable` has three methods (`foldr`, `foldl`, `foldl'`) and
-`Traversable` one (`traverse`); the names GHC makes methods beyond those
-(`foldMap`, `fold`, `toList`, `null`, `length`, `elem`, `sum`, `maximum`,
-`foldr1`, ..., `sequenceA`, `mapM`, `sequence`, and `(<$)` of `Functor`)
-are functions over them with the class defaults' definitions: they can be
-imported and used as in GHC, but an instance cannot override them, and
-`import Data.Foldable (Foldable(foldMap))` finds no such member.
 `genericLength` accumulates from the left with every partial sum forced
 (GHC's right-nested sum, as its rewrite rules turn it at `Int` and
 `Integer`), which is the same number for every `Num` with a strict `+`.
@@ -1790,8 +1861,12 @@ exports `values`: it is `elems`). The Prelude has no export list and
 provides, beyond GHC's Prelude: `when`, `sort`, `sortBy` and `foldl'`
 without an import, `assert`, `try`/`catch`, the `read_Int` family, the
 `HashMap`, `STArray` and `IORef` primitives, `Number`, `Any`,
-`ExitValue`, and the instance functions the compiler dispatches to
-(`fmap_Maybe`, `enumFromTo_Int`, ...). A program's own definition of any
+`ExitValue`, `stimes` (the `Semigroup` method, which GHC exports from
+`Data.Semigroup` and `Data.List.NonEmpty` only), the monoids the
+`Foldable` defaults fold in (`FoldEndo`, `FoldMax`, `FoldMin`, `FoldSum`,
+`FoldProduct`, `FoldAny`, `FoldAll` and their accessors), and the
+instance functions the compiler dispatches to (`fmap_Maybe`,
+`enumFromTo_Int`, ...). A program's own definition of any
 of these names wins over the Prelude's, under the rule for every Prelude
 name (see "Every module has its own scope"): a definition at another type
 is the program's own function; a copy of a Prelude function at the same
@@ -1875,20 +1950,41 @@ or `MonadPlus` class, so `mzero`, `mplus`, `msum` and `mfilter` are
 absent and `guard` is fixed at the list instance (`Bool -> [()]`). For
 the Maybe spelling write `if c then Just () else Nothing`.
 
-## Foldable and Traversable are narrower than GHC's
+## Foldable and Traversable are GHC's classes
 
-`Foldable` (methods `foldr`/`foldl`/`foldl'`) and `Traversable` (method
-`traverse`) exist with instances for `[]`, `Maybe` and `Either`, and
-user types can declare their own instances. `Either e` also carries
-base's Functor, Applicative and Monad instances (`Left` short-circuits),
-so do-notation and `mapM`/`traverse` work over it as under GHC. `length`, `null`, `elem`,
-`sum`, `product`, `maximum`, `minimum`, `foldMap` and `sequenceA` are
-generic over them, as in GHC. The differences:
+`Foldable` has GHC's seventeen methods (`fold`, `foldMap`, `foldMap'`,
+`foldr`, `foldr'`, `foldl`, `foldl'`, `foldr1`, `foldl1`, `toList`,
+`null`, `length`, `elem`, `maximum`, `minimum`, `sum`, `product`), GHC's
+minimal definition `foldMap | foldr` and base's default for each;
+`Traversable` has GHC's four (`traverse`, `sequenceA`, `mapM`,
+`sequence`; minimal `traverse | sequenceA`); `Functor` has `fmap` and
+`<$`. An instance may define any of them, and one that gives `foldMap`
+alone, `foldr` alone or `sequenceA` alone is complete. Each default
+calls the method base's default calls — `sum`, `product`, `maximum` and
+`minimum` the instance's `foldMap'`, `elem` and `fold` its `foldMap`,
+`length` its `foldl'`, `toList` and `null` its `foldr` — so an instance
+that defines one method changes exactly the methods it changes under
+GHC. The instances are base's and containers': `[]`, `Maybe`, `Either
+e`, the pair `(,) a` (a container of its second component: `length (x,
+y)` is 1, `fmap (+ 1) ("a", 2)` is `("a", 3)`), `Data.Map`'s `Map k`
+(over the values, in ascending key order) and, for `Foldable`,
+`Data.Set`'s `Set` (over the elements, ascending). `Either e` also
+carries base's Functor, Applicative and Monad instances (`Left`
+short-circuits), so do-notation and `mapM`/`traverse` work over it as
+under GHC. What remains different:
 
-- **No tuple instances.** GHC's `Foldable ((,) a)` (where
-  `length (x, y) == 1`) does not exist: mata-ll has no
-  partially-applied tuple constructor. Fold over tuple components
-  explicitly.
+- **`Functor (Map k)` and `Traversable (Map k)` need `Hashable k`**,
+  where containers' instances have no context: they rebuild the map,
+  which needs the key type's encoder (see "The GHC-named library
+  modules"). `Foldable (Map k)` only reads and has none.
+- **The monoids the defaults fold in are the Prelude's own.** base's
+  defaults go through `Endo`, `Dual`, `Max`, `Min`, `Sum`, `Product`,
+  `Any`, `All` and `First` of `Data.Monoid`/`Data.Semigroup`, modules
+  mata-ll does not have; the Prelude defines them as `FoldEndo`,
+  `FoldMax`, `FoldMin`, `FoldSum`, `FoldProduct`, `FoldAny`, `FoldAll`
+  (and `Data.Foldable` its `First`) with base's instances. A `foldMap`
+  an instance writes is called at these types exactly where base calls
+  it at its own; the names are taken by the Prelude.
 - **`sum`/`product` are `(Foldable t, Num a) => t a -> a`,** as in GHC
   (they used to be fixed at `Int` before the numeric classes
   were added).
@@ -1914,44 +2010,61 @@ generic over them, as in GHC. The differences:
   `Applicative` method, `list_traverse` (GHC's `foldr`/`liftA2`
   definition by default; an accumulating loop at IO, LuaIO, ST, Maybe
   and Either, where the two coincide), so a user applicative keeps GHC's
-  definition and its laziness. The name is taken by the Prelude.
+  definition and its laziness. The list `foldMap` dispatches on its
+  monoid the same way, through an extra `Monoid` method, `list_foldMap`
+  (`mconcat` of the mapped list by default — base's right-nested
+  combination through the instance's own `mconcat`; one walk of the
+  list, stopping at the deciding element, at the Bool monoids
+  `any`/`all`/`or`/`and` fold in and at the First monoid of `find`), so
+  those five at a list are a loop over the list with no intermediate
+  list, and a user monoid keeps the default. Both names are taken by the
+  Prelude. `Maybe` and `Either e` define every `Foldable` method that
+  has a shorter form at a one-element structure directly (each equation
+  is what its class default computes there).
 - **A fold over `Either` needs the `Left` type determined.**
   `length (Right 1)` is an ambiguity error (monomorphization must pin
   the instance's type); annotate:
   `length (Right 1 :: Either String Int)`. GHC accepts the
   ambiguous form.
-- **`maximum`/`minimum` are GHC's `foldl1' max` / `foldl1' min`** over
-  the structure's elements: the Ord instance's own `max`/`min`, called as
-  `max acc x`, so a tie yields the last of equal maxima and the first of
-  equal minima (`max x y = if x <= y then y else x`), an instance's own
-  `max`/`min` are honoured, and at `Number` a NaN decides by position
-  (`maximum [nan, 1.0]` is `NaN`, `maximum [1.0, nan]` is `1.0`) and
-  `maximum [0.0, -0.0]` is `-0.0`, as under GHC. The empty-structure
-  error is `maximum: empty structure` / `minimum: empty structure` for
-  EVERY Foldable, lists included: GHC's `Foldable []` instance routes to
-  `GHC.List.maximum`, whose message is `Prelude.maximum: empty list`,
-  while mata-ll's `maximum` is one Foldable-generic function and cannot
-  word the message per instance. Only a `catch` handler that inspects
-  the text sees the difference.
-- **`foldl'` is a `Foldable` method in the Prelude**, as in GHC (base
-  4.20 and later export it from the Prelude); `Data.List` and
-  `Data.Foldable` re-export it.
-- **`toList` is only in `Data.Foldable`**, matching GHC's Prelude
-  (which does not export it either), so a program's own `toList` meets
-  no Prelude name. `Data.Foldable` and `Data.Traversable` export GHC's
-  modules in full but for `asum` and `msum` (see "The GHC-named library
-  modules"): `fold`, `foldMap'`, `foldr'`, `foldlM`, `foldrM`,
-  `traverse_`, `for_`, `sequenceA_`, `maximumBy`, `minimumBy`, `find`;
-  `for`, `forM`, `mapAccumL`, `mapAccumR`, `mapAccumM`, `forAccumM`,
-  `fmapDefault`, `foldMapDefault`.
-- **`Semigroup` and `Monoid` have `String` and `[a]` instances.**
-  `(<>)`, `mappend`, `mempty` and `mconcat` work at both (`[1, 2] <>
-  [3]` is `[1,2,3]`); the classes and the two instances are ordinary
-  declarations in `lib/Prelude.mll`. An undetermined `mempty` is a
-  compile-time ambiguity error, as in GHC (see the next point). The
-  `String` instance's append is the Lua string-concatenation primitive,
-  because a mata-ll `String` is opaque and has no `(++)`; the list
-  instance uses `(++)`.
+- **`maximum`/`minimum` are per instance, as in GHC.** At a list they
+  are GHC.List's `foldl1' max` / `foldl1' min`: the Ord instance's own
+  `max`/`min`, called as `max acc x`, so a tie yields the last of equal
+  maxima and the first of equal minima (`max x y = if x <= y then y else
+  x`), an instance's own `max`/`min` are honoured, and at `Number` a NaN
+  decides by position (`maximum [nan, 1.0]` is `NaN`, `maximum [1.0,
+  nan]` is `1.0`) and `maximum [0.0, -0.0]` is `-0.0`; the empty list is
+  the error `Prelude.maximum: empty list`. The class default (every
+  instance that does not define its own: `Maybe`, `Either e`, the pair,
+  a user type) is base's fold in the `Max`/`Min` monoids, which compare
+  with `>=`/`<=` and keep the FIRST of equal elements; its error is
+  `maximum: empty structure`. `Map k` and `Set` have containers' own
+  (`Data.Foldable.maximum (for Data.Map): empty map`, `Set.findMax:
+  empty set has no maximal element`).
+- **`foldl'` is in the Prelude**, as in GHC (base 4.20 and later export
+  it from the Prelude); `Data.List` and `Data.Foldable` re-export it.
+- **`toList`, `fold`, `foldMap'` and `foldr'` are only in
+  `Data.Foldable`**, matching GHC's Prelude (which exports the class
+  without these four methods), so a program's own `toList` meets no
+  Prelude name, and a use without the import is "Unbound variable" with
+  a note naming the module. `Data.Foldable` and `Data.Traversable`
+  export GHC's modules in full but for `asum` and `msum` (see "The
+  GHC-named library modules"): the class with all its methods,
+  `foldlM`, `foldrM`, `traverse_`, `for_`, `sequenceA_`, `maximumBy`,
+  `minimumBy`, `find`; `for`, `forM`, `mapAccumL`, `mapAccumR`,
+  `mapAccumM`, `forAccumM`, `fmapDefault`, `foldMapDefault`.
+- **`Semigroup` and `Monoid` have base's instances** for the types
+  mata-ll has (see "The Prelude instance table" and "Classes and
+  instances"): `(<>)`, `mappend`, `mempty`, `mconcat` and `stimes` work
+  at `String`, lists, `Ordering`, `()`, `Maybe`, `Either`, `IO`, tuples
+  of two to five components, `Map` and `Set`; the classes and the
+  instances are ordinary declarations in the library. An undetermined
+  `mempty` is a compile-time ambiguity error, as in GHC (see the next
+  point). The `String` instance's append is the Lua string-concatenation
+  primitive, because a mata-ll `String` is opaque and has no `(++)`; the
+  list instance uses `(++)`. `stimes` at `stimes 0` and at a negative
+  multiplier is base's per instance (`stimes 0 "ab"` is `""`, `stimes 0`
+  at a type with only the default is the error `stimes: positive
+  multiplier expected`).
 - **Class methods carry their class constraint, including
   return-position-only methods.** A user class `class Default a where
   def :: a` behaves like GHC's: using `def` where nothing determines `a`

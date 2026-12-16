@@ -2400,9 +2400,62 @@ impl Checker {
         // Register the Functor instance at `T p…`: the mapped parameter is
         // not in the head, and what the head's own parameters must provide
         // is inferred from the constructors the fields map through.
+        // `x <$ m = fmap (\_ -> x) m` — the class default for `<$` (base's
+        // `fmap . const`), generated as the derived instance's own method
+        // like `/=` beside a derived `==`: GHC's derived Functor defines
+        // `<$` too, with the same meaning.
+        let replace_mangled = minted("<$", type_name);
+        let const_ty = Ty::arrow(b_ty.clone(), Ty::Var(a_tv.clone()));
+        let replace_in = Ty::app(head_type.clone(), b_ty.clone());
+        let replace_out = Ty::app(head_type.clone(), Ty::Var(a_tv.clone()));
+        let replace_ty = Ty::fun(&[Ty::Var(a_tv.clone()), replace_in.clone()], replace_out.clone());
+        let fmap_at = Ty::fun(&[const_ty.clone(), replace_in.clone()], replace_out.clone());
+        let replace_body = TExpr::new(
+            TExprKind::App(
+                Box::new(TExpr::new(
+                    TExprKind::App(
+                        Box::new(TExpr::new(TExprKind::Var(mangled.clone()), fmap_at)),
+                        Box::new(TExpr::new(
+                            TExprKind::Lambda {
+                                params: vec![("_u".to_string(), b_ty.clone())],
+                                body: Box::new(TExpr::new(
+                                    TExprKind::Var("_x".into()),
+                                    Ty::Var(a_tv.clone()),
+                                )),
+                            },
+                            const_ty,
+                        )),
+                    ),
+                    Ty::arrow(replace_in.clone(), replace_out.clone()),
+                )),
+                Box::new(TExpr::new(TExprKind::Var("_m".into()), replace_in.clone())),
+            ),
+            replace_out,
+        );
+        let replace_fn = TFunction {
+            name: replace_mangled.clone(),
+            ty: replace_ty,
+            clauses: vec![TClause {
+                span: None,
+                patterns: vec![
+                    TPattern::Var("_x".into(), Ty::Var(a_tv.clone())),
+                    TPattern::Var("_m".into(), replace_in),
+                ],
+                guards: vec![],
+                body: Some(replace_body),
+                where_binds: vec![],
+            }],
+            specialized: false,
+            spec_origin: None,
+            dict_params: vec![],
+            derived_strict: false,
+        };
+        self.generated_names.insert(replace_mangled.clone(), "<$".to_string());
+
         let mut method_fns = HashMap::new();
         method_fns.insert("fmap".to_string(), mangled.clone());
         method_fns.insert("<$>".to_string(), mangled.clone());
+        method_fns.insert("<$".to_string(), replace_mangled);
         self.register_derived_instance("Functor".to_string(), head_type, method_fns, type_name, demands);
 
         vec![TFunction {
@@ -2413,7 +2466,7 @@ impl Checker {
             spec_origin: None,
             dict_params: vec![],
             derived_strict: false,
-        }]
+        }, replace_fn]
     }
 
     // --- Generic deriving ---

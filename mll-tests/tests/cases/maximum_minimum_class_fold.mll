@@ -7,10 +7,10 @@
 -- a `<=`-only instance, Maybe and Either as the Foldable, lexicographic
 -- ties on tuples and strings, a 10^5-element list (a strict fold, no stack
 -- growth), the empty-structure error through `catch` (on a Maybe and an
--- Either: GHC's list instance says "Prelude.maximum: empty list" instead,
--- a message mata-ll's Foldable-generic definition cannot give per instance;
--- see HASKDIFF), and the same folds inside a dictionary-passing body (an
--- existential's hidden Ord).
+-- Either, the class default's text; the list instance's is GHC.List's
+-- "Prelude.maximum: empty list", pinned in foldable_class_methods), and
+-- the same folds inside a dictionary-passing body (an existential's
+-- hidden Ord).
 -- Before, the folds were hand-written `>`/`<` tests: `maximum [P 1 "a", P 1
 -- "b"]` printed `P 1 "a"`, `maximum [M 1, M 2]` ignored the instance's
 -- `max`, and `minimum [1.0, nan, 2.0]` printed `1.0` where GHC prints `2.0`.

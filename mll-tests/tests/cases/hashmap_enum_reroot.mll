@@ -14,27 +14,27 @@ main = do
         -- m3's value for key 2 is a thunk that reads m2: forcing it during
         -- an enumeration of m3 reroots the family from m3 to m2.
         m3 = hmInsert 2 [hmSize m2] m1
-    assert (show m3 == "{1 -> [0], 2 -> [3]}") ("show m3: " <> show m3)
+    assert (show m3 == "fromList [(1,[0]),(2,[3])]") ("show m3: " <> show m3)
     assert (hmSize m3 == 2) "m3 size"
     assert (hmKeys m3 == [1, 2]) "m3 keys"
     assert (show (hmToList m3) == "[(1,[0]),(2,[3])]") "m3 toList"
     -- Read the other version afterwards, then show m3 again (the family is
     -- now rooted at m2; show reroots back and snapshots).
     assert (hmSize m2 == 3) "m2 size"
-    assert (show m3 == "{1 -> [0], 2 -> [3]}") "show m3 after m2 read"
-    assert (show m2 == "{1 -> [0], 2 -> [0], 3 -> [0]}") "show m2"
+    assert (show m3 == "fromList [(1,[0]),(2,[3])]") "show m3 after m2 read"
+    assert (show m2 == "fromList [(1,[0]),(2,[0]),(3,[0])]") "show m2"
     -- Structural-key family, same shape.
     let s1 = hmFromList [((1, "a"), [0 :: Int]), ((2, "b"), [0])] :: HashMap (Int, String) [Int]
         s2 = hmInsert (3, "c") [0] s1
         s3 = hmInsert (2, "b") [hmSize s2] s1
-    assert (show s3 == "{(1,\"a\") -> [0], (2,\"b\") -> [3]}") ("show s3: " <> show s3)
+    assert (show s3 == "fromList [((1,\"a\"),[0]),((2,\"b\"),[3])]") ("show s3: " <> show s3)
     assert (hmSize s3 == 2) "s3 size"
     -- Both values of one version forcing DIFFERENT versions.
     let f1 = hmFromList [(10, 0 :: Int)] :: HashMap Int Int
         f2 = hmInsert 11 0 f1
         f3 = hmInsert 12 0 f2
         f4 = hmFromList [(20, hmSize f2), (21, hmSize f3), (22, hmSize f1)] :: HashMap Int Int
-    assert (show f4 == "{20 -> 2, 21 -> 3, 22 -> 1}") ("show f4: " <> show f4)
+    assert (show f4 == "fromList [(20,2),(21,3),(22,1)]") ("show f4: " <> show f4)
     -- A READ whose key reads another version (H1): encoding a structural
     -- key forces its components, and the force reroots the store, so the
     -- reader must encode before it fetches the store. Both directions, the

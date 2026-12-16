@@ -1358,10 +1358,12 @@ argument. Pinned, position by position against GHC, in
   'Ord E'"). `Diagnostic::hint` holds no per-class claim about which
   shapes have instances — the fixed Ord note it once had ("no Ord
   instance for tuples, lists, or Maybe") outlived the structural Ord it
-  denied. `Eq`/`Ord` of the map type are not builtin registrations but
-  two `instance (…) => … (HashMap k v)` declarations in Prelude.mll
-  over `hmSize`/`hmToList` (containers' definitions; the enumerator is
-  the ascending entry list), so resolution, specialization, dictionary
+  denied. `Eq`/`Ord` of the map type — and its `Show`, `Semigroup`,
+  `Monoid`, `Functor`, `Foldable` and `Traversable` — are not builtin
+  registrations but `instance (…) => … (HashMap k v)` declarations in
+  Prelude.mll over `hmSize`/`hmToList`/`hmValues` (containers'
+  definitions; the enumerator is the ascending entry list; the runtime's
+  type-erased `show_HashMap` is gone), so resolution, specialization, dictionary
   composition and these notes treat them like any instance with a
   context; inside their dictionary form the key type is a variable and
   `hmToList` is the handle-dispatched enumerator (`hm_op_use`, below).
@@ -3062,6 +3064,125 @@ apart is done entirely in `modules.rs`, before the merge
   add a function GHC's module has: write it in the module, add it to the
   export list, and change its row from `omitted:…` to `present` — the
   audit fails until all three agree.
+- **What a GHC-named class and type have (`ghc_classes.tsv`,
+  `ghc_instances.tsv`).** Two more tables, written by the same generator
+  (`mll-tests/regenerate-ghc-tables.py`, from `ghci :info`; `--check`
+  exits 1 when a table would change) and read through
+  `ghc_exports::class_rows` / `instance_rows`: every method, superclass
+  and minimal definition of the classes mata-ll has under a GHC class's
+  name, and every instance GHC gives those classes at the types mata-ll
+  has. What GHC says is generated; the status column (`present`,
+  `present:<why>` with the mata-ll type or context, `omitted:<reason>`,
+  `extra:<why>` for a method only mata-ll has) is written by hand and
+  carried over by a regeneration. The audit (second half of
+  `run_mll/ghc_exports.rs`) reads the compiler's own class registry
+  (`ghc_exports::library_class`: a fresh checker's `class_info` for a
+  builtin class, the parsed Prelude for a source class) and holds it to
+  the class table — method set, superclasses, each present method
+  definable in an instance and usable at its type, each minimal
+  definition complete without a warning and warned about when withheld —
+  and compiles one function per instance row that needs the instance
+  under exactly the row's context (an omitted row must be rejected for
+  want of the instance). `Checker::notes_for` asks
+  `ghc_exports::instance_omission_note` for a `NoInstance` diagnostic, so
+  an instance GHC has and mata-ll omits says why. To add a method: give
+  the class the method and its default (`register_builtin_class` /
+  `register_builtin_default` in `typechecker/prelude.rs`, or the source
+  class in `lib/Prelude.mll`) and set its row to `present`; to add an
+  instance: declare it in the library and set its row.
+- **The Foldable and Traversable classes are GHC's
+  (`typechecker/prelude.rs`).** The seventeen Foldable methods and the
+  four Traversable ones are registered with base's defaults as source
+  text, each over the method base's default calls; `foldMap` and `foldr`
+  (and `traverse`/`sequenceA`) default through each other, which is what
+  makes either a complete definition (`check_instance` warns when an
+  instance gives neither). The monoids base's defaults fold in are
+  Prelude newtypes (`FoldEndo`, `FoldMax`, `FoldMin`, `FoldSum`,
+  `FoldProduct`, `FoldAny`, `FoldAll`) — erased by `newtype_erase`, and
+  their constructor functions dropped by `dce` when no kept function
+  names one first-class (`TModule::dropped_newtypes`: still a newtype
+  constructor to codegen, but no function is emitted). The built-in
+  instances keep direct definitions, so that making a function a method
+  costs a list or Maybe program nothing: the list instance in
+  `lib/Prelude.mll` defines every method directly (GHC.List's
+  definitions: no list view of the list is built first, as the former
+  Foldable-generic functions built one), and `Maybe` and `Either e`
+  define each method at their one element with the equation its default
+  computes there. The Foldable-generic functions that are NOT methods
+  (`any`, `all`, `or`, `and`, `find`) are base's definitions over the
+  structure's `foldMap`, so a user instance drives them; at a list they
+  reach a direct loop through ONE mechanism, class dispatch on the
+  monoid: `Monoid` has the extra method `list_foldMap :: (b -> a) -> [b]
+  -> a` (the twin of `Applicative`'s `list_traverse`), the list
+  instance's `foldMap` is `list_foldMap`, its default is `mconcat (map f
+  xs)`, and the Bool monoids and First define it as an early-stopping
+  walk. Specialization resolves `foldMap` at `[]` and then `list_foldMap`
+  at the monoid, so `any p xs` is a loop calling `p`; in the dictionary
+  world the same two reads go through the two dictionaries. `fuse.rs`
+  recognizes `foldl'`, `sum` and `length` as consumers only at a
+  list-typed argument, since another instance's `sum` may be its own.
+- **Dead-code elimination is scope-aware (`dce.rs`).** The reachability
+  walk carries the stack of local binders in scope (`Scope`: pattern
+  variables, lambda parameters, `let`/`where` names) and reads a `Var`,
+  an operator or an `OpFunc` spelled like one of them as that local. It
+  used to read every name as a top-level reference, so a clause that
+  bound `all` in a pattern kept the Prelude's `all` — a generic copy
+  nothing calls — and everything that copy references in the output. A
+  binder form the walk does not model (the variables of a pattern
+  binding in a `let`) leaves the name unbound for the walk, which only
+  over-collects.
+- **A method with a context of its own at a decided instance
+  (`mono.rs`, `method_use` / `open_own_constraints`).** `elem`, `sum`,
+  `maximum`, `foldMap`, `traverse`, `mapM`, `stimes` carry a constraint
+  beyond the class's (`Eq a`, `Num a`, `Monoid m`, `Applicative f`,
+  `Integral b`). When the class variable is decided (a list) but the
+  method's own constrained variable is not — `elem x xs` at a list of an
+  existential's hidden type, `traverse g xs` in a body polymorphic in
+  its applicative — a specialized copy of the instance's implementation
+  would have nothing to dispatch `==` or `liftA2` on. Such a use goes
+  through the instance's dictionary, whose entry takes the method's own
+  dictionaries as leading arguments (`dict_method_use`), or is deferred
+  to the dictionary rewrite of the enclosing body. Three neighbours of
+  the same rule: `constraints_need_evidence` (a constrained variable
+  bound to a type that still has variables is live only if its instance
+  needs evidence — `Monoid (FoldEndo b)` and `Monoid [a]` do not, so a
+  default that folds in such a monoid is specialized, not passed a
+  dictionary); `decide_dict` / `build_concrete_dict` (a dictionary at a
+  type with variables whose head's instance asks nothing of its
+  arguments is the static one, with its entries resolved at the arrow
+  shape of that type — the generic copy of an endomorphism monoid's
+  `<>` composed two-parameter functions as one-parameter ones); and the
+  dictionary form of an instance method keeps two name tables, one for
+  the instance head's variables and one for the method signature's, since
+  the two may be spelled alike (`instance (Semigroup a, Semigroup b) =>
+  Semigroup (a, b)` under `stimes :: Integral b => b -> a -> a`).
+- **A tuple is its constructor applied to its components.** `(,)`,
+  `(,,)`, … are type constructors (`Ty::tuple_con`, kinds registered in
+  `init_kinds` up to the 15-tuple; the parser reads the bare form in
+  type position). `unify` meets `f a` with `(x, y)` as `f := (,) x`, `a
+  := y`; `InstHead::of` gives the constructor, bare or partially
+  applied, the head of the tuple type; `collect_subst_with` in mono
+  binds the same way. That is the type at which `Functor ((,) a)` and
+  its kin are declared in the Prelude and found. Likewise `instance C
+  (IO a)` (base's `Semigroup`/`Monoid` of an action): `Ty::IO` is
+  looked up at the head `IO` in `solve.rs` when the registered instance
+  is at the applied type.
+- **Names the compiler defines that GHC's Prelude does not export
+  (`PreludeScope::homed`).** `toList`, `fold`, `foldMap'` and `foldr'`
+  are methods of the builtin Foldable class, which lives in the
+  Prelude's environment; GHC exports them from Data.Foldable only.
+  `ghc_exports::method_home` derives the home module from the export
+  table (a method a non-Prelude module exports and the Prelude rows do
+  not), `prelude_scope` records it, and `modules.rs` leaves such a name
+  out of what any `import Prelude` form brings: it is in scope in its
+  home module and wherever an import brings it. A bare use elsewhere is
+  "Unbound variable" with a note naming the module (`not_in_prelude`).
+- **`TypeEnv` shares its entries.** A scope is a copy of its enclosing
+  environment; names and entries are `Rc`, so the copy costs a table of
+  pointers rather than a clone of every Prelude scheme (the Prelude grew
+  by the instance declarations above, and the copy was the checker's
+  largest single cost). `apply_subst` and `refined` rewrite only the
+  entries the reverse indexes or the skolem test reach.
 - **Binding happens once, in the resolver.** `Rename` rewrites the module's
   own declarations: declared names become canonical, and every reference not
   shadowed by a local binder is replaced by the canonical name of the entity

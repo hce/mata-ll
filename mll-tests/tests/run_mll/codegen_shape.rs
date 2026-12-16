@@ -1231,7 +1231,7 @@ fn prelude_is_emitted_on_demand() {
     let trivial = compile("main :: IO ()\nmain = putStrLn \"hi\"\n", Path::new("."), &[])
         .expect("trivial should compile")
         .lua_code;
-    assert!(!trivial.contains("show_HashMap"), "unused hashmap show must be shaken out");
+    assert!(!trivial.contains("hashmap_toList"), "the unused hashmap enumeration (a map's Show reads it) must be shaken out");
     assert!(!trivial.contains("__mll_st_new"), "unused ST-array runtime must be shaken out");
     assert!(!trivial.contains("hashmap_insert"), "unused hashmap runtime must be shaken out");
 
@@ -1247,6 +1247,46 @@ fn prelude_is_emitted_on_demand() {
     assert!(trivial.len() < uses_list_show.len(),
         "on-demand prelude should track usage, not emit the whole runtime \
          (trivial {} bytes vs list-show {} bytes)", trivial.len(), uses_list_show.len());
+}
+
+/// A local binder named like a Prelude function is the local: it keeps no
+/// Prelude function in the output. The reachability walk used to read
+/// every `Var` as a top-level reference, so `firstTwo all@(x : y : _)`
+/// emitted the Prelude's `all` — a generic copy nothing calls, with
+/// everything that copy references. Each binding form, against the same
+/// program with the binder spelled as no function is: the same number of
+/// emitted functions.
+#[test]
+fn a_local_binder_keeps_no_prelude_function_alive() {
+    let fn_count = |src: &str| -> usize {
+        compile(src, Path::new("."), &[])
+            .unwrap_or_else(|e| panic!("should compile:\n{e}\n{src}"))
+            .lua_code
+            .matches("= function").count()
+    };
+    let programs: [(&str, &str); 6] = [
+        ("an as-pattern", "f :: [Int] -> ([Int], [Int])\nf NAME@(x : y : _) = (NAME, [x, y])\nf xs = (xs, xs)\n\nmain :: IO ()\nmain = print (f [1, 2, 3])\n"),
+        ("a lambda parameter", "f :: [Int] -> [Int]\nf xs = map (\\NAME -> NAME + 1) xs\n\nmain :: IO ()\nmain = print (f [1, 2, 3])\n"),
+        ("a let binding", "f :: Int -> Int\nf n = let NAME = n * 2 in NAME + 1\n\nmain :: IO ()\nmain = print (f 3)\n"),
+        ("a where binding", "f :: Int -> Int\nf n = NAME + n\n  where\n    NAME = n * 2\n\nmain :: IO ()\nmain = print (f 3)\n"),
+        ("a case alternative", "f :: [Int] -> Int\nf xs = case xs of\n    (NAME : _) -> NAME\n    [] -> 0\n\nmain :: IO ()\nmain = print (f [1, 2, 3])\n"),
+        ("a local function", "f :: [Int] -> [Int]\nf xs = map NAME xs\n  where\n    NAME x = x + 1\n\nmain :: IO ()\nmain = print (f [1, 2, 3])\n"),
+    ];
+    for (what, template) in programs {
+        let plain = fn_count(&template.replace("NAME", "localName"));
+        for prelude_name in ["all", "any", "elem", "sum", "concatMap", "mapM_", "maximum"] {
+            let shadowing = fn_count(&template.replace("NAME", prelude_name));
+            assert_eq!(shadowing, plain,
+                "{what} named '{prelude_name}' emits {shadowing} functions, the same program with \
+                 another name {plain}: the local keeps the Prelude's '{prelude_name}' alive");
+        }
+    }
+    // The scope ends where the binder's does: a use of the function
+    // outside it is a use (the run of this shape is
+    // cases/local_binder_named_like_prelude_function.mll).
+    let both = fn_count("f :: [Int] -> Int\nf xs = (let sum = 3 in sum * 2) + sum xs\n\nmain :: IO ()\nmain = print (f [1, 2, 3])\n");
+    let only_local = fn_count("f :: [Int] -> Int\nf xs = (let sum = 3 in sum * 2) + 6\n\nmain :: IO ()\nmain = print (f [1, 2, 3])\n");
+    assert!(both > only_local, "the Prelude's 'sum' is used after the local's scope ({both} vs {only_local} functions)");
 }
 
 #[test]

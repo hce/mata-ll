@@ -21,8 +21,19 @@
 //!     export — a mata-ll extra under a GHC module name is a deviation
 //!     and belongs in a mata-ll-named module.
 
+//!
+//! The class audit and the instance audit (the second half of this file)
+//! do the same for `ghc_classes.tsv` and `ghc_instances.tsv`: a class the
+//! library defines under a GHC class's name has GHC's methods,
+//! superclasses and minimal complete definition, and a type it defines
+//! under a GHC type's name has the instances GHC gives it — each row
+//! `present`, or omitted for a stated reason, and checked either way.
+
 use super::*;
-use mllc::ghc_exports::{library_export_names, reason_text, rows, Kind, Row, Status};
+use mllc::ghc_exports::{
+    class_rows, instance_omission_note, instance_rows, library_class, library_export_names,
+    method_home, reason_text, rows, ClassRow, ClassRowKind, InstanceRow, Kind, Row, Status,
+};
 
 fn module_rows(module: &str) -> Vec<Row> {
     let rs: Vec<Row> = rows().into_iter().filter(|r| r.module == module).collect();
@@ -199,6 +210,28 @@ fn a_ghc_named_module_exports_nothing_ghc_does_not() {
     }
 }
 
+/// A program that imports a library module gets no warning about the
+/// module's own text. (An export list that named `(<$)` beside
+/// `Functor(..)` began to warn in every importer when `<$` became a
+/// method of the class: an entity can move under a `C(..)` item, and the
+/// list must lose its own mention then.)
+#[test]
+fn a_library_module_compiles_without_warnings() {
+    with_compiler_stack(|| {
+        for module in ["Data.List", "Data.Maybe", "Data.Foldable", "Data.Traversable",
+                       "Control.Monad", "Data.IORef", "Data.Map", "Data.Set"] {
+            let source = format!("import qualified {module} as Q\n\nmain :: IO ()\nmain = pure ()\n");
+            match compile(&source, Path::new("."), &[Path::new("../lib")]) {
+                Ok(r) => {
+                    let ws: Vec<String> = r.warnings.iter().map(|w| format!("{w}")).collect();
+                    assert!(ws.is_empty(), "importing {module} warns: {ws:#?}");
+                }
+                Err(e) => panic!("importing {module} fails:\n{e}"),
+            }
+        }
+    });
+}
+
 /// The table covers the nine modules and nothing is marked without a
 /// reason the compiler can word.
 #[test]
@@ -247,4 +280,449 @@ fn an_import_of_an_omitted_ghc_export_says_why() {
         "import Data.List hiding (inits1)\n\nmain :: IO ()\nmain = pure ()\n",
         Path::new("."), &[Path::new("../lib")]);
     assert!(hidden.is_ok(), "hiding a name the module lacks is a warning");
+}
+
+// ---------------------------------------------------------------------------
+// The class audit (ghc_classes.tsv)
+// ---------------------------------------------------------------------------
+
+/// The classes of the table, in file order.
+fn table_classes() -> Vec<&'static str> {
+    class_rows().into_iter()
+        .filter(|r| r.kind == ClassRowKind::Class)
+        .map(|r| r.class)
+        .collect()
+}
+
+fn rows_of(class: &str) -> Vec<ClassRow> {
+    class_rows().into_iter().filter(|r| r.class == class).collect()
+}
+
+fn class_row(class: &str) -> ClassRow {
+    rows_of(class).into_iter().find(|r| r.kind == ClassRowKind::Class)
+        .unwrap_or_else(|| panic!("the table has no class row for {class}"))
+}
+
+/// The methods mata-ll's class has according to the table, with the type
+/// of each: GHC's methods that are not omitted (at the mata-ll type where
+/// the row deviates), then mata-ll's own.
+fn table_methods(class: &str) -> Vec<(&'static str, &'static str)> {
+    rows_of(class).into_iter()
+        .filter_map(|r| match (r.kind, &r.status) {
+            (ClassRowKind::Method, Status::Present) => Some((r.name, r.ghc)),
+            (ClassRowKind::Method, Status::Deviates(_)) | (ClassRowKind::Extra, Status::Extra(_)) => {
+                assert!(!r.mll.is_empty(), "{class}.{}: the row gives no mata-ll type", r.name);
+                Some((r.name, r.mll))
+            }
+            (ClassRowKind::Method, Status::Omitted(_)) => None,
+            (ClassRowKind::Class | ClassRowKind::Super, _) => None,
+            (kind, status) => panic!("{class}.{}: a {kind:?} row cannot be {status:?}", r.name),
+        })
+        .collect()
+}
+
+/// Is the class's variable applied to an argument in its methods' types
+/// (`f a`, `t (f a)`) — a class over type constructors?
+fn over_constructors(class: &str) -> bool {
+    let var = class_row(class).name;
+    table_methods(class).iter().any(|(_, ty)| {
+        ty.match_indices(var).any(|(i, _)| {
+            let before = ty[..i].chars().next_back();
+            let after: Vec<char> = ty[i + var.len()..].chars().take(2).collect();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'')
+                && after.first() == Some(&' ')
+                && after.get(1).is_some_and(|c| c.is_alphabetic() || *c == '(' || *c == '[')
+        })
+    })
+}
+
+/// The class and every superclass it has in the table, transitively.
+fn with_superclasses(class: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut todo: Vec<&'static str> = vec![table_classes().into_iter().find(|c| *c == class).unwrap()];
+    while let Some(c) = todo.pop() {
+        if out.contains(&c) {
+            continue;
+        }
+        out.push(c);
+        for r in rows_of(c) {
+            if r.kind == ClassRowKind::Super {
+                todo.push(r.name);
+            }
+        }
+    }
+    out
+}
+
+/// The minimal complete definition mata-ll's class has according to its
+/// class row: GHC's, or the documented one of a deviating row.
+fn table_minimal(class: &str) -> Vec<Vec<String>> {
+    let row = class_row(class);
+    minimal_groups(match &row.status {
+        Status::Present => row.ghc,
+        Status::Deviates(_) => row.mll,
+        other => panic!("{class}: a class row cannot be {other:?}"),
+    })
+}
+
+/// An instance declaration of `class` at the probe type that defines
+/// exactly `defined`, each as `undefined`.
+fn instance_decl(class: &str, defined: &[&str]) -> String {
+    if defined.is_empty() {
+        return format!("instance {class} T\n\n");
+    }
+    let mut decl = format!("instance {class} T where\n");
+    for m in defined {
+        decl.push_str(&format!("    {} = undefined\n", written(m)));
+    }
+    decl.push('\n');
+    decl
+}
+
+/// A program that declares a fresh type of the class's kind, a complete
+/// instance of every superclass (the first alternative of each part of
+/// its minimal definition), and an instance of `class` that defines
+/// exactly `defined`. That instance may be incomplete: GHC accepts it
+/// with a warning, and so does mata-ll (where no default of the class
+/// calls a method the instance lacks and the class cannot supply).
+fn instance_probe(class: &str, defined: &[&str]) -> String {
+    let mut source = String::from(if over_constructors(class) { "data T a = T a\n\n" } else { "data T = T\n\n" });
+    for c in with_superclasses(class) {
+        if c == class {
+            continue;
+        }
+        let minimal = table_minimal(c);
+        let firsts: Vec<&str> = minimal.iter().map(|g| g[0].as_str()).collect();
+        source.push_str(&instance_decl(c, &firsts));
+    }
+    source.push_str(&instance_decl(class, defined));
+    source.push_str("main :: IO ()\nmain = pure ()\n");
+    source
+}
+
+/// The warnings of a compile that must succeed, rendered.
+fn warnings_of(source: &str, what: &str) -> Vec<String> {
+    match compile(source, Path::new("."), &[Path::new("../lib")]) {
+        Ok(r) => r.warnings.iter().map(|w| format!("{w}")).collect(),
+        Err(e) => panic!("{what}: the probe does not compile.\n{e}\n--- the probe program ---\n{source}"),
+    }
+}
+
+/// A minimal complete definition (`pure, (<*> | liftA2)`: `,` is and, `|`
+/// is or; `()` requires nothing) as its groups of alternatives.
+fn minimal_groups(formula: &str) -> Vec<Vec<String>> {
+    if formula == "()" {
+        return Vec::new();
+    }
+    formula.split(',')
+        .map(|group| {
+            group.trim().trim_start_matches('(').trim_end_matches(')')
+                .split('|')
+                .map(|m| m.trim().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// The compiler's class has exactly the methods and superclasses the
+/// table gives it: GHC's, minus those omitted for a stated reason, plus
+/// mata-ll's own, which the table lists.
+#[test]
+fn a_class_has_the_methods_and_superclasses_the_table_gives_it() {
+    for class in table_classes() {
+        let (methods, supers) = library_class(class)
+            .unwrap_or_else(|| panic!("the table has the class {class}, the library has not"));
+        let mut have: Vec<&str> = methods.iter().map(String::as_str)
+            // Hashable's evidence methods are the compiler's own namespace.
+            .filter(|m| !m.starts_with("__"))
+            .collect();
+        let mut want: Vec<&str> = table_methods(class).into_iter().map(|(m, _)| m).collect();
+        have.sort();
+        want.sort();
+        assert_eq!(have, want,
+            "{class}: the methods of mata-ll's class (left) are not those the table gives it \
+             (right) — a method GHC has and mata-ll lacks must be added or marked omitted with \
+             its reason, one only mata-ll has needs an `extra` row");
+        let mut have: Vec<&str> = supers.iter().map(String::as_str).collect();
+        let mut want: Vec<&str> = rows_of(class).into_iter()
+            .filter(|r| r.kind == ClassRowKind::Super && matches!(r.status, Status::Present))
+            .map(|r| r.name)
+            .collect();
+        have.sort();
+        want.sort();
+        assert_eq!(have, want, "{class}: superclasses of mata-ll's class (left) and of GHC's (right)");
+    }
+}
+
+/// An instance may define every method the table marks present (Q29: a
+/// name GHC makes a method and mata-ll kept as a function was "not a
+/// method" in an instance), and a method the table marks omitted is not
+/// one.
+#[test]
+fn an_instance_may_define_every_present_method() {
+    with_compiler_stack(|| {
+        for class in table_classes() {
+            let minimal = table_minimal(class);
+            for (method, _) in table_methods(class) {
+                // The method, beside the minimal definition (an instance
+                // that gives less is the business of the next test).
+                let mut defined: Vec<&str> = minimal.iter().map(|g| g[0].as_str()).collect();
+                if !defined.contains(&method) {
+                    defined.push(method);
+                }
+                let source = instance_probe(class, &defined);
+                if let Err(e) = compile(&source, Path::new("."), &[Path::new("../lib")]) {
+                    panic!("{class}: an instance cannot define '{method}'.\n{e}\n\
+                            --- the probe program ---\n{source}");
+                }
+            }
+            for r in rows_of(class) {
+                if r.kind == ClassRowKind::Method && let Status::Omitted(reason) = &r.status {
+                    assert!(!reason_text(reason).is_empty());
+                    let source = instance_probe(class, &[r.name]);
+                    expect_compile_error(&source, &[Path::new("../lib")],
+                        &[&format!("'{}' is not a method of class '{class}'", r.name)]);
+                }
+            }
+        }
+    });
+}
+
+/// Every present method has the type the table gives it: GHC's, or the
+/// documented mata-ll type of a deviating row.
+#[test]
+fn a_method_has_the_type_the_table_gives_it() {
+    with_compiler_stack(|| {
+        for class in table_classes() {
+            let var = class_row(class).name;
+            let mut source = String::from("import Prelude\nimport qualified Prelude as Q\n");
+            let mut homes: Vec<&str> = Vec::new();
+            let mut body = String::new();
+            for (i, (method, ty)) in table_methods(class).into_iter().enumerate() {
+                let alias = match method_home(class, method) {
+                    Some(home) => {
+                        if !homes.contains(&home) {
+                            homes.push(home);
+                        }
+                        format!("H{}", homes.iter().position(|h| *h == home).unwrap())
+                    }
+                    None => "Q".to_string(),
+                };
+                let name = if method.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                    format!("{alias}.{method}")
+                } else {
+                    format!("({alias}.{method})")
+                };
+                // The method's own context joins the class's.
+                let full = match ty.split_once(" => ") {
+                    Some((own, rest)) => {
+                        let own = own.trim_start_matches('(').trim_end_matches(')');
+                        format!("({class} {var}, {own}) => {rest}")
+                    }
+                    None => format!("{class} {var} => {ty}"),
+                };
+                let full = full.replace("[Char]", "String");
+                body.push_str(&format!("p{i} :: {full}\np{i} = {name}\n\n"));
+            }
+            for (i, home) in homes.iter().enumerate() {
+                source.push_str(&format!("import qualified {home} as H{i}\n"));
+            }
+            source.push('\n');
+            source.push_str(&body);
+            source.push_str("main :: IO ()\nmain = pure ()\n");
+            if let Err(e) = compile(&source, Path::new("."), &[Path::new("../lib")]) {
+                panic!("{class}: a method the table marks present is missing or has another type.\n{e}\n\
+                        --- the probe program ---\n{source}");
+            }
+        }
+    });
+}
+
+/// The minimal complete definition is the one the class row states —
+/// GHC's, or the documented one where a method GHC offers does not exist:
+/// an instance that gives one alternative of every group is complete (no
+/// missing-method warning: every other method has its default), and one
+/// that leaves a group out is warned about at the declaration, as under
+/// GHC's -Wmissing-methods — or, where a default of the class calls the
+/// one method of the group, rejected for that method (the default is
+/// checked at the instance; HASKDIFF).
+#[test]
+fn a_class_has_the_minimal_definition_the_table_gives_it() {
+    // The missing-method warnings of the probed instance itself (the
+    // empty superclass instances of the probe have their own).
+    let missing_at = |class: &str, ws: &[String]| -> Vec<String> {
+        let head = format!("instance '{class} T'");
+        ws.iter()
+            .filter(|w| w.contains(&head)
+                && (w.contains(" gives no ") || w.contains(" gives neither ") || w.contains(" gives none of ")))
+            .cloned()
+            .collect()
+    };
+    with_compiler_stack(|| {
+        for class in table_classes() {
+            let missing = |ws: &[String]| missing_at(class, ws);
+            let groups = table_minimal(class);
+            let formula = format!("{groups:?}");
+            let firsts: Vec<&str> = groups.iter().map(|g| g[0].as_str()).collect();
+            for (gi, group) in groups.iter().enumerate() {
+                // Each alternative of this group, with the first of the others.
+                for alt in group {
+                    let mut defined = firsts.clone();
+                    defined[gi] = alt.as_str();
+                    let source = instance_probe(class, &defined);
+                    let ws = missing(&warnings_of(&source, class));
+                    assert!(ws.is_empty(),
+                        "{class}: an instance that defines {defined:?} gives the minimal definition \
+                         '{formula}', but is warned about: {ws:?}\n--- the probe program ---\n{source}");
+                }
+                // The group left out.
+                let defined: Vec<&str> = firsts.iter().enumerate()
+                    .filter(|(i, _)| *i != gi)
+                    .map(|(_, m)| *m)
+                    .collect();
+                let source = instance_probe(class, &defined);
+                match compile(&source, Path::new("."), &[Path::new("../lib")]) {
+                    Ok(r) => {
+                        let ws: Vec<String> = r.warnings.iter().map(|w| format!("{w}")).collect();
+                        let ws = missing(&ws);
+                        assert!(ws.iter().any(|w| group.iter().all(|m| w.contains(&format!("'{m}'")))),
+                            "{class}: an instance without any of {group:?} is not warned about (got {ws:?})\n\
+                             --- the probe program ---\n{source}");
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        assert!(group.len() == 1
+                                && msg.contains(&format!("No instance for '{}' on type 'T'", group[0])),
+                            "{class}: an instance without {group:?} is rejected, but not for the missing \
+                             method:\n{msg}\n--- the probe program ---\n{source}");
+                    }
+                }
+            }
+            if groups.is_empty() {
+                let source = instance_probe(class, &[]);
+                let ws = missing(&warnings_of(&source, class));
+                assert!(ws.is_empty(), "{class}: nothing is required, but: {ws:?}");
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The instance audit (ghc_instances.tsv)
+// ---------------------------------------------------------------------------
+
+/// The probe for one instance row: a function whose signature has the
+/// row's context — GHC's, or the documented mata-ll context of a
+/// deviating row — and whose body needs the instance, by handing a value
+/// of the head's type to a function constrained by the class.
+fn instance_probe_fn(i: usize, r: &InstanceRow) -> String {
+    let context = match &r.status {
+        Status::Deviates(_) => {
+            assert!(!r.mll_context.is_empty(),
+                "{} {}: marked as deviating, but the table gives no mata-ll context", r.class, r.head);
+            r.mll_context
+        }
+        _ => {
+            assert!(r.mll_context.is_empty(),
+                "{} {}: carries a mata-ll context but is not marked as deviating", r.class, r.head);
+            r.context
+        }
+    };
+    let context = if context.is_empty() { String::new() } else { format!("({context}) => ") };
+    // The head as a type: itself for a class over types, applied to a
+    // fresh type `z` for a class over constructors (`(,) a` gives `((,)
+    // a) z`, the list constructor `[z]`, the function constructor `(->)
+    // r` the function type `r -> z`).
+    let ty = if !over_constructors(r.class) {
+        r.head.to_string()
+    } else if r.head == "[]" {
+        "[z]".to_string()
+    } else if let Some(arg) = r.head.strip_prefix("(->) ") {
+        format!("{arg} -> z")
+    } else if r.head.contains(' ') {
+        format!("({}) z", r.head)
+    } else {
+        format!("{} z", r.head)
+    };
+    format!("i{i} :: {context}({ty}) -> ()\ni{i} x = need{} x\n\n", r.class)
+}
+
+/// One `need<Class>` function per class of the table: `C a => a -> ()`,
+/// or `C f => f a -> ()` for a class over constructors.
+fn need_functions() -> String {
+    let mut out = String::new();
+    for class in table_classes() {
+        let ty = if over_constructors(class) { "f a" } else { "a" };
+        let var = if over_constructors(class) { "f" } else { "a" };
+        out.push_str(&format!("need{class} :: {class} {var} => {ty} -> ()\nneed{class} _ = ()\n\n"));
+    }
+    out
+}
+
+const INSTANCE_PROBE_IMPORTS: &str =
+    "import Data.IORef (IORef)\nimport Data.Map (Map)\nimport Data.Set (Set, Intersection)\n\n";
+
+/// Every instance the table marks present resolves, under exactly the
+/// context the row states.
+#[test]
+fn present_instances_resolve_under_their_contexts() {
+    let mut source = String::from(INSTANCE_PROBE_IMPORTS);
+    source.push_str(&need_functions());
+    for (i, r) in instance_rows().iter().enumerate() {
+        if !matches!(r.status, Status::Omitted(_)) {
+            source.push_str(&instance_probe_fn(i, r));
+        }
+    }
+    source.push_str("main :: IO ()\nmain = pure ()\n");
+    with_compiler_stack(|| {
+        if let Err(e) = compile(&source, Path::new("."), &[Path::new("../lib")]) {
+            panic!("an instance the table marks present is missing, or needs more than its row's \
+                    context.\n{e}\n--- the probe program ---\n{source}");
+        }
+    });
+}
+
+/// Every instance the table marks omitted is in fact absent — so one that
+/// gains an implementation must be moved to `present` — and its reason is
+/// one the compiler can word.
+#[test]
+fn omitted_instances_are_absent_and_explained() {
+    with_compiler_stack(|| {
+        for (i, r) in instance_rows().iter().enumerate() {
+            let Status::Omitted(reason) = &r.status else { continue };
+            assert!(!reason_text(reason).is_empty());
+            let mut source = String::from(INSTANCE_PROBE_IMPORTS);
+            source.push_str(&need_functions());
+            source.push_str(&instance_probe_fn(i, r));
+            source.push_str("main :: IO ()\nmain = pure ()\n");
+            match compile(&source, Path::new("."), &[Path::new("../lib")]) {
+                Ok(_) => panic!("the table marks '{} {}' omitted, but the instance resolves: mark it \
+                                 present.\n--- the probe program ---\n{source}", r.class, r.head),
+                Err(e) => {
+                    let msg = format!("{e}");
+                    assert!(msg.contains("No instance for") || msg.contains("Cannot unify"),
+                        "'{} {}': rejected, but not for want of the instance:\n{msg}", r.class, r.head);
+                }
+            }
+        }
+    });
+}
+
+/// The two tables are well formed: every status of a row has the columns
+/// it needs, and a program that needs an omitted instance is told why.
+#[test]
+fn the_class_and_instance_tables_are_well_formed() {
+    assert!(table_classes().len() >= 18, "the class table lost classes: {:?}", table_classes());
+    for r in class_rows() {
+        match (&r.kind, &r.status) {
+            (ClassRowKind::Extra, Status::Extra(_)) => {}
+            (ClassRowKind::Extra, other) | (_, other @ Status::Extra(_)) =>
+                panic!("{}.{}: an extra row is exactly a row whose status is extra, not {other:?}", r.class, r.name),
+            _ => {}
+        }
+    }
+    let note = instance_omission_note("Functor", "->").expect("the function Functor is omitted");
+    assert!(note.contains("GHC has an instance 'Functor ((->) r)'"), "{note}");
+    assert!(instance_omission_note("Functor", "Maybe").is_none());
+    assert!(instance_omission_note("Read", "Maybe").is_some());
 }

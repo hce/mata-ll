@@ -1,0 +1,18 @@
+(LT,EQ,GT)
+(GT,LT,EQ)
+([LT,GT,EQ],LT,True)
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+((),(),(),())
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse
+caught: Prelude.read: no parse

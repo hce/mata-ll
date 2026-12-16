@@ -277,6 +277,7 @@ mod tests {
             source_names: std::collections::HashMap::new(),
             record_accessors: vec![],
             newtypes: vec![],
+            dropped_newtypes: vec![],
             newtype_types: vec![],
             boundary: Default::default(),
             passes_run: vec!["mono"],

@@ -98,9 +98,17 @@ impl EnvEntry {
 /// long do-blocks quadratic to typecheck. Counts (not sets) because two
 /// entries can share a free variable and removing one must not forget the
 /// other's claim.
+///
+/// A scope is a COPY of its enclosing environment with the scope's binders
+/// added (`let mut local_env = env.clone()`), and every function, lambda,
+/// case alternative and let makes one, so the copy must cost next to
+/// nothing per binding: names and entries are shared (`Rc`), and a copy
+/// is the table plus a reference count per binding. Owning them made
+/// every copy clone every scheme of the Prelude — the checker's largest
+/// single cost, paid once per checked definition.
 #[derive(Debug, Clone)]
 pub struct TypeEnv {
-    bindings: HashMap<String, EnvEntry>,
+    bindings: HashMap<std::rc::Rc<str>, std::rc::Rc<EnvEntry>>,
     fv_counts: HashMap<TyVar, u32>,
     rigid_counts: HashMap<u32, u32>,
     mult_id_counts: HashMap<u32, u32>,
@@ -193,7 +201,7 @@ impl TypeEnv {
         let entry = EnvEntry::new(scheme);
         count_entry(&entry, &mut self.fv_counts, &mut self.rigid_counts, &mut self.mult_id_counts);
         Self::index_entry(&entry, &name, &mut self.fv_index, &mut self.mult_id_index);
-        if let Some(old) = self.bindings.insert(name, entry) {
+        if let Some(old) = self.bindings.insert(name.into(), std::rc::Rc::new(entry)) {
             uncount_entry(&old, &mut self.fv_counts, &mut self.rigid_counts, &mut self.mult_id_counts);
         }
     }
@@ -203,7 +211,7 @@ impl TypeEnv {
     pub fn remove(&mut self, name: &str) -> Option<Scheme> {
         let entry = self.bindings.remove(name)?;
         uncount_entry(&entry, &mut self.fv_counts, &mut self.rigid_counts, &mut self.mult_id_counts);
-        Some(entry.scheme)
+        Some(entry.scheme.clone())
     }
 
     pub fn lookup(&self, name: &str) -> Option<&Scheme> {
@@ -213,8 +221,8 @@ impl TypeEnv {
     /// Every binding with its scheme. The escape check of a local
     /// signature (`check_local_sig`) scans the environment outside the
     /// binding's own group for the signature's skolems.
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Scheme)> {
-        self.bindings.iter().map(|(k, e)| (k, &e.scheme))
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Scheme)> {
+        self.bindings.iter().map(|(k, e)| (&**k, &e.scheme))
     }
 
     /// Is the variable free in (some scheme of) this environment? O(1); the
@@ -252,17 +260,10 @@ impl TypeEnv {
     }
 
     pub fn apply_subst(&self, subst: &Subst) -> TypeEnv {
-        let mut out = TypeEnv::new();
-        for (k, entry) in &self.bindings {
-            let new_entry = if entry.affected_by(subst) {
-                EnvEntry::new(entry.scheme.apply_subst(subst))
-            } else {
-                entry.clone()
-            };
-            count_entry(&new_entry, &mut out.fv_counts, &mut out.rigid_counts, &mut out.mult_id_counts);
-            Self::index_entry(&new_entry, k, &mut out.fv_index, &mut out.mult_id_index);
-            out.bindings.insert(k.clone(), new_entry);
-        }
+        // A copy (shared entries) rewritten where the substitution reaches,
+        // found through the reverse indexes: nothing else is visited.
+        let mut out = self.clone();
+        out.apply_subst_mut(subst);
         out
     }
 
@@ -272,21 +273,21 @@ impl TypeEnv {
     /// branch's constructor pattern proved. Only entries mentioning a
     /// skolem are rewritten; the rest are shared.
     pub fn refined(&self, givens: &SkolemMap) -> TypeEnv {
-        let mut out = TypeEnv::new();
+        let mut out = self.clone();
         for (k, entry) in &self.bindings {
-            let new_entry = if entry.scheme.ty.mentions_skolem() {
-                EnvEntry::new(Scheme {
-                    vars: entry.scheme.vars.clone(),
-                    mult_vars: entry.scheme.mult_vars.clone(),
-                    ty: entry.scheme.ty.demote_skolems(givens),
-                    context: entry.scheme.context.iter()
-                        .map(|(c, t)| (c.clone(), t.demote_skolems(givens)))
-                        .collect(),
-                    binder: entry.scheme.binder,
-                })
-            } else {
-                entry.clone()
-            };
+            if !entry.scheme.ty.mentions_skolem() {
+                continue;
+            }
+            let new_entry = std::rc::Rc::new(EnvEntry::new(Scheme {
+                vars: entry.scheme.vars.clone(),
+                mult_vars: entry.scheme.mult_vars.clone(),
+                ty: entry.scheme.ty.demote_skolems(givens),
+                context: entry.scheme.context.iter()
+                    .map(|(c, t)| (c.clone(), t.demote_skolems(givens)))
+                    .collect(),
+                binder: entry.scheme.binder,
+            }));
+            uncount_entry(entry, &mut out.fv_counts, &mut out.rigid_counts, &mut out.mult_id_counts);
             count_entry(&new_entry, &mut out.fv_counts, &mut out.rigid_counts, &mut out.mult_id_counts);
             Self::index_entry(&new_entry, k, &mut out.fv_index, &mut out.mult_id_index);
             out.bindings.insert(k.clone(), new_entry);
@@ -323,12 +324,12 @@ impl TypeEnv {
                 continue;
             }
             let TypeEnv { bindings, fv_counts, rigid_counts, mult_id_counts, fv_index, mult_id_index } = self;
-            let Some(entry) = bindings.get_mut(&name) else { continue };
+            let Some(entry) = bindings.get_mut(name.as_str()) else { continue };
             if !entry.affected_by(subst) {
                 continue; // stale index entry; dropped with its bucket
             }
             uncount_entry(entry, fv_counts, rigid_counts, mult_id_counts);
-            *entry = EnvEntry::new(entry.scheme.apply_subst(subst));
+            *entry = std::rc::Rc::new(EnvEntry::new(entry.scheme.apply_subst(subst)));
             count_entry(entry, fv_counts, rigid_counts, mult_id_counts);
             Self::index_entry(entry, &name, fv_index, mult_id_index);
         }
@@ -2339,7 +2340,59 @@ impl Checker {
                 if !notes.contains(&note) { notes.push(note); }
             }
         }
+        // A constructor variable applied to an argument (`f a`) against a
+        // function type: GHC reads `r -> a` as `((->) r) a` and finds its
+        // Functor, Applicative and Monad instances of `(->) r` there. A
+        // function type is no application here, so the use fails in the
+        // unifier before any instance is asked for; the note gives the
+        // reason the instance table gives for those instances.
+        if let DiagnosticKind::Mismatch(a, b) = kind {
+            let applied_var = |t: &Ty| matches!(t, Ty::App(f, _) if matches!(f.as_ref(), Ty::Var(_)));
+            if (applied_var(a) && matches!(b, Ty::Arrow(..))) || (applied_var(b) && matches!(a, Ty::Arrow(..))) {
+                let note = format!(
+                    "GHC reads a function type 'r -> a' as the application '((->) r) a' and has the \
+                     instances 'Functor ((->) r)', 'Applicative ((->) r)' and 'Monad ((->) r)' for \
+                     it; mata-ll leaves them out: {}. HASKDIFF.md (\"Classes and instances\") lists \
+                     the instances mata-ll omits and why.",
+                    crate::ghc_exports::reason_text("function"));
+                if !notes.contains(&note) { notes.push(note); }
+            }
+        }
+        // An instance GHC has and mata-ll leaves out says why: the reason
+        // of its row in the instance table (`ghc_exports::instance_rows`).
+        if let DiagnosticKind::NoInstance { class, ty } = kind {
+            let head = match ty {
+                Ty::Arrow(..) => Some("->".to_string()),
+                Ty::List(_) => Some("[a]".to_string()),
+                Ty::Tuple(es) => Some(format!("({})",
+                    (0..es.len()).map(|i| ((b'a' + i as u8) as char).to_string())
+                        .collect::<Vec<_>>().join(", "))),
+                Ty::Unit => Some("()".to_string()),
+                Ty::IO(_) => Some("IO".to_string()),
+                other => {
+                    let mut h = other;
+                    while let Ty::App(f, _) = h { h = f; }
+                    match h {
+                        Ty::Con(name) => Some(self.source_type_name(name)),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(note) = head.and_then(|h| crate::ghc_exports::instance_omission_note(class, &h)) {
+                if !notes.contains(&note) { notes.push(note); }
+            }
+        }
         notes
+    }
+
+    /// A type constructor's name as the tables spell it: the source name
+    /// of a library type (`Data.Map`'s `Map` is the `HashMap` primitive;
+    /// `Data.Set.Set` is `Set`).
+    fn source_type_name(&self, canon: &str) -> String {
+        match canon {
+            "HashMap" => "Map".to_string(),
+            other => other.rsplit('.').next().unwrap_or(other).to_string(),
+        }
     }
 
     fn literal_type(&self, lit: &Literal) -> Ty {
@@ -2378,6 +2431,14 @@ impl Checker {
         for name in &["Maybe", "IO", "[]"] {
             self.kinds.insert(name.to_string(), type_to_type.clone());
         }
+        // The tuple constructors `(,)`, `(,,)`, …: one Type per component
+        // (`Ty::tuple_con`; the largest tuple the Prelude gives instances
+        // is the 15-tuple).
+        for n in 2..=15usize {
+            let kind = (0..n).fold(Kind::Type, |k, _| Kind::Arrow(Box::new(Kind::Type), Box::new(k)));
+            let Ty::Con(name) = Ty::tuple_con(n) else { unreachable!() };
+            self.kinds.insert(name, kind);
+        }
         // LuaFunction: kind Type -> Type
         self.kinds.insert("LuaFunction".to_string(), type_to_type.clone());
         // ST: kind Type -> Type -> Type (ST s a)
@@ -2404,20 +2465,8 @@ impl Checker {
         for name in &["Functor", "Applicative", "Monad", "Foldable", "Traversable"] {
             self.class_kinds.insert(name.to_string(), type_to_type.clone());
         }
-        // Show instance for HashMap (uses Lua show fallback)
-        self.register_instance(InstanceInfo {
-            class_name: "Show".to_string(),
-            target_type: Ty::Con("HashMap".into()),
-            method_fns: {
-                let mut m = HashMap::new();
-                m.insert("show".to_string(), "show_HashMap".to_string());
-                m.insert("showsPrec".to_string(), "showsPrec_HashMap".to_string());
-                m
-            },
-            applied: vec![],
-            context: None,
-            derived: false,
-        });
+        // (Show for HashMap is containers' instance for `Map`, an ordinary
+        // declaration in lib/Prelude.mll beside its Eq and Ord.)
 
         // The two builtin integer types (both registered with kind Type
         // above) mirror GHC: `Int` is 64-bit and wrapping, `Integer` is
@@ -3106,7 +3155,7 @@ impl Checker {
             .chain(BOOL_CONSTRUCTORS.iter().map(|c| c.to_string()))
             .collect();
         let values: Vec<String> = self.env.iter()
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| name.to_string())
             .filter(|name| !self.constructors.contains_key(name)
                 && !BOOL_CONSTRUCTORS.contains(&name.as_str()))
             .collect();
@@ -3124,6 +3173,11 @@ impl Checker {
     /// builtin environment to select a class's methods or a type's
     /// constructors by `C(..)` / `T(..)` in an `import Prelude` form. Only
     /// meaningful on a fresh checker, like `is_builtin`.
+    /// The registered class `name` (on a fresh checker: a builtin class).
+    pub fn class_info(&self, name: &str) -> Option<&ClassInfo> {
+        self.classes.get(name)
+    }
+
     pub fn builtin_members(&self) -> (Vec<(String, Vec<String>)>, Vec<(String, String)>) {
         let classes = self.classes.iter()
             .map(|(name, ci)| (name.clone(), ci.methods.iter().map(|(m, _)| m.clone()).collect()))
@@ -3257,7 +3311,7 @@ impl Checker {
         // complete checked module — user code and every derived instance
         // alike — so no later stage has to know that a constructor can be
         // strict (see strict_fields.rs).
-        crate::strict_fields::lower(TModule { data_defs, dropped_data_defs: vec![], functions, instance_fns, has_main, exports, source_names, record_accessors, newtypes, newtype_types, boundary: self.boundary.clone(), passes_run: vec![] })
+        crate::strict_fields::lower(TModule { data_defs, dropped_data_defs: vec![], functions, instance_fns, has_main, exports, source_names, record_accessors, newtypes, dropped_newtypes: vec![], newtype_types, boundary: self.boundary.clone(), passes_run: vec![] })
     }
 
     /// Register type families and aliases and lower the families to `Ty`
@@ -4127,7 +4181,7 @@ pub fn builtin_signatures() -> Vec<(String, Ty)> {
     let mut out: Vec<(String, Ty)> = checker
         .env
         .iter()
-        .map(|(name, scheme)| (name.clone(), scheme.ty.clone()))
+        .map(|(name, scheme)| (name.to_string(), scheme.ty.clone()))
         .collect();
     for inst in checker.instances.values() {
         let Some(class) = checker.classes.get(&inst.class_name) else { continue };

@@ -1,15 +1,13 @@
 module Data.Traversable
     ( Traversable(..)
-    , sequenceA, mapM, sequence
     , for, forM, forAccumM
     , mapAccumL, mapAccumR, mapAccumM
     , fmapDefault, foldMapDefault
     ) where
 
 -- The export list is GHC's Data.Traversable (base 4.22), all of it. The
--- class has the one method `traverse`; sequenceA, mapM and sequence are
--- the Prelude's functions over it with the class defaults' definitions
--- (HASKDIFF). The accumulating maps and the two defaults are base's:
+-- class is the Prelude's, with GHC's four methods (traverse, sequenceA,
+-- mapM, sequence). The accumulating maps and the two defaults are base's:
 -- `traverse` in a small applicative defined here — the state transformers
 -- StateL (state threaded left to right) and StateR (right to left), a
 -- state transformer over a monad, the identity and the constant functor.

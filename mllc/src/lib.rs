@@ -256,9 +256,15 @@ fn prelude_scope(
         parents: builtin_con_types.into_iter().collect(),
         shapes,
         claimed: checker.claimed_names().clone(),
+        homed: std::collections::HashMap::new(),
     };
     for (class, methods) in builtin_classes {
         for m in methods {
+            // A method GHC's Prelude does not export is at home in the
+            // module GHC exports it from (`ghc_exports::method_home`).
+            if let Some(home) = ghc_exports::method_home(&class, &m) {
+                scope.homed.insert(m.clone(), home.to_string());
+            }
             scope.parents.insert(m, class.clone());
         }
         scope.types.insert(class.clone());

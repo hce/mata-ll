@@ -679,23 +679,26 @@ impl CodeGen {
             return None;
         }
         // Every recognizer below asks for a name's SOURCE identity through
-        // `fn_origin` (mod.rs), never for its spelling: `foldl'` arrives as
-        // a specialization of the list instance's implementation, `sum` and
-        // `length` as specializations of the Prelude functions, the stages
-        // and the range source as the runtime's own names.
+        // `fn_origin` (mod.rs), never for its spelling: `foldl'`, `sum` and
+        // `length` arrive as specializations of the list instance's
+        // implementations, the stages and the range source as the
+        // runtime's own names.
         let consumer = match (self.fn_origin(name), args.len()) {
-            // `foldl'` is a Foldable class method: at list type mono
-            // dispatches it to the `[]` instance's implementation and
-            // specializes that, and `fn_origin` reads both back to the
-            // method. Which instance's fold this is, the structure
-            // argument's type says: an instance is decided by its head
-            // type, so a list-typed argument makes it the list instance's
-            // strict fold — the one this loop is the shape of. Any other
-            // structure (a Maybe, a user Foldable) stays the general call.
+            // `foldl'`, `sum` and `length` are Foldable class methods: at
+            // list type mono dispatches each to the `[]` instance's
+            // implementation and specializes that, and `fn_origin` reads
+            // both back to the method. Which instance's fold this is, the
+            // structure argument's type says: an instance is decided by
+            // its head type, so a list-typed argument makes it the list
+            // instance's strict fold — the one this loop is the shape of
+            // (the list instance's `sum` and `length` are `foldl'` with
+            // `+` and a count, lib/Prelude.mll). Any other structure (a
+            // Maybe, a user Foldable, whose `sum` may be its own) stays
+            // the general call.
             ("foldl'", 3) if matches!(args[2].ty, Ty::List(_)) => {
                 Consumer::Fold { f: args[0], z: args[1] }
             }
-            ("sum", 1) => {
+            ("sum", 1) if matches!(args[0].ty, Ty::List(_)) => {
                 // The element/result type: sum :: [a] -> a.
                 let Ty::Arrow(_, ret, _) = &f.ty else { return None };
                 if !native_scalar(ret) {
@@ -705,7 +708,7 @@ impl CodeGen {
                     float: !matches!(ret.as_ref(), Ty::Con(n) if n == "Int"),
                 }
             }
-            ("length", 1) => Consumer::Length,
+            ("length", 1) if matches!(args[0].ty, Ty::List(_)) => Consumer::Length,
             _ => return None,
         };
 

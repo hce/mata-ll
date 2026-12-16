@@ -44,6 +44,117 @@ API of the `mllc` library crate.)
 
 ### Fixed
 
+- **The library's classes have GHC's method sets and its types GHC's
+  instances** (Q29, Q177, Q176). Three reports with one cause: a name
+  GHC makes a class method was a Prelude function here, and the
+  instances base and containers give a type had been added one request
+  at a time. *Q29*: `instance Foldable Tree where foldMap f … = …` was
+  "'foldMap' is not a method of class 'Foldable'" — the class had
+  `foldr`, `foldl` and `foldl'`, and `foldMap`, `toList`, `length`,
+  `sum`, `elem`, `null`, `maximum` and the rest were functions over the
+  structure's `foldr` list view, so an instance could neither be given
+  by `foldMap` (half of GHC's minimal definition `foldMap | foldr`) nor
+  define its own `length`. `Foldable` now has GHC's seventeen methods
+  with base's defaults, each over the method base's default calls
+  (`foldMap` and `foldr` through each other; `sum`/`product`/`maximum`/
+  `minimum` through `foldMap'` in base's `Sum`/`Product`/`Max`/`Min`
+  monoids, `elem` through `any`, `length` through `foldl'`), so an
+  instance that defines one method changes exactly what it changes
+  under GHC; `Traversable` has `traverse`, `sequenceA`, `mapM` and
+  `sequence` (minimal `traverse | sequenceA`), `Functor` has `<$`, and
+  `Semigroup` has `stimes` (`sconcat` needs `NonEmpty`, which mata-ll
+  does not have). The built-in instances keep direct definitions, so that a
+  list or Maybe program pays nothing for the methods: the list instance
+  defines every method with GHC.List's definition (`length`, `sum` and
+  `product` compile to the code they compiled to; the others no longer
+  build a list view of the list first), `Maybe` and `Either e` define
+  each method at their one element with the equation its default
+  computes there, and `any`, `all`, `or`, `and` and `find` — base's
+  definitions over the structure's `foldMap`, so that a user instance
+  drives them — are one early-stopping loop at a list: the list's
+  `foldMap` dispatches on its monoid through a `Monoid` method of
+  mata-ll's own, `list_foldMap` (the twin of `Applicative`'s
+  `list_traverse`; `mconcat` of the mapped list by default). The list's
+  `maximum`/`minimum` on the empty list now
+  raise GHC's `Prelude.maximum: empty list` (it was `maximum: empty
+  structure` for every structure; that text is the class default's, as
+  in base). `toList`, `fold`, `foldMap'` and `foldr'`, now methods, stay
+  exports of `Data.Foldable` and not of the Prelude, as in GHC: a use
+  without the import is "Unbound variable" with a note naming the
+  module, and a program's own `toList` meets no Prelude name. *Q177*: `sum m`,
+  `length m`, `traverse_ print m`, `fmap (+ 1) m` and `traverse f m` at
+  a `Data.Map` map were "No instance for 'Foldable (HashMap Int)'" (and
+  Functor, Traversable), and at a `Data.Set` set `sum s` was "No
+  instance for 'Num Bool'" — a `Set a` was a synonym of `HashMap a
+  Bool`. `Map k` now has containers' Functor, Foldable and Traversable
+  (over the values, in ascending key order — never the hash order),
+  Semigroup and Monoid (the left-biased union) and Show (`fromList
+  [(1,"a")]`, parenthesized as an application); `Set` is a type of its
+  own — a newtype over the map, free at run time — with containers'
+  Foldable (over the elements, ascending), Semigroup, Monoid, Eq, Ord
+  and Show, and `Intersection` has its derived instances. Functor and
+  Traversable of `Map k`, and the Semigroup and Monoid instances, carry
+  `Hashable k` where containers has no context or `Ord k` (building a
+  map needs the key's encoder; HASKDIFF). *Q176*: `fmap (+ 1) ("a",
+  2)` was "Cannot unify 'a b' with '(String, c)'". A tuple is now its
+  constructor applied to its components (`(,) a b`; the bare and the
+  partially applied constructor can be written in a type and in an
+  instance head), and the Prelude declares base's instances: Functor,
+  Foldable and Traversable of `(,) a` (`length (1, 2)` is 1), the
+  writer Applicative and Monad of `(,) a`, `(,,) a b` and `(,,,) a b c`
+  under `Monoid`, Functor up to the 7-tuple; Semigroup and Monoid of
+  `Ordering`, `()`, `Maybe a`, `IO a` and the tuples of two to five
+  components, Semigroup of `Either a b`; Read of `Ordering` and `()`.
+  *The audit.* Two tables generated from the installed GHC
+  (`mllc/src/ghc_classes.tsv`: 18 classes, 82 methods;
+  `mllc/src/ghc_instances.tsv`: 205 instances), written by one generator
+  with the export table (`mll-tests/regenerate-ghc-tables.py`), state
+  for every method and every instance `present` or the reason it is
+  omitted, and the test suite holds the compiler's class registry and
+  the library to them in both directions. Omitted, each for a reason
+  that is a property of the language (HASKDIFF, "Classes and
+  instances"): seven methods (`showList`, `readsPrec`, `readList`,
+  `readPrec`, `readListPrec`, `toRational`, `sconcat`), the five
+  instances of function types (`Functor`/`Applicative`/`Monad ((->)
+  r)`, `Semigroup`/`Monoid (a -> b)`) and `Read` of the compound types;
+  a "No instance" error at one of them carries the reason as a note
+  (as does "Cannot unify 'a b' with 'c -> c'", the error of a class
+  over type constructors used at a function).
+  Three defects of dictionary passing surfaced with the new methods and
+  are fixed with them: a method with a constraint of its own (`elem`'s
+  `Eq a`, `traverse`'s `Applicative f`) used at a decided instance but
+  an open element type or applicative — `elem x xs` at a list of an
+  existential's hidden type — compiled to a copy with nothing to
+  dispatch `==` on ("attempt to call a nil value") and now goes through
+  the instance's dictionary; the dictionary form of an instance method
+  confused a type variable of the instance head with a like-named one
+  of the method's signature (`instance (Show a, Show b) => C (a, b)`
+  under `m :: Show b => b -> t -> String` showed the second component
+  with the first component's dictionary); and a dictionary at a type
+  with variables whose head's instance has no context is built with its
+  methods at the arrow shape of that type. **Behaviour changes for
+  existing programs:** `show` of a `HashMap`/`Map` prints `fromList
+  [(1,"a")]` where it printed `{1 -> "a"}`; a `Set a` is no longer
+  interchangeable with a `HashMap a Bool` (use `Data.Set`'s functions,
+  or `M.keysSet`/`M.fromSet`); `maximum []` and `minimum []` raise
+  `Prelude.maximum: empty list` / `Prelude.minimum: empty list`; a
+  `Foldable` instance without `foldr` and a `Traversable` instance
+  without `traverse` are accepted when they give `foldMap` or
+  `sequenceA`, and an instance that gives neither half is the
+  mutual-pair warning instead of an error.
+
+- **A local variable named like a Prelude function no longer puts the
+  Prelude function into the output.** Dead-code elimination read every
+  name in a function body as a reference to the top-level function of
+  that name, whatever was bound locally: `firstTwo all@(x : y : _) =
+  (all, [x, y])` emitted the Prelude's `all` — a generic copy nothing
+  calls — together with everything that copy references. The
+  reachability walk now carries the local binders in scope (pattern
+  variables, lambda parameters, `let` and `where` names) and reads a
+  name one of them spells as that local; outside the binder's scope the
+  name is the function again. Programs get smaller; nothing else
+  changes.
+
 - **A local binding group is typed the way the report says** (Q23,
   Q138, Q122). A `let`, `where` or do-`let` group was inferred as one
   recursive group in source order and generalized at its end, with every

@@ -2814,7 +2814,7 @@ impl Checker {
         let escaped = env
             .applied(&probe)
             .iter()
-            .filter(|(n, _)| !group.contains(n))
+            .filter(|(n, _)| !group.iter().any(|g| g == n))
             .find_map(|(_, s)| local_skolem(&s.ty))
             .or_else(|| outer.and_then(|t| local_skolem(&t.apply_subst(&probe))));
         if let Some(var) = escaped {

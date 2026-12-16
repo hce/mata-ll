@@ -160,7 +160,7 @@ pub const PRIMITIVE_BINOP_METHODS: &[&str] = &[
 pub const RUNTIME_PRELUDE_STRICTNESS: &[(&str, &[bool])] = &[
     // show forces its value to WHNF first thing (`x = __force(x)`); each
     // type-directed shim is an unconditional `return show(x)` or forces
-    // its argument itself (show_ByteString, show_HashMap).
+    // its argument itself (show_ByteString).
     ("show", &[true]),
     ("show_Int", &[true]),
     ("show_Number", &[true]),
@@ -172,7 +172,6 @@ pub const RUNTIME_PRELUDE_STRICTNESS: &[(&str, &[bool])] = &[
     // — see mono's structural_dict — and verify.rs rejects any call
     // that would resurrect them.)
     ("show_ByteString", &[true]),
-    ("show_HashMap", &[true]),
     // showsPrec shims: each forces the value and the tail first thing,
     // then applies the precedence rule (`__mll_shows_prec`). The rule
     // reads the precedence only where it could write a parenthesis — a
@@ -188,7 +187,6 @@ pub const RUNTIME_PRELUDE_STRICTNESS: &[(&str, &[bool])] = &[
     ("showsPrec_String", &[false, true, true]),
     ("showsPrec_Bool", &[false, true, true]),
     ("showsPrec_ByteString", &[true, true, true]),
-    ("showsPrec_HashMap", &[true, true, true]),
     ("__mll_shows_prec", &[false, true, true]),
     ("not", &[true]),         // return not __force(x)
     ("error", &[true]),       // error(__force(msg)) — forces before raising
@@ -305,14 +303,12 @@ pub const ENTRY_FORCED: &[(&str, &[bool])] = &[
     // — see mono's structural_dict — and verify.rs rejects any call
     // that would resurrect them.)
     ("show_ByteString", &[true]),
-    ("show_HashMap", &[true]),
     ("show_Integer", &[true]),
     ("showsPrec_Int", &[true, true, true]),
     ("showsPrec_Number", &[false, true, true]),
     ("showsPrec_String", &[false, true, true]),
     ("showsPrec_Bool", &[false, true, true]),
     ("showsPrec_ByteString", &[true, true, true]),
-    ("showsPrec_HashMap", &[true, true, true]),
     ("showsPrec_Integer", &[true, true, true]),
     ("__mll_shows_prec", &[false, true, true]),
     ("not", &[true]),

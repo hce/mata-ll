@@ -653,6 +653,8 @@ Data.Map	value	updateWithKey		present	Ord k => (k -> a -> Maybe a) -> k -> Map k
 Data.Map	value	valid		omitted:tree	Ord k => Map k a -> Bool	
 Data.Map	value	withoutKeys		present	Ord k => Map k a -> Set k -> Map k a	
 Data.Set	type	Intersection		present		
+Data.Set	con	Intersection	Intersection	present		
+Data.Set	value	getIntersection		present	Intersection a -> Set a	
 Data.Set	type	Set		present		
 Data.Set	value	\\		present	Ord a => Set a -> Set a -> Set a	
 Data.Set	value	alterF		present	(Ord a, Functor f) => (Bool -> f Bool) -> a -> Set a -> f (Set a)	
@@ -724,5 +726,3 @@ Data.Set	value	toList		present	Set a -> [a]
 Data.Set	value	union		present	Ord a => Set a -> Set a -> Set a	
 Data.Set	value	unions		present	(Foldable f, Ord a) => f (Set a) -> Set a	
 Data.Set	value	valid		omitted:tree	Ord a => Set a -> Bool	
-Data.Set	con	Intersection	Intersection	present		
-Data.Set	value	getIntersection		present	Intersection a -> Set a	

@@ -663,11 +663,17 @@ impl ModuleLoader {
             self.warnings.append(&mut warnings);
             return Err(ResolveError::Import(import_errors));
         }
+        // A value the Prelude does not export (`PreludeScope::homed`) is
+        // in scope through the Prelude in its home module alone.
+        let homed_elsewhere = |ns: Ns, n: &str| -> bool {
+            ns == Ns::Val && self.prelude.homed.get(n).is_some_and(|home| home != own_key)
+        };
         let prelude_visible = |ns: Ns, n: &str| -> bool {
-            !prelude_restricted
-                || is_builtin_syntax(ns, n)
-                || (!prelude_unqual.is_empty()
-                    && !hidden_by_forms(&prelude_unqual, ns, n, self.prelude.parent_of(ns, n)))
+            !homed_elsewhere(ns, n)
+                && (!prelude_restricted
+                    || is_builtin_syntax(ns, n)
+                    || (!prelude_unqual.is_empty()
+                        && !hidden_by_forms(&prelude_unqual, ns, n, self.prelude.parent_of(ns, n))))
         };
 
         // The constructor of a `newtype N = <type>` the parser could not
@@ -822,6 +828,9 @@ impl ModuleLoader {
             if prelude_restricted {
                 names.extend(self.prelude.names(ns).iter().map(String::as_str));
             }
+            if ns == Ns::Val {
+                names.extend(self.prelude.homed.keys().map(String::as_str));
+            }
             if !is_root {
                 names.extend(root_names.iter().map(String::as_str));
             }
@@ -836,6 +845,10 @@ impl ModuleLoader {
                 } else if self.prelude.names(ns).contains(n) {
                     if prelude_visible(ns, n) {
                         None
+                    } else if homed_elsewhere(ns, n) {
+                        // Not a Prelude export, and no import brings it:
+                        // the name denotes nothing here.
+                        Some(placeholders.make(not_in_prelude(n, &self.prelude.homed[n])))
                     } else if ns == Ns::Ty && !self.prelude.classes.contains(n) {
                         Some(placeholders.make(ScopeError::UnknownType(n.to_string())))
                     } else {
@@ -911,7 +924,11 @@ impl ModuleLoader {
             let entry = alias_table.entry(alias.clone()).or_default();
             for ns in NAMESPACES {
                 for n in self.prelude.names(ns) {
-                    if !form.admits(ns, n, self.prelude.parent_of(ns, n)) {
+                    // (A value at home in another module is no export of
+                    // the Prelude's, under an alias either.)
+                    if !form.admits(ns, n, self.prelude.parent_of(ns, n))
+                        || (ns == Ns::Val && self.prelude.homed.get(n).is_some_and(|home| home != own_key))
+                    {
                         continue;
                     }
                     let slot = entry.get_mut(ns).entry(n.clone()).or_default();
@@ -1396,6 +1413,9 @@ impl ModuleLoader {
         let mut surface = Surface::default();
         for ns in NAMESPACES {
             for n in self.prelude.names(ns) {
+                if ns == Ns::Val && self.prelude.homed.contains_key(n) {
+                    continue;
+                }
                 surface.names.get_mut(ns).insert(n.clone(), vec![self.prelude_entity(ns, n)]);
             }
         }
@@ -1674,6 +1694,17 @@ pub struct PreludeScope {
     /// declare and bind these names as in GHC; it cannot be mistaken for
     /// the runtime library by doing so.
     pub claimed: HashSet<String>,
+    /// Values the compiler defines that GHC's Prelude does not export, by
+    /// the library module that is their home (`toList`, `fold`, `foldMap'`
+    /// and `foldr'`: methods of the builtin `Foldable` class, which GHC
+    /// exports from Data.Foldable only). Such a name is no part of what
+    /// the implicit — or an explicit — `import Prelude` brings into
+    /// scope: it is in scope in its home module, which exports it, and
+    /// wherever an import of that module brings it. So a program's own
+    /// `toList`, or `import Data.Set (toList)`, meets no Prelude name, as
+    /// under GHC. (The Prelude source itself is not a module resolution
+    /// rewrites and names them freely.)
+    pub homed: HashMap<String, String>,
 }
 
 impl PreludeScope {
@@ -1988,6 +2019,11 @@ pub fn prelude_name_visible(module: &Module, prelude: &PreludeScope, name: &str)
             _ => None,
         })
         .collect();
+    // A value the Prelude does not export (`PreludeScope::homed`) is not
+    // seen through it, whatever the module's `import Prelude` forms say.
+    if prelude.homed.contains_key(name) {
+        return false;
+    }
     if forms.is_empty() {
         return true;
     }
@@ -2077,6 +2113,22 @@ fn not_exported(n: &str, by: Option<&str>) -> ScopeError {
 }
 
 /// A bare use of a Prelude name this module's `import Prelude` excludes.
+/// A reference to a value the compiler defines for a library module
+/// (`PreludeScope::homed`) from a module that does not import it.
+fn not_in_prelude(n: &str, home: &str) -> ScopeError {
+    ScopeError::Explained {
+        name: n.to_string(),
+        message: format!("Unbound variable: {n}"),
+        notes: vec![format!(
+            "'{n}' is exported by the module '{home}', not by the Prelude (as in GHC): \
+             write 'import {home} ({w})'", w = if n.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                n.to_string()
+            } else {
+                format!("({n})")
+            })],
+    }
+}
+
 fn prelude_hidden(n: &str) -> ScopeError {
     ScopeError::Explained {
         name: n.to_string(),

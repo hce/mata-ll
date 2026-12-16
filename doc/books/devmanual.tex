@@ -854,6 +854,22 @@ Single-parameter typeclasses with superclass constraints.  Built-in classes:
 \texttt{Fractional}, \texttt{Real}, \texttt{Integral}.  (\texttt{Semigroup},
 \texttt{Monoid} and \texttt{MonadFail} are source classes in the Prelude.)
 
+Every class that carries a GHC class's name has GHC's method set,
+defaults and minimal complete definition, and every library type GHC's
+instances, for what the language can express. Two tables generated from
+the installed GHC state it row by row ---
+\texttt{mllc/src/ghc\_classes.tsv} and
+\texttt{mllc/src/ghc\_instances.tsv}, written by
+\texttt{mll-tests/regenerate-ghc-tables.py} beside
+\texttt{ghc\_exports.tsv} --- and the audit in
+\texttt{mll-tests/tests/run\_mll/ghc\_exports.rs} holds the class
+registry and the library to them. A builtin class's defaults are source
+text registered with \texttt{register\_builtin\_default}
+(\texttt{typechecker/prelude.rs}); the instances of the Prelude's and
+the library's types are ordinary \texttt{instance} declarations in
+\texttt{lib/}. See COMPILER.md (``What a GHC-named class and type
+have'') for the mechanism.
+
 Instance resolution key: \texttt{(class\_name, type\_name)} mapping to method
 function names.  Orphan instances are rejected in the program's main module;
 imported modules may declare them.

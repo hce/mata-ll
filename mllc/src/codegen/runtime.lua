@@ -1936,6 +1936,33 @@ local function __mll_read_int(s) return __mll_read_run(s, __mll_read_item_int) e
 local function read_Integer(s) return __mll_read_run(s, __mll_read_item_integer) end
 local function __mll_read_number(s) return __mll_read_run(s, __mll_read_item_number) end
 local function __mll_read_bool(s) return __mll_read_run(s, __mll_read_item_bool) end
+-- Ordering: the identifier LT, EQ or GT, as the constructor's index (the
+-- Prelude's instance maps it back). A longer identifier fails at the
+-- leftover check, as for Bool.
+local function __mll_read_item_ordering(s, i)
+    local w = string.sub(s, i, i + 1)
+    if w == "LT" then return 0, i + 2 end
+    if w == "EQ" then return 1, i + 2 end
+    if w == "GT" then return 2, i + 2 end
+    __mll_read_fail()
+end
+local function __mll_read_ordering(s) return __mll_read_run(s, __mll_read_item_ordering) end
+-- (): the lexemes `(` and `)` inside any depth of parentheses — so one
+-- pair more than `parens` alone asks for, and nothing between the
+-- innermost pair but white space.
+local function __mll_read_unit(s)
+    s = __force(s)
+    local i = __mll_read_space(s, 1)
+    local depth = 0
+    while string.byte(s, i) == 40 do depth = depth + 1; i = __mll_read_space(s, i + 1) end
+    if depth == 0 then __mll_read_fail() end
+    for _ = 1, depth do
+        if string.byte(s, i) ~= 41 then __mll_read_fail() end
+        i = __mll_read_space(s, i + 1)
+    end
+    if i <= #s then __mll_read_fail() end
+    return 0
+end
 local function __mll_read_string(s) return __mll_read_run(s, __mll_read_item_string) end
 -- head forces the element (a value-consumer under the head-consumption
 -- contract): it RETURNS the head as its result, and the WHNF-return invariant
@@ -2424,25 +2451,6 @@ end
 local function hashmap_keys(m) m = __force(m); local t = __mll_hm_reroot(m) local r = nil local ks = {} for k in pairs(t) do ks[#ks+1] = k end table.sort(ks, __mll_hm_lt) for i = #ks, 1, -1 do local k = ks[i] if type(k) == "table" then k = k[1] end r = __mll_cons(k, r) end return r end
 local function hashmap_values(m) m = __force(m); local t = __mll_hm_reroot(m) local r = nil local ks = {} for k in pairs(t) do ks[#ks+1] = k end table.sort(ks, __mll_hm_lt) for i = #ks, 1, -1 do local v = t[ks[i]] if rawequal(v, __mll_hm_nilv) then v = nil end r = __mll_cons(v, r) end return r end
 local function hashmap_member(k, m) if type(k) == "table" then k = __mll_hm_scalar_key(k) end if getmetatable(m) == __thunk_mt then m = __force(m) end local t = m.t if t == nil then t = __mll_hm_reroot(m) end return t[k] ~= nil end
--- show forces every value; a forced value may read another version of
--- this family and reroot the store, so the entries are snapshotted first
--- (never `pairs` over the live store across a force).
-local function show_HashMap(m)
-    m = __force(m)
-    local ks, vs = __mll_hm_snapshot(__mll_hm_reroot(m))
-    local parts = {}
-    if getmetatable(m) == __mll_hme_mt then
-        for i = 1, #vs do local e = vs[i]; parts[#parts+1] = show(e[1]) .. " -> " .. show(e[2]) end
-    else
-        -- A Number-flavored handle (`nk`) knows its key type: the keys take
-        -- the type-directed Double show (a doubles-only host cannot tell
-        -- 2 from 2.0 in the erased `show`); the values stay type-erased.
-        for i = 1, #ks do local k, v = ks[i], vs[i]; if rawequal(v, __mll_hm_nilv) then v = nil end; if type(k) == "table" then k = k[1] end; parts[#parts+1] = (m.nk and show_Number(k * 1.0) or show(k)) .. " -> " .. show(v) end
-    end
-    table.sort(parts)
-    return "{" .. table.concat(parts, ", ") .. "}"
-end
-local function showsPrec_HashMap(d, x, s) d = __force(d); x = __force(x); s = __force(s); return __mll_shows_prec(d, show_HashMap(x), s) end
 local function hashmap_fromList(xs) xs = __force(xs); local t = {} local n = 0 local cur = xs while cur ~= nil do local pair = __force(__mll_head(cur)) local v = __force(pair[2]) if v == nil then v = __mll_hm_nilv end local k = __mll_hm_scalar_key(pair[1]) if k ~= k then k = __mll_hm_nan_box(k) end if t[k] == nil then n = n + 1 end t[k] = v cur = __mll_tail(cur) end return setmetatable({t = t, n = n}, __mll_hm_mt) end
 
 -- Structural-key HashMaps (A17). A scalar key indexes the store table
@@ -2590,7 +2598,7 @@ local function hashmap_toList(m) m = __force(m); local t = __mll_hm_reroot(m) lo
 -- moves stores between handles and never creates one, so a stamp lives
 -- for the handle's life; the shared empty map has no keys to convert),
 -- and the enumerators of a stamped handle — these, the dictionary-routed
--- __mll_hmd_keys/toList and show_HashMap — hand every key back as a
+-- __mll_hmd_keys/toList — hand every key back as a
 -- double (`* 1.0`; a NaN box unboxes as before). The store holds the zero
 -- key as +0 on every host, so -0.0 and 0.0 are one key that reads back as
 -- 0.0 — the documented deviation from Data.Map, which keeps the spelling
