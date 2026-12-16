@@ -29,6 +29,8 @@ API of the `mllc` library crate.)
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-17
+
 ### Added
 
 - **The rest of GHC's Prelude that mata-ll can express**, with GHC's

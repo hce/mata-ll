@@ -32,27 +32,43 @@ mll -r fib.mll     # compile and run immediately
 
 ## Changelog
 
-Latest release — 0.1.8:
+Latest release — 0.1.9:
 
-- Haskell parity: pattern guards and `let` qualifiers in guards (Haskell
-  2010 §3.13); type signatures on `where`/`let`/do-`let` bindings;
-  `fromIntegral` and `floor`/`ceiling`/`truncate`/`round` (half to
-  even); `Monad (Either e)`; GHC's mutual defaults for user
-  Functor/Applicative/Monad and Eq/Show instances; `<>` concatenates
-  lists; `Data.IORef`.
-- Performance: eleven optimization rounds against a speed-of-light
-  benchmark suite — persistent diff+reroot HashMaps, list-pipeline
-  fusion into single twin-shape loops, Knuth-D Integer division,
-  closure-free thunks, site-forced calling conventions; several
-  workloads now run within ~1x of hand-written Lua under LuaJIT.
-- Correctness: a differential program corpus — 25 whole programs run
-  under real GHC and byte-compared on three Lua interpreters — plus
-  review rounds closed miscompiles in newtype constructors,
-  dead-type-variable specialization, NaN and `-0.0` map keys,
-  mid-enumeration HashMap reroots, and lazy Prelude folds.
-- Structure: hand-mirrored compiler tables reduced to one source each,
-  the optimizer's strictness claims refuted after every pass, and the
-  LuaJIT canary's bimodality fixed (ST reads settle their slot inline).
+- Haskell 2010 surface: records by constructor (patterns, construction,
+  update), infix constructors and constructor operators, strictness
+  annotations and lazy patterns, explicit braces and semicolons for
+  every block, `where` on case alternatives, empty data declarations
+  and empty `case`, qualified operators, pattern bindings in every
+  declaration group, module re-exports, and export and import lists
+  checked item by item.
+- Types as GHC checks them: local binding groups in dependency order
+  with MonoLocalBinds generalization, signature and method contexts at
+  any type as givens, GADT matches that give their constructor
+  contexts and refinements, deferred type-family equalities, kind
+  errors at the declaration, and derived instances that are the ones
+  GHC derives.
+- Library: `Prelude`, `Data.List`, `Data.Maybe`, `Data.Foldable`,
+  `Data.Traversable`, `Control.Monad`, `Data.IORef`, `Data.Map` and
+  `Data.Set` carry GHC's export sets at GHC's types; the classes have
+  GHC's method sets, defaults and minimal definitions (`Foldable` with
+  `foldMap | foldr`, `Traversable` with `traverse | sequenceA`), and
+  maps, sets, tuples, `Maybe`, `Either`, `Ordering` and `IO` have the
+  instances base and containers give them. Tables generated from the
+  installed GHC hold the library to it.
+- Modules: every name is scoped by what its module declares or
+  imports — constructors, fields, classes and methods included — and
+  no two names of a program share a Lua name.
+- Correctness: an independent review round and its fix round closed
+  wrong results in evaluation order and strictness, dictionary passing
+  past the specialization cap, `Int`/`Integer`/`Number` boundaries,
+  `read`, HashMap keys and the FFI boundary; `STArray` accesses are
+  bounds-checked; diagnostics carry a position and name what the
+  program wrote.
+- Breaking: as in GHC, non-linear patterns, duplicate declarations, a
+  module header without `where`, and a local helper without a
+  signature that is used at two types and mentions an enclosing
+  parameter are rejected; `show` of a map prints `fromList [...]`;
+  `Set a` is a type of its own and no longer a `HashMap a Bool`.
 
 See [CHANGELOG.md](https://github.com/hce/mata-ll/blob/main/CHANGELOG.md) for the
 full history.
